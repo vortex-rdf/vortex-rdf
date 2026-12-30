@@ -17,10 +17,12 @@
 //!
 //! [`open`] reads the child's shape and window bounds when the handle opens,
 //! [`cache`] keeps the rebuilt windows, [`held`] holds the windows a chunk
-//! decode reads in place, [`values`] reads the value columns, and this
+//! decode reads in place, [`values`] reads the value columns, [`grouped`]
+//! groups a batch's positions by the part of the file they are in, and this
 //! module holds the handle and its lookups.
 
 mod cache;
+mod grouped;
 mod held;
 mod open;
 mod values;
@@ -48,6 +50,7 @@ use crate::session::VORTEX_SESSION;
 use crate::store::schema::TermCode;
 
 use self::cache::WindowCache;
+use self::grouped::Grouped;
 use self::values::ValueLeaves;
 use super::order::TypeSectionMap;
 use super::predicates::{KindRanges, TermPredicate};
@@ -440,59 +443,43 @@ impl FileBackedDict {
             }
             return Ok(());
         }
-        // A counting sort by window, which keeps input order within one:
-        // window `lo + k`'s positions are `order[bounds[k]..bounds[k + 1]]`.
-        let mut bounds = vec![0usize; hi - lo + 1];
-        for &(w, _) in &located {
-            bounds[w - lo + 1] += 1;
-        }
-        for k in 1..bounds.len() {
-            bounds[k] += bounds[k - 1];
-        }
-        let mut next = bounds.clone();
-        let mut order = vec![0usize; located.len()];
-        for &(w, at) in &located {
-            order[next[w - lo]] = at;
-            next[w - lo] += 1;
-        }
+        let grouped = Grouped::by_part(&located, lo..hi);
         // One scratch, carried from window to window.
         let mut scratch = Vec::new();
-        let mut visit_window = |k: usize, chunk: &TermChunk| {
-            let start = inner.windows[lo + k].start;
+        let mut visit_window = |w: usize, chunk: &TermChunk| {
+            let start = inner.windows[w].start;
             let mut cursor = chunk.cursor_with(std::mem::take(&mut scratch));
-            for &at in &order[bounds[k]..bounds[k + 1]] {
+            for &at in grouped.positions(w) {
                 visit(at, Some(cursor.str_at(rank(at) - start)));
             }
             scratch = cursor.take_scratch();
         };
-        let mut touched = (0..hi - lo).filter(|&k| bounds[k] < bounds[k + 1]);
+        let mut touched = grouped.parts();
         // The leading windows the cache holds, read in place.
         let missed = loop {
-            let Some(k) = touched.next() else {
-                observe!(CachedWindowsRead(
-                    (0..hi - lo).filter(|&k| bounds[k] < bounds[k + 1]).count()
-                ));
+            let Some(w) = touched.next() else {
+                observe!(CachedWindowsRead(grouped.parts().count()));
                 return Ok(());
             };
-            match inner.cached(lo + k) {
-                Some(chunk) => visit_window(k, &chunk),
-                None => break k,
+            match inner.cached(w) {
+                Some(chunk) => visit_window(w, &chunk),
+                None => break w,
             }
         };
         // From the first window it does not hold, the reads overlap: that
         // window rebuilt, each after it from the cache or rebuilt.
         let mut chunks = futures::stream::iter(std::iter::once(missed).chain(touched))
-            .map(|k| async move {
-                let chunk = if k == missed {
-                    inner.rebuilt(lo + k).await?
+            .map(|w| async move {
+                let chunk = if w == missed {
+                    inner.rebuilt(w).await?
                 } else {
-                    inner.window_chunk(lo + k).await?
+                    inner.window_chunk(w).await?
                 };
-                Ok::<_, VortexRdfError>((k, chunk))
+                Ok::<_, VortexRdfError>((w, chunk))
             })
             .buffered(available_parallelism().max(4));
-        while let Some((k, chunk)) = chunks.try_next().await? {
-            visit_window(k, &chunk);
+        while let Some((w, chunk)) = chunks.try_next().await? {
+            visit_window(w, &chunk);
         }
         Ok(())
     }
