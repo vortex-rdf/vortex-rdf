@@ -82,15 +82,27 @@ fn a_batch_lookup_answers_as_single_ones_through_one_scratch() {
             .is_err()
     );
 
+    // Galloped or bisected, the bound is the bisection's, and a bound `d`
+    // positions in takes a gallop about `2 log2(d)` probes.
     let values: Vec<usize> = (0..100).map(|i| i * 3).collect();
     for start in 0..values.len() {
         for needle in 0..310 {
             let want = lower_bound_by(start..values.len(), |i| values[i] < needle);
-            assert_eq!(
-                gallop_lower_bound_by(start..values.len(), |i| values[i] < needle),
-                want,
-                "from {start} for {needle}"
-            );
+            for gallop in [true, false] {
+                let mut probes = 0;
+                let bound = lower_bound_from(start..values.len(), gallop, |i| {
+                    probes += 1;
+                    values[i] < needle
+                });
+                assert_eq!(bound, want, "from {start} for {needle}, {gallop}");
+                let positions = if gallop {
+                    want - start + 2
+                } else {
+                    values.len() - start + 1
+                };
+                let most = positions.ilog2() as usize * if gallop { 2 } else { 1 } + 1;
+                assert!(probes <= most, "{probes} probes from {start} for {needle}");
+            }
         }
     }
 }

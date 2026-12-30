@@ -48,8 +48,8 @@ use super::order::TypeSectionMap;
 use super::predicates::{KindRanges, TermPredicate};
 use super::storage::{ChunkStarts, TermChunk};
 use super::term_dict::{
-    CodeSpace, Needle, PrefixRange, TermDictionary, TextPrefix, check_candidates, check_code,
-    closed_iri_range, decide_iris, iri_prefix_to_decide, kind_verdicts, split_verdicts,
+    Batch, CodeSpace, Needle, PrefixRange, TermDictionary, TextPrefix, check_candidates,
+    check_code, closed_iri_range, decide_iris, iri_prefix_to_decide, kind_verdicts, split_verdicts,
     tolerant_fallback, underscore_range,
 };
 use super::window_search::{
@@ -245,7 +245,8 @@ impl FileBackedDict {
     ) -> Result<std::result::Result<TermCode, TermCode>> {
         let code_space = self.0.code_space;
         let ranks = code_space.ranks_of(needle.codes(&self.0.sections));
-        let found = self.search(ranks, |term| needle.cmp(term)).await?;
+        let order = needle.order();
+        let found = self.search(ranks, |term| order.cmp(term)).await?;
         Ok(found
             .map(|rank| code_space.code_at(rank))
             .map_err(|rank| code_space.code_at(rank)))
@@ -473,18 +474,11 @@ impl FileBackedDict {
     /// miss is the error, as the lookups one at a time report it.
     pub(crate) async fn encode_many(&self, terms: &[&str]) -> Result<Vec<Option<TermCode>>> {
         let inner = &*self.0;
-        let needles: Vec<Needle<'_>> = terms.iter().map(|term| Needle::of(term)).collect();
-        let needles = &needles;
-        let mut order: Vec<usize> = (0..terms.len()).collect();
-        order.sort_unstable_by(|&a, &b| needles[a].key().cmp(needles[b].key()));
+        let batch = &Batch::of(terms, &inner.sections);
         let mut codes: Vec<Option<TermCode>> = vec![None; terms.len()];
-        let ranks = |at: usize| {
-            inner
-                .code_space
-                .ranks_of(needles[at].codes(&inner.sections))
-        };
-        let cmp = |at: usize, term: &[u8]| needles[at].cmp(term);
-        let reads = group_by_window(inner, &order, ranks, cmp, |at, rank| {
+        let ranks = |at: usize| inner.code_space.ranks_of(batch.codes(at));
+        let needle = |at: usize| batch.needle(at).order();
+        let reads = group_by_window(inner, batch.order(), ranks, needle, |at, rank| {
             codes[at] = Some(inner.code_space.code_at(rank));
         });
         let hits: Vec<Vec<(usize, TermCode)>> = futures::stream::iter(reads)
@@ -492,7 +486,7 @@ impl FileBackedDict {
                 let (start, _) = inner.extent(w);
                 let chunk = inner.window_chunk(w).await?;
                 let mut hits = Vec::new();
-                find_many_inside(&mut chunk.cursor(), &ats, cmp, |at, local| {
+                find_many_inside(&mut chunk.cursor(), &ats, needle, |at, local| {
                     hits.push((at, inner.code_space.code_at(start + local)));
                 });
                 Ok::<_, VortexRdfError>(hits)

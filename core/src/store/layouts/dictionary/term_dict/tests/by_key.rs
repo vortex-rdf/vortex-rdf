@@ -89,6 +89,43 @@ fn an_absent_term_is_bounded_by_its_key() {
     }
 }
 
+/// A batch's exact lookups run in the dictionary's order: each needle is
+/// searched among the codes of its part of its section, and those the
+/// dictionary has codes for stand by key, whatever order the batch is in,
+/// with terms it lacks and repeats among them.
+#[test]
+fn a_batch_runs_in_the_dictionarys_order() {
+    for all in pools() {
+        let held: Vec<String> = all.iter().step_by(3).cloned().collect();
+        let dict = dict_of(&held, usize::MAX);
+        let mut terms: Vec<&str> = all.iter().rev().map(String::as_str).collect();
+        terms.extend(all.iter().step_by(10).map(String::as_str));
+        terms.rotate_left(all.len() / 3);
+        let batch = Batch::of(&terms, &dict.sections);
+        let mut positions = batch.order().to_vec();
+        positions.sort_unstable();
+        assert_eq!(positions, (0..terms.len()).collect::<Vec<_>>());
+        for (at, term) in terms.iter().enumerate() {
+            assert_eq!(
+                batch.codes(at),
+                Needle::of(term).codes(&dict.sections),
+                "{term:?}"
+            );
+        }
+        let searched: Vec<usize> = batch
+            .order()
+            .iter()
+            .copied()
+            .filter(|&at| !batch.codes(at).is_empty())
+            .collect();
+        assert!(searched.len() > terms.len() / 2, "{}", searched.len());
+        for pair in searched.windows(2) {
+            let (a, b) = (terms[pair[0]], terms[pair[1]]);
+            assert_ne!(cmp_terms(a, b), Ordering::Greater, "{a:?} before {b:?}");
+        }
+    }
+}
+
 /// A batch answers as its lookups one at a time, in the batch's order:
 /// present and absent terms of every section, repeats, and a spelling the
 /// fallback resolves.

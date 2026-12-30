@@ -346,6 +346,70 @@ fn a_value_is_what_the_numeric_model_reads() {
     assert_eq!(key.value(), Some(TermValue::Number(5.0)));
 }
 
+/// A term of a key's own part of its section compares with the key as its
+/// own key does, though no key is read where the term's bytes tell the
+/// order: every two spellings of a mixed list and of generated terms that
+/// share a class, a label and a part, an IRI closed and unclosed and one
+/// whose text another starts with among them.
+#[test]
+fn a_term_of_a_keys_part_compares_as_its_key_does() {
+    use crate::store::layouts::dictionary::order::testing::{generated_terms, mixed_terms};
+
+    let mut terms = mixed_terms();
+    terms.extend(generated_terms(400, 7));
+    let part = |key: &TermKey<'_>| (key.class(), key.label().to_owned(), key.valued());
+    let mut compared = 0;
+    for needle in &terms {
+        let key = TermKey::of(needle);
+        for term in &terms {
+            let other = TermKey::of(term);
+            if part(&other) != part(&key) {
+                continue;
+            }
+            assert_eq!(
+                key.part_order().cmp(term.as_bytes()),
+                other.cmp(&key),
+                "{term:?} against {needle:?}"
+            );
+            compared += 1;
+        }
+    }
+    assert!(compared > 10 * terms.len(), "{compared} pairs share a part");
+}
+
+/// Two keys of one part of a section whose part texts differ stand as those
+/// texts do, byte by byte: the texts of a part sorted by text, the
+/// spellings of a tail. Values order their part with no text.
+#[test]
+fn the_part_text_orders_a_parts_keys_first() {
+    use crate::store::layouts::dictionary::order::testing::{generated_terms, mixed_terms};
+
+    let mut terms = mixed_terms();
+    terms.extend(generated_terms(400, 7));
+    let (mut told, mut by_value) = (0, 0);
+    for a in &terms {
+        let key = TermKey::of(a);
+        if key.value().is_some() {
+            assert!(key.part_text().is_empty(), "{a:?}");
+            by_value += 1;
+        }
+        for b in &terms {
+            let other = TermKey::of(b);
+            if !key.same_part(&other) || key.part_text() == other.part_text() {
+                continue;
+            }
+            assert_eq!(
+                key.part_text().cmp(other.part_text()),
+                key.cmp(&other),
+                "{a:?} against {b:?}"
+            );
+            told += 1;
+        }
+    }
+    assert!(told > 10 * terms.len(), "{told} pairs told by their texts");
+    assert!(by_value > 20, "{by_value} keys of a value");
+}
+
 /// Every spelling of a mixed list against every other: the order is total,
 /// antisymmetric and transitive, and equal only on the same spelling.
 #[test]

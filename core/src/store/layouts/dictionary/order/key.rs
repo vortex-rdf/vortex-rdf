@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 
 use crate::common::vocab::{XSD, XSD_STRING};
+use crate::store::array::trusted_str;
 use crate::store::layouts::dictionary::predicates::{
     Kind, LiteralView, NumericType, NumericValue, numeric_type, numeric_value, spelled_number,
 };
@@ -289,11 +290,6 @@ impl<'a> TermKey<'a> {
         column_of(self.class, self.label)
     }
 
-    /// The spelling the key was read off.
-    pub(crate) fn spelling(&self) -> &'a str {
-        self.spelling
-    }
-
     /// Where the term stands in its section.
     pub(super) fn rank(&self) -> &Rank<'a> {
         &self.rank
@@ -312,11 +308,112 @@ impl<'a> TermKey<'a> {
             Rank::Text { .. } | Rank::Tail => None,
         }
     }
+
+    /// Whether `other` is of this key's part of its section: of its class
+    /// and label, and valued or not as it is.
+    pub(crate) fn same_part(&self, other: &Self) -> bool {
+        self.class == other.class
+            && self.valued() == other.valued()
+            && self.label.len() == other.label.len()
+            // A class of one section has no labels to compare.
+            && (self.label.is_empty() || self.label == other.label)
+    }
+
+    /// The bytes that order the keys of one part of a section before
+    /// anything else of them does: the text, in a part sorted by text, and
+    /// the spelling in a tail. None where values order the part.
+    pub(crate) fn part_text(&self) -> &[u8] {
+        match &self.rank {
+            Rank::Value(_) => &[],
+            Rank::Text { text, .. } => text.as_bytes(),
+            Rank::Tail => self.spelling.as_bytes(),
+        }
+    }
+
+    /// How the terms of this key's part of its section compare with it
+    /// ([`PartOrder`]): read once for a lookup's searches.
+    #[inline]
+    pub(crate) fn part_order(&self) -> PartOrder<'_> {
+        match (&self.rank, self.class) {
+            (Rank::Text { raw, .. }, TermClass::Iri) => PartOrder::Iri {
+                text: raw.as_bytes(),
+                spelled: self.spelling.len(),
+            },
+            // A blank node's text is its spelling past the underscore.
+            (Rank::Tail, _) | (Rank::Text { .. }, TermClass::Blank) => {
+                PartOrder::Spelling(self.spelling.as_bytes())
+            }
+            _ => PartOrder::Key(self),
+        }
+    }
+
+    /// `term` against the key, its own key read: what a [`PartOrder`]
+    /// falls to where a term's bytes do not tell the order, kept out of
+    /// its line.
+    #[inline(never)]
+    fn term_cmp(&self, term: &[u8]) -> Ordering {
+        TermKey::of(trusted_str(term)).cmp(self)
+    }
+}
+
+/// How the terms of one part of a section compare with a key of that part
+/// ([`TermKey::part_order`]): as their own keys do
+/// ([`TermKey::of`]`(term).cmp(key)`), with no key read where a term's
+/// bytes tell the order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PartOrder<'k> {
+    /// A part of IRIs: a term's text, the spelling between its brackets
+    /// ([`spelled_text`]), against the key's `text`. Two IRIs of one text
+    /// differ by the closing bracket alone, so by their lengths, the
+    /// key's being `spelled` bytes.
+    Iri { text: &'k [u8], spelled: usize },
+    /// A part in spelling order, a tail or the blank nodes: a term's bytes
+    /// against the key's spelling.
+    Spelling(&'k [u8]),
+    /// Any other part: a term's key against the key.
+    Key(&'k TermKey<'k>),
+}
+
+impl PartOrder<'_> {
+    /// `term`, a term of the part, against the key. Terms are read as
+    /// UTF-8 unchecked, as every read of a dictionary's terms.
+    #[inline(always)]
+    pub(crate) fn cmp(self, term: &[u8]) -> Ordering {
+        match self {
+            PartOrder::Iri { text, spelled } => {
+                let term_text = match term {
+                    [_, text @ .., b'>'] | [_, text @ ..] => text,
+                    [] => term,
+                };
+                match term_text.cmp(text) {
+                    Ordering::Equal => term.len().cmp(&spelled),
+                    unequal => unequal,
+                }
+            }
+            PartOrder::Spelling(spelling) => term.cmp(spelling),
+            PartOrder::Key(key) => key.term_cmp(term),
+        }
+    }
+}
+
+/// The text an IRI or a blank node sorts by, read off its spelling `term`:
+/// an IRI's between its brackets, a blank node's past its underscore, as
+/// [`TermKey::of`] reads them. `None` for a term of any other class, which
+/// sorts by its value, its decoded lexical form or its spelling.
+#[inline]
+pub(crate) fn spelled_text(class: TermClass, term: &[u8]) -> Option<&[u8]> {
+    let inside = term.get(1..).unwrap_or_default();
+    match class {
+        TermClass::Iri => Some(inside.strip_suffix(b">").unwrap_or(inside)),
+        TermClass::Blank => Some(inside),
+        _ => None,
+    }
 }
 
 impl Rank<'_> {
     /// The order inside one section: its valued terms by value or by text,
     /// then its tail. A section's valued terms are all of one variant.
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Rank::Value(a), Rank::Value(b)) => a.order_bits().cmp(&b.order_bits()),
@@ -333,12 +430,23 @@ impl Rank<'_> {
 }
 
 impl Ord for TermKey<'_> {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.class
-            .cmp(&other.class)
-            .then_with(|| self.label.as_bytes().cmp(other.label.as_bytes()))
-            .then_with(|| self.rank.cmp(&other.rank))
-            .then_with(|| self.spelling.as_bytes().cmp(other.spelling.as_bytes()))
+        match self.class.cmp(&other.class) {
+            Ordering::Equal => {}
+            unequal => return unequal,
+        }
+        // A class of one section has no labels to compare.
+        if !(self.label.is_empty() && other.label.is_empty()) {
+            match self.label.as_bytes().cmp(other.label.as_bytes()) {
+                Ordering::Equal => {}
+                unequal => return unequal,
+            }
+        }
+        match self.rank.cmp(&other.rank) {
+            Ordering::Equal => self.spelling.as_bytes().cmp(other.spelling.as_bytes()),
+            unequal => unequal,
+        }
     }
 }
 
