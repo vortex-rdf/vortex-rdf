@@ -4,7 +4,6 @@
 
 use std::cmp::Ordering;
 
-use futures::TryStreamExt as _;
 use vortex_array::ArrayRef;
 
 use super::*;

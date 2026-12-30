@@ -2,7 +2,6 @@
 //! term's value in the column of its type, and a reader takes a column by
 //! what the file declares of it.
 
-use futures::TryStreamExt as _;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::struct_::{StructArray, StructArrayExt as _};
 use vortex_array::dtype::{DType, Nullability, PType};

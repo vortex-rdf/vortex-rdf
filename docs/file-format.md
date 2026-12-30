@@ -516,7 +516,7 @@ The numeric values are the ones a numeric comparison reads from the term
 The field's `rule` names which terms have a value in the column and what
 that value is; with the type section map it is the contract a reader reads
 the values by. A reader refuses at open, whether or not it reads the columns
-([`declared`](../core/src/store/layouts/dictionary/values.rs#L584)):
+([`declared`](../core/src/store/layouts/dictionary/values.rs#L583)):
 
 - a field beside `_dict_term` that is none of these columns, or of another
   type than its column's;
