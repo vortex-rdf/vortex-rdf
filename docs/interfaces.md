@@ -17,7 +17,7 @@ tests pin each interface
 |---|---|
 | Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L78), [`code_chunks`](../core/src/store/read/chunks.rs#L125) |
 | Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L202), [`index_components`](../core/src/store/read/metadata.rs#L315), [`partitions`](../core/src/store/query/partitions.rs#L29) |
-| Term ↔ code, term predicates, the order of the codes (kind ranges, type sections), the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L324) (from [`dict_reader`](../core/src/store/mod.rs#L182)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
+| Term ↔ code, term predicates, the order of the codes (kind ranges, type sections), a value column's values by code, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L324) (from [`dict_reader`](../core/src/store/mod.rs#L182)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
 | When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L189), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L348) |
 | A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L83) ([§6](#6-a-store-file-through-vortexs-reader)) |
@@ -288,7 +288,7 @@ fill), `window`/`size_capped`/`exists` (`LIMIT`, `OFFSET`, `ASK` without
 reading past the answer), `count_many` (a batch of probes counted;
 `run_probe`/`count_probe` for one), and the dictionary handle's
 `encode_many`, `prefix_range`, `filter_codes`, `filter_ranges`,
-`kind_ranges` and `sections`.
+`values_of_codes`, `values_of_range`, `kind_ranges` and `sections`.
 `encode_many` looks its terms up in the dictionary's order, each search
 bounded to its term's section and running only past the one before, and
 reads each window of a file-backed dictionary once for all the terms it
@@ -313,8 +313,15 @@ the section's value column, and a `STR()` prefix the one range of its IRIs
 ([matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle)).
 An engine keeps `passed` as one keep (`Keep::ranges`, on the rows of any
 run, in the run's order) before it holds a candidate, and asks
-`filter_codes` only about the codes its rows hold in `undecided`. The
-bindings offer `filter_codes` alone.
+`filter_codes` only about the codes its rows hold in `undecided`.
+`values_of_codes(column, codes)` and `values_of_range(column, codes)` hand
+the operands of an aggregate or an expression by code, with no term decoded:
+the values of one value column in its native type, with their validity, a row
+a code, null where the code has no value in the column
+([matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle)).
+An engine reads the column `TypeSection::column` names for a section, and
+decodes only the terms it needs the spelling of. The bindings offer
+`filter_codes` alone, neither `filter_ranges` nor the reads of values.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the ranges a
@@ -615,6 +622,6 @@ integration can register the file through vortex's own data source over it
 | `partitions` | [`core/src/store/query/partitions.rs`](../core/src/store/query/partitions.rs) |
 | The scan driver of a file view's reads | [`core/src/store/scan/file_scans.rs`](../core/src/store/scan/file_scans.rs) |
 | `RowSelection::split` | [`core/src/store/view/selection/rows.rs`](../core/src/store/view/selection/rows.rs) |
-| `DictReader`, `DictSnapshot`, `dictionary_id`, `filter_codes`, `filter_ranges` (`FilterRanges`) | [`core/src/store/layouts/dictionary/handles.rs`](../core/src/store/layouts/dictionary/handles.rs), [`verdicts.rs`](../core/src/store/layouts/dictionary/verdicts.rs), [`term_dict.rs`](../core/src/store/layouts/dictionary/term_dict.rs), [`file_backed/mod.rs`](../core/src/store/layouts/dictionary/file_backed/mod.rs), [`file_backed/values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs) |
+| `DictReader`, `DictSnapshot`, `dictionary_id`, `filter_codes`, `filter_ranges` (`FilterRanges`), `values_of_codes`, `values_of_range` (`CodeValues`) | [`core/src/store/layouts/dictionary/handles.rs`](../core/src/store/layouts/dictionary/handles.rs), [`verdicts.rs`](../core/src/store/layouts/dictionary/verdicts.rs), [`values/by_code.rs`](../core/src/store/layouts/dictionary/values/by_code.rs), [`term_dict.rs`](../core/src/store/layouts/dictionary/term_dict.rs), [`file_backed/mod.rs`](../core/src/store/layouts/dictionary/file_backed/mod.rs), [`file_backed/values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs) |
 | `vortex_session` | [`core/src/lib.rs`](../core/src/lib.rs) |
 | The interfaces' tests | [`core/src/tests/chunks.rs`](../core/src/tests/chunks.rs), [`metadata.rs`](../core/src/tests/metadata.rs), [`mapping.rs`](../core/src/tests/mapping.rs) |

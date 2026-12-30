@@ -614,9 +614,11 @@ Windows whose bounds are not in the dictionary's order fail the open.
   (see the table in [§8](#8-reading-a-file)).
 - **The value leaves.** The value columns stay in the file, each one's flat
   leaves listed at open with no read. A leaf is decoded where a lookup or
-  a verdict needs the values of its rows: the leaf of the window a valued
-  term's search lands in, the leaves where the code ranges of a numeric
-  comparison end, and the leaf of a candidate its own value decides
+  a verdict needs the values of its rows, or a read by code asks for them:
+  the leaf of the window a valued term's search lands in, the leaves where
+  the code ranges of a numeric comparison end, the leaf of a candidate its
+  own value decides, and the leaves that hold the values of the codes asked
+  for, a call reading each leaf it needs once
   ([matching.md §15.4](matching.md#154-predicates-and-the-dictionary-handle)).
   A search of a section's values asks the window bounds first, so it reads
   the leaves of one window's rows at most: one leaf, in a file this crate
@@ -840,7 +842,7 @@ keep:
 | the dictionary child's reader, the window leaf layouts, the dictionary's window bounds ([§5.4](#54-how-it-is-stored)) and its type section map, with the kind ranges read off it | two terms per 65,536-term window; per section, its label and a few integers |
 | the predicate counts, read at open ([§3.2](#32-the-predicate-counts)) | 32 bytes for each predicate the quads hold, shared by every view of the store |
 | the rebuilt dictionary windows (FSST, code offsets as 32-bit values), so a repeated probe or decode of a window skips the rebuild | [`WINDOW_CACHE_BYTES`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L20) (4 MiB) per opened file, charging each window its code offsets at 4 bytes each, the most its search samples may take (152 bytes a sample, 127 samples in 65,536 terms: about 19 KiB) and [`WINDOW_ENTRY_OVERHEAD`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L26) (4 KiB); least recently used evicted; an FSST window of 65,536 terms is charged about 280 KiB, so 14 fit. For a memory-mapped file store, which every `from_file` store is, the code bytes are slices of the map, so the charge bounds the heap the cache holds |
-| the value leaves a file-backed dictionary decoded for a lookup or a verdict ([§5.4](#54-how-it-is-stored)), so a repeated search of a column's values skips the read and the decode | [`VALUE_CACHE_BYTES`](../core/src/store/layouts/dictionary/file_backed/values.rs#L44) (4 MiB) per opened file, beside the window cache's, charging each leaf its values' bytes (8 a value; 16 a decimal, 4 a float, 1 a boolean) and [`VALUE_ENTRY_OVERHEAD`](../core/src/store/layouts/dictionary/file_backed/values.rs#L49) (256 bytes); least recently used evicted; a leaf holds one window's values at most, 512 KiB of integers or doubles and 1 MiB of decimals, so seven or three fit |
+| the value leaves a file-backed dictionary decoded for a lookup, a verdict or a read by code ([§5.4](#54-how-it-is-stored)), so a repeated search or read of a column's values skips the read and the decode | [`VALUE_CACHE_BYTES`](../core/src/store/layouts/dictionary/file_backed/values.rs#L44) (4 MiB) per opened file, beside the window cache's, charging each leaf its values' bytes (8 a value; 16 a decimal, 4 a float, 1 a boolean) and [`VALUE_ENTRY_OVERHEAD`](../core/src/store/layouts/dictionary/file_backed/values.rs#L49) (256 bytes); least recently used evicted; a leaf holds one window's values at most, 512 KiB of integers or doubles and 1 MiB of decimals, so seven or three fit |
 
 Keeps (`VALUES`, FILTER code sets) never become filter expressions, so the
 two memos only see a workload's pattern shapes. Apart from the dictionary
