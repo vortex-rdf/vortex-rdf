@@ -9,7 +9,7 @@
 mod candidates;
 mod search;
 
-pub(super) use self::candidates::{check_candidates, split_verdicts};
+pub(super) use self::candidates::{check_candidates, outside_dictionary, split_verdicts};
 pub(super) use self::search::{
     Batch, Needle, PrefixRange, TextPrefix, closed_iri_range, gallops, lower_bound_by,
     lower_bound_from, search_by, tolerant_fallback, underscore_range,
@@ -27,7 +27,8 @@ use crate::store::schema::TermCode;
 use super::order::{TermValue, TypeSection, TypeSectionMap, ValueColumn};
 use super::predicates::{KindRanges, TermPredicate};
 use super::storage::{DictCursor, ResidentChunks};
-use super::values::ValueColumns;
+use super::values::by_code::{CodeValuesBuilder, check_range, valued_positions, valued_runs};
+use super::values::{CodeValues, ValueColumns};
 use super::verdicts::{FilterRanges, VerdictReads, column_of, decide, ranges};
 use super::window_search::{
     Bounded, WindowBounds as _, find_many_inside, group_by_window, search_bounds, search_inside,
@@ -229,9 +230,15 @@ impl TermDictionary {
         codes: Range<TermCode>,
     ) -> Result<(ValueColumn, Range<usize>)> {
         let column = column_of(section, &codes)?;
-        let first =
-            self.value_starts[section.index()] + (codes.start - section.valued().start) as usize;
+        let first = self.value_index(section, codes.start);
         Ok((column, first..first + (codes.end - codes.start) as usize))
+    }
+
+    /// Where the value of `code`, a valued term of `section`, is among its
+    /// column's.
+    #[inline]
+    fn value_index(&self, section: &TypeSection<'_>, code: TermCode) -> usize {
+        self.value_starts[section.index()] + (code - section.valued().start) as usize
     }
 
     /// The sections of the terms, by code.
@@ -508,6 +515,42 @@ impl TermDictionary {
             }
         }
         Ok(split_verdicts(codes, &verdicts))
+    }
+
+    /// The values `column` holds for `codes`, in any order and with
+    /// repeats, a row a code: null at a code with no value in the column.
+    /// An `InvalidInput` error for a code outside the dictionary.
+    pub(crate) fn values_of_codes(
+        &self,
+        column: ValueColumn,
+        codes: &[TermCode],
+    ) -> Result<CodeValues> {
+        let mut placed = Vec::new();
+        valued_positions(&self.sections, column, codes, |position, section, code| {
+            placed.push((position, self.value_index(section, code)));
+        })?;
+        let mut rows = CodeValuesBuilder::nulls(column, codes.len(), self.values.decimal);
+        rows.put_each(&self.values.values, placed.into_iter());
+        Ok(rows.finish())
+    }
+
+    /// [`values_of_codes`](Self::values_of_codes) over every code of
+    /// `codes`, ascending. An `InvalidInput` error for a range that is
+    /// reversed or leaves the dictionary.
+    pub(crate) fn values_of_range(
+        &self,
+        column: ValueColumn,
+        codes: Range<TermCode>,
+    ) -> Result<CodeValues> {
+        let len = check_range(&self.sections, &codes)?;
+        let mut rows = CodeValuesBuilder::nulls(column, len, self.values.decimal);
+        for (section, run) in valued_runs(&self.sections, column, codes.clone()) {
+            let first = self.value_index(&section, run.start);
+            let held = first..first + (run.end - run.start) as usize;
+            let at = (run.start - codes.start) as usize;
+            rows.put_run(at, &self.values.values, held);
+        }
+        Ok(rows.finish())
     }
 }
 
