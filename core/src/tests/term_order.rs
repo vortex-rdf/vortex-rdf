@@ -22,7 +22,7 @@ const LAYOUT: LayoutStrategy = LayoutStrategy::Dictionary;
 /// Quads whose objects are terms of every class and of both parts of a
 /// section, each under one of nine subjects and three predicates, in the
 /// default graph or one of two named ones; in no order.
-fn typed_quads() -> Vec<RawQuad> {
+pub(super) fn typed_quads() -> Vec<RawQuad> {
     let mut objects = mixed_terms();
     objects.extend(generated_terms(700, 3));
     // The empty spelling is the default graph's name alone.
@@ -44,7 +44,7 @@ fn typed_quads() -> Vec<RawQuad> {
 }
 
 /// The distinct terms of `quads`, in the dictionary's order.
-fn terms_of(quads: &[RawQuad]) -> Vec<String> {
+pub(super) fn terms_of(quads: &[RawQuad]) -> Vec<String> {
     in_order(
         quads
             .iter()
@@ -54,7 +54,7 @@ fn terms_of(quads: &[RawQuad]) -> Vec<String> {
 }
 
 /// `quads` as the stream a build reads.
-fn raw_stream(
+pub(super) fn raw_stream(
     quads: Vec<RawQuad>,
 ) -> Box<dyn futures::Stream<Item = crate::error::Result<RawQuad>> + Unpin + Send + 'static> {
     Box::new(stream::iter(quads.into_iter().map(Ok)))
@@ -81,7 +81,7 @@ fn cost_of(quads: &[RawQuad]) -> u64 {
 /// `quads` through every build of a Dictionary store, each beside its name:
 /// the in-memory builder, the push sink, the rows a string sort hands over,
 /// and the out-of-core build in one batch and in many.
-async fn every_build(quads: &[RawQuad]) -> Vec<(&'static str, BuiltArray)> {
+pub(super) async fn every_build(quads: &[RawQuad]) -> Vec<(&'static str, BuiltArray)> {
     let indexes = || ALL_INDEX_TYPES.to_vec();
     let mut builds = Vec::new();
     builds.push((
@@ -115,7 +115,7 @@ async fn every_build(quads: &[RawQuad]) -> Vec<(&'static str, BuiltArray)> {
 
 /// The dictionary child `built` writes: its descriptor, and its chunks as
 /// serialized.
-async fn dict_child(
+pub(super) async fn dict_child(
     built: &BuiltArray,
 ) -> (crate::io::container::StoreComponentDescriptor, Vec<Vec<u8>>) {
     let write = built

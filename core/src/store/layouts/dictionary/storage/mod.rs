@@ -9,11 +9,9 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use vortex_array::arrays::primitive::PrimitiveArrayExt as _;
-use vortex_array::arrays::struct_::StructArray;
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::PType;
 use vortex_array::match_each_integer_ptype;
-use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_fsst::{FSST, FSSTArray, FSSTArraySlotsExt as _};
 
@@ -31,9 +29,9 @@ mod write;
 
 pub(crate) use build::check_in_memory_terms;
 
-/// The `dictionary` child's single column: non-nullable utf8, row i the term
-/// with code i, globally sorted. Wire contract, owned here per the rule in
-/// [`crate::store::schema`].
+/// The `dictionary` child's term column: non-nullable utf8, row i the term
+/// with code i, in the dictionary's order. Wire contract, owned here per the
+/// rule in [`crate::store::schema`].
 pub(crate) const COL_DICT_TERM: &str = "_dict_term";
 
 /// Terms per FSST window of a built dictionary
@@ -224,20 +222,6 @@ fn uniform_window(starts: &[usize]) -> Option<NonZeroUsize> {
     let window = lens.next().unwrap_or(last);
     let uniform = last <= window && lens.all(|n| n == window);
     uniform.then(|| NonZeroUsize::new(window)).flatten()
-}
-
-/// `terms`, one window of a dictionary, as a chunk of the `dictionary`
-/// child: a `{_dict_term: utf8}` struct holding it as stored.
-pub(super) fn dict_child_chunk(terms: ArrayRef) -> Result<ArrayRef> {
-    let rows = terms.len();
-    StructArray::try_new(
-        [COL_DICT_TERM].into(),
-        vec![terms],
-        rows,
-        Validity::NonNullable,
-    )
-    .map_err(VortexRdfError::Vortex)
-    .map(|a| a.into_array())
 }
 
 impl ResidentChunks {

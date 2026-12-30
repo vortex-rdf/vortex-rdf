@@ -414,6 +414,68 @@ fn a_wire_form_out_of_shape_is_refused() {
     );
 }
 
+/// A section names the column its class and label give, and no other: a
+/// lookup reads a needle's column off its own class and label, so a map of
+/// a file that names another is refused.
+#[test]
+fn a_section_of_another_column_than_its_class_and_label_give_is_refused() {
+    let read = |runs: &str, label: &str| {
+        let json =
+            format!("{{\"runs\":[{runs}],\"labels\":[\"{label}\"],\"sizes\":[2],\"tails\":[1]}}");
+        let wire: WireTypeSections = serde_json::from_str(&json).unwrap();
+        TypeSectionMap::from_wire(&wire, 0)
+    };
+    let integer = format!("{XSD}integer");
+    let custom = "http://example.org/T";
+    for (runs, label) in [
+        (
+            r#"{"class":"numeric","column":"int","count":1}"#,
+            integer.as_str(),
+        ),
+        (r#"{"class":"boolean","column":"boolean","count":1}"#, ""),
+        (
+            r#"{"class":"datatype","column":"number","count":1}"#,
+            custom,
+        ),
+        (r#"{"class":"string","count":1}"#, ""),
+        (r#"{"class":"lang-string","count":1}"#, "en"),
+    ] {
+        read(runs, label).unwrap_or_else(|error| panic!("{runs} {label}: {error}"));
+    }
+    for (runs, label) in [
+        // The integers in the doubles' column, in the decimals', in none.
+        (
+            r#"{"class":"numeric","column":"double","count":1}"#,
+            integer.as_str(),
+        ),
+        (
+            r#"{"class":"numeric","column":"decimal","count":1}"#,
+            integer.as_str(),
+        ),
+        (r#"{"class":"numeric","count":1}"#, integer.as_str()),
+        // A numeric section of a datatype that is none of the numeric ones.
+        (r#"{"class":"numeric","column":"int","count":1}"#, custom),
+        // The booleans, and another datatype's terms, out of their columns.
+        (r#"{"class":"boolean","count":1}"#, ""),
+        (r#"{"class":"boolean","column":"int","count":1}"#, ""),
+        (r#"{"class":"datatype","count":1}"#, custom),
+        (
+            r#"{"class":"datatype","column":"double","count":1}"#,
+            custom,
+        ),
+        // A column where a class has none.
+        (r#"{"class":"string","column":"number","count":1}"#, ""),
+        (r#"{"class":"lang-string","column":"int","count":1}"#, "en"),
+        (r#"{"class":"iri","column":"int","count":1}"#, ""),
+    ] {
+        let error = read(runs, label).expect_err(runs).to_string();
+        assert!(
+            error.contains("names the column") && error.contains("this version of vortex-rdf"),
+            "{runs} {label}: {error}"
+        );
+    }
+}
+
 /// A term is sought in one part of its section: the valued part or the
 /// tail of the section of its class and label, and no code, where the
 /// section would stand, when the dictionary holds none of its kind.

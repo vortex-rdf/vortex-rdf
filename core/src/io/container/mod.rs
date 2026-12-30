@@ -16,6 +16,7 @@
 
 pub(crate) mod gate;
 pub(crate) mod layout;
+pub(crate) mod pieces;
 pub(crate) mod sources;
 pub(crate) mod wire;
 pub(crate) mod write;

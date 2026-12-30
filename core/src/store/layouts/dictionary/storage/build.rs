@@ -3,17 +3,17 @@
 //! child's term column.
 
 use vortex_array::arrays::VarBinViewArray;
-use vortex_array::arrays::struct_::{StructArray, StructArrayExt};
 use vortex_array::{ArrayRef, VortexSessionExecute};
 
 use crate::debug;
 use crate::error::{Result, VortexRdfError};
-use crate::io::read::scan_reader_chunks;
+use crate::io::read::scan_reader_field_chunks;
 use crate::session::VORTEX_SESSION;
 use crate::store::array::StrColReader;
 
 use super::super::order::TypeSectionMap;
 use super::super::term_dict::TermDictionary;
+use super::super::values::{ValueColumns, ValueFields};
 use super::super::windows::{ResidentWindows, WindowBuilder, Windows};
 use super::{COL_DICT_TERM, DICT_CHUNK_ROWS, FsstTerms, ResidentChunks, TermChunk};
 
@@ -44,6 +44,7 @@ impl TermDictionary {
             ))]),
             TypeSectionMap::empty(0),
             true,
+            ValueColumns::default(),
         )
         .expect("no sections hold no terms")
     }
@@ -66,13 +67,15 @@ impl TermDictionary {
     /// The dictionary of a term column's `chunks`, each adopted through
     /// [`TermChunk::from_wire`], its terms' sections `sections` and its IRIs
     /// bracketed as `bracketed_iris` says (both the provenance of the child
-    /// they were read from); empty chunks are dropped. A `Deserialization`
-    /// error when the sections hold another number of terms than the chunks.
+    /// they were read from), the values of its valued terms `values`; empty
+    /// chunks are dropped. A `Deserialization` error when the sections hold
+    /// another number of terms than the chunks.
     pub(super) fn from_term_chunks(
         chunks: Vec<ArrayRef>,
         ctx: &mut vortex_array::ExecutionCtx,
         sections: TypeSectionMap,
         bracketed_iris: bool,
+        values: ValueColumns,
     ) -> Result<Self> {
         let mut adopted = Vec::with_capacity(chunks.len());
         for chunk in chunks {
@@ -86,7 +89,12 @@ impl TermDictionary {
                 std::iter::empty::<&str>(),
             )));
         }
-        Self::new(ResidentChunks::new(adopted), sections, bracketed_iris)
+        Self::new(
+            ResidentChunks::new(adopted),
+            sections,
+            bracketed_iris,
+            values,
+        )
     }
 
     /// `plain` FSST-compressed in windows of [`DICT_CHUNK_ROWS`] terms, each
@@ -140,7 +148,7 @@ impl TermDictionary {
     /// The dictionary of `windows`, compressed by a [`WindowBuilder`] that
     /// `built` describes; no windows is the empty dictionary.
     pub(crate) fn from_windows(windows: ResidentWindows, built: Windows) -> Result<Self> {
-        let windows = windows.into_arrays();
+        let (windows, values) = windows.into_parts();
         if windows.is_empty() {
             return Ok(Self::empty());
         }
@@ -152,30 +160,37 @@ impl TermDictionary {
             ResidentChunks::with_bounds(chunks, built.bounds),
             built.sections,
             built.bracketed_iris,
+            ValueColumns {
+                values,
+                decimal: built.decimal,
+            },
         )
     }
 }
 
 impl TermDictionary {
-    /// The resident dictionary of a `dictionary` child's whole term column,
-    /// each scan chunk adopted as one chunk ([`TermChunk::from_wire`]), its
-    /// terms' sections and whether its IRIs are bracketed as the child's
-    /// descriptor records them (`sections`, `bracketed_iris`). The scan
-    /// runs inline ([`scan_reader_chunks`]), with no runtime handle, so it
-    /// serves every open path, wasm's included.
+    /// The resident dictionary of a whole `dictionary` child: its term
+    /// column, each leaf adopted as one chunk ([`TermChunk::from_wire`]),
+    /// and beside it the values of its value columns
+    /// ([`ValueFields::read`]); its terms' sections and whether its IRIs are
+    /// bracketed as the child's descriptor records them (`sections`,
+    /// `bracketed_iris`), the first section at code 0 as a descriptor gives
+    /// them. Each column is scanned alone, so a term window
+    /// comes back whole whatever the pieces the value columns are cut in.
+    /// The scans run inline ([`scan_reader_field_chunks`]), with no runtime
+    /// handle, so they serve every open path, wasm's included.
     pub(crate) async fn from_child_reader(
         reader: vortex_layout::LayoutReaderRef,
         sections: TypeSectionMap,
         bracketed_iris: bool,
     ) -> Result<Self> {
         let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        let mut chunks = Vec::new();
+        let fields = ValueFields::of_child(reader.dtype())?;
+        let (mut chunks, mut values) = (Vec::new(), ValueColumns::default());
         if reader.row_count() > 0 {
-            for chunk in scan_reader_chunks(reader).await? {
-                let struct_arr = chunk.execute::<StructArray>(&mut ctx)?;
-                chunks.push(struct_arr.unmasked_field_by_name(COL_DICT_TERM)?.clone());
-            }
+            chunks = scan_reader_field_chunks(reader.clone(), COL_DICT_TERM).await?;
+            values = fields.read(&reader, &sections, &mut ctx).await?;
         }
-        Self::from_term_chunks(chunks, &mut ctx, sections, bracketed_iris)
+        Self::from_term_chunks(chunks, &mut ctx, sections, bracketed_iris, values)
     }
 }

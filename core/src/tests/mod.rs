@@ -61,6 +61,7 @@ mod spread;
 mod streaming;
 mod term_order;
 mod unique_quads;
+mod value_columns;
 mod view_runs;
 mod wide_codes;
 mod wide_row_ids;
@@ -1017,20 +1018,27 @@ pub(crate) async fn mapped_file(
 pub(crate) fn dict_term_column(
     native: &crate::store::persist::native_file::NativeStoreFile,
 ) -> vortex_layout::LayoutRef {
-    use crate::io::container::DICT_COMPONENT_NAME;
     use crate::store::layouts::dictionary::storage::COL_DICT_TERM;
+    dict_column(native, COL_DICT_TERM).expect("the dictionary child has a term column")
+}
+
+/// The layout node of the field `name` of a native store file's dictionary
+/// child, as written; `None` when the child has no such field.
+pub(crate) fn dict_column(
+    native: &crate::store::persist::native_file::NativeStoreFile,
+    name: &str,
+) -> Option<vortex_layout::LayoutRef> {
+    use crate::io::container::DICT_COMPONENT_NAME;
     use vortex_layout::LayoutChildType;
     let child = native
         .component_layout(DICT_COMPONENT_NAME)
         .unwrap()
         .expect("the file carries a dictionary component");
-    (0..child.nslots())
-        .find_map(|i| {
-            matches!(child.slot_type(i), Some(LayoutChildType::Field(ref n)) if n.as_ref() == COL_DICT_TERM)
-                .then(|| child.slot(i).ok().flatten())
-                .flatten()
-        })
-        .expect("the dictionary child has a term column")
+    (0..child.nslots()).find_map(|i| {
+        matches!(child.slot_type(i), Some(LayoutChildType::Field(ref n)) if n.as_ref() == name)
+            .then(|| child.slot(i).ok().flatten())
+            .flatten()
+    })
 }
 
 /// A `{s, p, o, g}` struct of four identical non-nullable u64 columns

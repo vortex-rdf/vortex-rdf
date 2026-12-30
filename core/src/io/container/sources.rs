@@ -433,24 +433,38 @@ fn records_value_counts() -> bool {
     true
 }
 
-/// The dictionary child's strategy: every source chunk written verbatim as
-/// one flat leaf under a chunked node (no sampling, no re-encoding), so the
-/// leaves are the self-contained FSST windows (`TermDictionary::compress`)
-/// the file-backed dictionary reads. The term column carries no zone map:
-/// its terms are in the dictionary's order, not their bytes', so the least
-/// and greatest bytes of a window bound no search, and each window's first
-/// and last term are written beside the child instead
-/// ([`dict_bounds_strategy`]).
-pub(crate) fn dict_child_strategy() -> Arc<dyn vortex_layout::LayoutStrategy> {
+/// The dictionary child's strategy. The term column's chunks are each
+/// written verbatim as one flat leaf under a chunked node (no sampling, no
+/// re-encoding), so the leaves are the self-contained FSST windows
+/// (`TermDictionary::compress`) the file-backed dictionary reads. The term
+/// column carries no zone map: its terms are in the dictionary's order, not
+/// their bytes', so the least and greatest bytes of a window bound no
+/// search, and each window's first and last term are written beside the
+/// child instead ([`dict_bounds_strategy`]). Each of `value_fields`, the
+/// child's value columns, is written a leaf a piece
+/// ([`PieceStrategy`](super::pieces::PieceStrategy)): a leaf all null, or
+/// the values of one valued part's terms of one window, compressed with the
+/// [`store_compressor`].
+pub(crate) fn dict_child_strategy<'a>(
+    value_fields: impl IntoIterator<Item = &'a str>,
+) -> Arc<dyn vortex_layout::LayoutStrategy> {
     use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex_layout::layouts::struct_::StructStrategy;
 
-    let leaves = ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
-    Arc::new(StructStrategy::new(
-        Arc::new(FlatLayoutStrategy::default()),
-        Arc::new(leaves),
-    ))
+    let leaves = || Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
+    let mut child = StructStrategy::new(Arc::new(FlatLayoutStrategy::default()), leaves());
+    let mut pieces: Option<Arc<dyn vortex_layout::LayoutStrategy>> = None;
+    for field in value_fields {
+        let pieces = pieces.get_or_insert_with(|| {
+            Arc::new(super::pieces::PieceStrategy::new(
+                leaves(),
+                store_compressor().build(),
+            ))
+        });
+        child = child.with_field_writer(field, Arc::clone(pieces));
+    }
+    Arc::new(child)
 }
 
 /// The strategy of the dictionary's window bounds

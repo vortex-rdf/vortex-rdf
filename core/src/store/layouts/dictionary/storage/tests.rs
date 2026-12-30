@@ -358,8 +358,14 @@ fn windows_sharing_one_table_read_alike() {
                 .into_array()
         })
         .collect();
-    let old =
-        TermDictionary::from_term_chunks(windows, &mut ctx, sections_of(&terms), true).unwrap();
+    let old = TermDictionary::from_term_chunks(
+        windows,
+        &mut ctx,
+        sections_of(&terms),
+        true,
+        Default::default(),
+    )
+    .unwrap();
     assert_eq!(old.terms.chunks.len(), 1_000usize.div_ceil(64));
     let built = TermDictionary::compress_windowed(plain, 64).unwrap();
     for (i, term) in terms.iter().enumerate() {
@@ -387,6 +393,7 @@ fn plaintext_terms_adopt_canonical() {
         &mut ctx,
         sections_of(&terms),
         true,
+        Default::default(),
     )
     .unwrap();
     assert!(matches!(single.terms.chunks[..], [TermChunk::Canonical(_)]));
@@ -398,8 +405,14 @@ fn plaintext_terms_adopt_canonical() {
         column.slice(0..120).unwrap(),
         column.slice(120..300).unwrap(),
     ];
-    let chunked =
-        TermDictionary::from_term_chunks(pieces, &mut ctx, sections_of(&terms), true).unwrap();
+    let chunked = TermDictionary::from_term_chunks(
+        pieces,
+        &mut ctx,
+        sections_of(&terms),
+        true,
+        Default::default(),
+    )
+    .unwrap();
     let c = &chunked.terms;
     assert_eq!(c.chunks.len(), 2);
     assert_eq!((c.starts.span(0), c.starts.span(1)), (0..120, 120..300));
@@ -518,7 +531,14 @@ async fn non_uniform_chunks_write_as_held() {
         column.slice(0..120).unwrap(),
         column.slice(120..300).unwrap(),
     ];
-    let d = TermDictionary::from_term_chunks(pieces, &mut ctx, sections_of(&terms), true).unwrap();
+    let d = TermDictionary::from_term_chunks(
+        pieces,
+        &mut ctx,
+        sections_of(&terms),
+        true,
+        Default::default(),
+    )
+    .unwrap();
     let bytes = crate::tests::write_dict_only_store(&d).await;
     let reread = crate::store::VortexRdfStore::from_bytes(&bytes)
         .await
@@ -557,7 +577,14 @@ async fn uneven_dict_child_point_reads_file_backed() {
         column.slice(0..120).unwrap(),
         column.slice(120..300).unwrap(),
     ];
-    let d = TermDictionary::from_term_chunks(pieces, &mut ctx, sections_of(&terms), true).unwrap();
+    let d = TermDictionary::from_term_chunks(
+        pieces,
+        &mut ctx,
+        sections_of(&terms),
+        true,
+        Default::default(),
+    )
+    .unwrap();
     let bytes = crate::tests::write_dict_only_store(&d).await;
     let file = VORTEX_SESSION
         .open_options()
@@ -630,4 +657,73 @@ fn a_build_records_whether_its_iris_are_bracketed() {
             .bracketed_iris()
     );
     assert!(TermDictionary::empty().bracketed_iris());
+}
+
+/// A dictionary holds one value for each valued term its sections name,
+/// column by column: values of another number, fewer or more, are a
+/// `Deserialization` error naming the column and the two counts, not a
+/// dictionary whose codes would read another term's value.
+#[test]
+fn values_of_another_number_than_the_valued_terms_are_refused() {
+    use crate::error::VortexRdfError;
+    use crate::store::layouts::dictionary::order::TermValue;
+    use crate::store::layouts::dictionary::order::testing::in_order;
+    use crate::store::layouts::dictionary::values::tests::values_of;
+    use crate::store::layouts::dictionary::values::{ColumnValues, ValueColumns};
+
+    const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+    let terms = in_order(vec![
+        "\"x\"".into(),
+        format!("\"true\"^^<{XSD}boolean>"),
+        format!("\"1\"^^<{XSD}integer>"),
+        format!("\"2\"^^<{XSD}integer>"),
+        format!("\"two\"^^<{XSD}integer>"),
+        "<http://example.org/a>".into(),
+    ]);
+    let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+    let adopt = |values: ColumnValues| {
+        let mut ctx = VORTEX_SESSION.create_execution_ctx();
+        TermDictionary::from_term_chunks(
+            vec![plain.clone().into_array()],
+            &mut ctx,
+            sections_of(&terms),
+            true,
+            ValueColumns {
+                values,
+                decimal: None,
+            },
+        )
+    };
+    let refusal = |values: ColumnValues| match adopt(values) {
+        Err(VortexRdfError::Deserialization(message)) => message,
+        Err(other) => panic!("another error: {other}"),
+        Ok(_) => panic!("adopted"),
+    };
+
+    let held = values_of(&terms);
+    assert_eq!((held.boolean().len(), held.int().len()), (1, 2));
+    assert!(adopt(held.clone()).is_ok());
+
+    let none = refusal(ColumnValues::default());
+    assert!(
+        none.contains("boolean") && none.contains('0') && none.contains('1'),
+        "{none}"
+    );
+
+    let mut more = held.clone();
+    more.push(TermValue::Int(3));
+    let more = refusal(more);
+    assert!(
+        more.contains("int") && more.contains('3') && more.contains('2'),
+        "{more}"
+    );
+
+    // A value of a column no section names.
+    let mut stray = held;
+    stray.push(TermValue::Double(1.5));
+    let stray = refusal(stray);
+    assert!(
+        stray.contains("double") && stray.contains('1') && stray.contains('0'),
+        "{stray}"
+    );
 }

@@ -15,7 +15,7 @@ use crate::store::layouts::dictionary::predicates::{
 };
 use crate::store::schema::TermCode;
 
-use super::key::{TermClass, TermKey, TermValue};
+use super::key::{TermClass, TermKey, TermValue, column_of};
 
 /// A value column of the dictionary child: the native values of the valued
 /// terms of the sections that name it, null at every other code.
@@ -40,6 +40,16 @@ pub enum ValueColumn {
 }
 
 impl ValueColumn {
+    /// Every column, in the order of their fields in the dictionary child.
+    pub(crate) const ALL: [ValueColumn; 6] = [
+        ValueColumn::Boolean,
+        ValueColumn::Int,
+        ValueColumn::Decimal,
+        ValueColumn::Float,
+        ValueColumn::Double,
+        ValueColumn::Number,
+    ];
+
     /// The column's field name in the dictionary child.
     pub fn name(self) -> &'static str {
         match self {
@@ -50,6 +60,25 @@ impl ValueColumn {
             ValueColumn::Double => "double",
             ValueColumn::Number => "number",
         }
+    }
+
+    /// The rule the column's values follow, as its field's header names it:
+    /// which terms have a value in the column and what that value is. A
+    /// reader that does not know a field's rule does not read the field.
+    pub fn rule(self) -> &'static str {
+        match self {
+            ValueColumn::Boolean => "xsd-boolean",
+            ValueColumn::Int => "xsd-integer",
+            ValueColumn::Decimal => "xsd-decimal",
+            ValueColumn::Float => "xsd-float",
+            ValueColumn::Double => "xsd-double",
+            ValueColumn::Number => "spelled-number",
+        }
+    }
+
+    /// The column's position in [`ALL`](Self::ALL).
+    pub(crate) fn index(self) -> usize {
+        self as usize
     }
 }
 
@@ -394,6 +423,18 @@ impl TypeSectionMap {
         for (index, &class) in sections.class.iter().enumerate() {
             let label =
                 |i: usize| &sections.labels[sections.label_starts[i]..sections.label_starts[i + 1]];
+            // A lookup reads a needle's column off its class and label.
+            let (named, given) = (sections.column[index], column_of(class, label(index)));
+            if named != given {
+                let name = |column: Option<ValueColumn>| column.map_or("none", ValueColumn::name);
+                return Err(invalid(format!(
+                    "type section {index} ({class:?} {:?}) names the column {}, where this \
+                     version of vortex-rdf reads its terms' values in {}",
+                    label(index),
+                    name(named),
+                    name(given)
+                )));
+            }
             if index > 0 {
                 let before = sections.class[index - 1];
                 let ordered = before < class

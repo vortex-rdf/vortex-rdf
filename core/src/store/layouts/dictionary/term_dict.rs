@@ -29,6 +29,7 @@ use crate::store::schema::TermCode;
 use super::order::TypeSectionMap;
 use super::predicates::{KindRanges, TermPredicate};
 use super::storage::{DictCursor, ResidentChunks};
+use super::values::ValueColumns;
 use super::window_search::{
     Bounded, WindowBounds as _, find_many_inside, group_by_window, search_bounds, search_inside,
 };
@@ -62,6 +63,11 @@ pub(crate) struct TermDictionary {
     /// from. Lets [`filter_codes`](Self::filter_codes) decide a `STR()`
     /// prefix over IRIs by a code range.
     bracketed_iris: bool,
+    /// The values of the valued terms, by column.
+    pub(super) values: ValueColumns,
+    /// By section, where its valued terms' values start among its column's
+    /// ([`ColumnValues::section_starts`](super::values::ColumnValues::section_starts)).
+    value_starts: Box<[usize]>,
 }
 
 /// The rank of `code` in a dictionary of `len` terms from `base`; `None` when
@@ -179,15 +185,19 @@ pub(crate) fn next_dictionary_id() -> u64 {
 impl TermDictionary {
     /// A dictionary over `terms`, which are in the dictionary's order and
     /// whose sections are `sections`, under a fresh identity, its IRIs
-    /// bracketed as `bracketed_iris` says. A `Deserialization` error when
-    /// the sections hold another number of terms.
+    /// bracketed as `bracketed_iris` says, the values of its valued terms
+    /// `values`. A `Deserialization` error when the sections hold another
+    /// number of terms, or name another number of valued terms for a column
+    /// than it holds values.
     pub(super) fn new(
         terms: ResidentChunks,
         sections: TypeSectionMap,
         bracketed_iris: bool,
+        values: ValueColumns,
     ) -> Result<Self> {
         let code_space = CodeSpace::new(terms.len());
         let sections = sections_over(sections, code_space)?;
+        let value_starts = values.values.section_starts(&sections)?;
         Ok(Self {
             id: next_dictionary_id(),
             code_space,
@@ -195,7 +205,25 @@ impl TermDictionary {
             kinds: sections.kind_ranges(),
             sections,
             bracketed_iris,
+            values,
+            value_starts,
         })
+    }
+
+    /// The value of the term `code` in its section's column, read with no
+    /// search; `None` for a term with no value (a term of a tail, or of a
+    /// section with no column) and for a code no term has (a test
+    /// inspection).
+    #[cfg(test)]
+    pub(crate) fn value_at(&self, code: TermCode) -> Option<super::order::TermValue> {
+        let section = self.sections.section(self.sections.section_of_code(code)?);
+        let valued = section.valued();
+        if !valued.contains(&code) {
+            return None;
+        }
+        // Inside the valued part, whose terms the columns hold values for.
+        let at = self.value_starts[section.index()] + (code - valued.start) as usize;
+        self.values.values.get(section.column()?, at)
     }
 
     /// The sections of the terms, by code.
@@ -277,11 +305,36 @@ impl TermDictionary {
         }
     }
 
-    /// The search of `needle` among the codes of its part of its section:
-    /// its code (`Ok`), or that of the first term above it in the order
-    /// (`Err`).
+    /// The ranks `needle` is searched among: those of its part of its
+    /// section, and for a needle with a value the run of that part's terms
+    /// of its value, which the section's column gives with no term read
+    /// ([`ColumnValues::equal_run`](super::values::ColumnValues::equal_run));
+    /// no rank, where the needle would stand, when no term has the value.
+    fn ranks_of(&self, needle: &Needle<'_>) -> Range<usize> {
+        let codes = needle.codes(&self.sections);
+        let ranks = self.code_space.ranks_of(codes.clone());
+        let (Some(value), false) = (needle.key().value(), ranks.is_empty()) else {
+            return ranks;
+        };
+        // The part is its section's valued part, whose first term's value
+        // is the section's first, in the column of the needle's value:
+        // every map's sections name the column their class and label give.
+        let Some(section) = self.sections.section_of_code(codes.start) else {
+            return ranks;
+        };
+        let first = self.value_starts[section];
+        let equal = self
+            .values
+            .values
+            .equal_run(first..first + ranks.len(), value);
+        ranks.start + (equal.start - first)..ranks.start + (equal.end - first)
+    }
+
+    /// The search of `needle` among the ranks it may be at
+    /// ([`ranks_of`](Self::ranks_of)): its code (`Ok`), or that of the
+    /// first term above it in the order (`Err`).
     fn search_needle(&self, needle: &Needle<'_>) -> std::result::Result<TermCode, TermCode> {
-        let ranks = self.code_space.ranks_of(needle.codes(&self.sections));
+        let ranks = self.ranks_of(needle);
         self.search(ranks, |term| needle.cmp(term))
             .map(|rank| self.code_at(rank))
             .map_err(|rank| self.code_at(rank))
@@ -364,7 +417,7 @@ impl TermDictionary {
         let mut order: Vec<usize> = (0..terms.len()).collect();
         order.sort_unstable_by(|&a, &b| needles[a].key().cmp(needles[b].key()));
         let mut codes = vec![None; terms.len()];
-        let ranks = |at: usize| self.code_space.ranks_of(needles[at].codes(&self.sections));
+        let ranks = |at: usize| self.ranks_of(&needles[at]);
         let cmp = |at: usize, term: &[u8]| needles[at].cmp(term);
         let inside = group_by_window(&self.terms, &order, ranks, cmp, |at, rank| {
             codes[at] = Some(self.code_at(rank));

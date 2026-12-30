@@ -24,30 +24,47 @@ use crate::error::Result;
 use crate::session::VORTEX_SESSION;
 use crate::store::array::StrColReader;
 
-use super::order::{TermKey, TypeSectionMap, TypeSectionsBuilder};
+use super::order::{TermKey, TermValue, TypeSectionMap, TypeSectionsBuilder};
+use super::values::{ColumnValues, DecimalExtent, DecimalShape};
 
-/// Where a [`WindowBuilder`] puts each window it compressed, in order.
+/// Where a [`WindowBuilder`] puts each window it compressed, in order, with
+/// the values of the window's valued terms.
 pub(crate) trait WindowSink {
-    fn put(&mut self, window: FSSTArray) -> Result<()>;
+    fn put(&mut self, window: FSSTArray, values: ColumnValues) -> Result<()>;
 }
 
-/// Windows kept in memory: a resident dictionary's chunks
+/// Windows kept in memory, their terms' values end to end: a resident
+/// dictionary's chunks and its value columns
 /// ([`TermDictionary::from_windows`]).
-pub(crate) struct ResidentWindows(Vec<FSSTArray>);
+pub(crate) struct ResidentWindows {
+    windows: Vec<FSSTArray>,
+    values: ColumnValues,
+}
 
 impl ResidentWindows {
     pub(crate) fn new() -> Self {
-        Self(Vec::new())
+        Self {
+            windows: Vec::new(),
+            values: ColumnValues::default(),
+        }
     }
 
+    /// The windows, and the values of their valued terms, every window's
+    /// end to end.
+    pub(crate) fn into_parts(self) -> (Vec<FSSTArray>, ColumnValues) {
+        (self.windows, self.values)
+    }
+
+    #[cfg(test)]
     pub(crate) fn into_arrays(self) -> Vec<FSSTArray> {
-        self.0
+        self.windows
     }
 }
 
 impl WindowSink for ResidentWindows {
-    fn put(&mut self, window: FSSTArray) -> Result<()> {
-        self.0.push(window);
+    fn put(&mut self, window: FSSTArray, values: ColumnValues) -> Result<()> {
+        self.windows.push(window);
+        self.values.append(values);
         Ok(())
     }
 }
@@ -63,6 +80,9 @@ pub(crate) struct Windows {
     pub(crate) sections: TypeSectionMap,
     /// Each window's first and last term, in order.
     pub(crate) bounds: Vec<(Box<str>, Box<str>)>,
+    /// The smallest precision and scale that hold the terms' decimal
+    /// values; `None` when no term has one.
+    pub(crate) decimal: Option<DecimalShape>,
 }
 
 /// Cuts distinct terms, in the dictionary's order, into windows of `window`
@@ -70,12 +90,17 @@ pub(crate) struct Windows {
 /// ([`compress_window`]). A filling window's terms are copied, each once as
 /// it arrives, into the column the compressor reads ([`TermColumn`]); a
 /// dictionary of one window compresses whole. Each term's key is read as it
-/// arrives, for the sections the terms fall in.
+/// arrives, for the sections the terms fall in and for the value a valued
+/// term's column holds, which goes to the sink with the term's window.
 pub(crate) struct WindowBuilder<S> {
     window: usize,
     sink: S,
     /// The filling window's terms.
     terms: TermColumn,
+    /// The values of the filling window's valued terms.
+    values: ColumnValues,
+    /// The extent of every decimal value so far.
+    decimals: DecimalExtent,
     lens: Vec<usize>,
     /// Each compressed window's first and last term.
     bounds: Vec<(Box<str>, Box<str>)>,
@@ -92,6 +117,8 @@ impl<S: WindowSink> WindowBuilder<S> {
             window,
             sink,
             terms: TermColumn::new(),
+            values: ColumnValues::default(),
+            decimals: DecimalExtent::default(),
             lens: Vec::new(),
             bounds: Vec::new(),
             bracketed_iris: true,
@@ -119,6 +146,17 @@ impl<S: WindowSink> WindowBuilder<S> {
             self.last = Some(term.to_owned());
         }
         self.sections.push(&key);
+        if let Some(value) = key.value() {
+            debug_assert_eq!(
+                key.column(),
+                Some(value.column()),
+                "{term:?} has a value of another column than its section's"
+            );
+            if let TermValue::Decimal(units) = value {
+                self.decimals.note(units);
+            }
+            self.values.push(value);
+        }
         self.terms.push(term);
         if self.terms.len() == self.window {
             self.compress_window()?;
@@ -127,16 +165,18 @@ impl<S: WindowSink> WindowBuilder<S> {
     }
 
     /// The filling window, which holds a term at least, compressed and
-    /// handed to the sink, its first and last term recorded.
+    /// handed to the sink with its values, its first and last term
+    /// recorded.
     fn compress_window(&mut self) -> Result<()> {
         let terms = std::mem::replace(&mut self.terms, TermColumn::new());
+        let values = std::mem::take(&mut self.values);
         let column = terms.into_column();
         let reader = StrColReader::new(&column);
         let (first, last) = (reader.str_at(0), reader.str_at(column.len() - 1));
         self.bounds.push((first.into(), last.into()));
         self.lens.push(column.len());
         let window = compress_window(column.into_array())?;
-        self.sink.put(window)
+        self.sink.put(window, values)
     }
 
     /// The sink with every window, the last one compressed here.
@@ -149,6 +189,7 @@ impl<S: WindowSink> WindowBuilder<S> {
             bracketed_iris: self.bracketed_iris,
             sections: self.sections.finish(0)?,
             bounds: self.bounds,
+            decimal: self.decimals.shape(),
         };
         Ok((self.sink, windows))
     }
@@ -169,13 +210,32 @@ fn compress_window(column: ArrayRef) -> Result<FSSTArray> {
     };
     drop(column);
     let packed = bit_packed(fsst.uncompressed_lengths(), &mut ctx)?.into_array();
-    Ok(FSST::try_new_with_symbol_table(
+    let window = FSST::try_new_with_symbol_table(
         fsst.dtype().clone(),
         fsst.symbol_table(),
         fsst.codes(),
         packed,
         &mut ctx,
-    )?)
+    )?;
+    mark_single_elements_sorted(&window.clone().into_array());
+    Ok(window)
+}
+
+/// Mark every array of `window`'s tree that holds one element at most
+/// sorted, strictly. Vortex's decode marks such an array so, whatever its
+/// writer recorded; marked as built, a window spilled and read back is, stat
+/// for stat, the window a resident dictionary holds, and both are written
+/// as the same bytes.
+fn mark_single_elements_sorted(window: &ArrayRef) {
+    use vortex_array::stats::{Precision, Stat};
+
+    for array in window.depth_first_traversal() {
+        if array.len() <= 1 {
+            for stat in [Stat::IsSorted, Stat::IsStrictSorted] {
+                array.statistics().set(stat, Precision::Exact(true.into()));
+            }
+        }
+    }
 }
 
 /// A window's term `lengths`, bit-packed at the width of the longest (one

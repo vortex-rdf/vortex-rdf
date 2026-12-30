@@ -101,6 +101,21 @@ pub enum TermValue {
 }
 
 impl TermValue {
+    /// The scale of a [`Decimal`](Self::Decimal)'s units: 10^-18.
+    pub(crate) const DECIMAL_SCALE: u8 = 18;
+
+    /// The column that holds a value of this type.
+    pub(crate) fn column(self) -> ValueColumn {
+        match self {
+            TermValue::Boolean(_) => ValueColumn::Boolean,
+            TermValue::Int(_) => ValueColumn::Int,
+            TermValue::Decimal(_) => ValueColumn::Decimal,
+            TermValue::Float(_) => ValueColumn::Float,
+            TermValue::Double(_) => ValueColumn::Double,
+            TermValue::Number(_) => ValueColumn::Number,
+        }
+    }
+
     /// Bits that order as the values of one type do, `-0.0` as the `0.0` it
     /// equals.
     pub(crate) fn order_bits(self) -> u128 {
@@ -121,6 +136,22 @@ impl TermValue {
             TermValue::Float(value) => double(f64::from(value)),
             TermValue::Double(value) | TermValue::Number(value) => double(value),
         }
+    }
+}
+
+/// The value column of the section of `class` and `label`: the one that
+/// holds the values of its valued terms, if its class has one.
+pub(super) fn column_of(class: TermClass, label: &str) -> Option<ValueColumn> {
+    match class {
+        TermClass::Boolean => Some(ValueColumn::Boolean),
+        TermClass::Numeric => numeric_type(label).map(|ty| match ty {
+            NumericType::Int => ValueColumn::Int,
+            NumericType::Decimal => ValueColumn::Decimal,
+            NumericType::Float => ValueColumn::Float,
+            NumericType::Double => ValueColumn::Double,
+        }),
+        TermClass::Datatype => Some(ValueColumn::Number),
+        _ => None,
     }
 }
 
@@ -255,17 +286,7 @@ impl<'a> TermKey<'a> {
     /// The value column of the term's section, whether or not the term has
     /// a value in it.
     pub(crate) fn column(&self) -> Option<ValueColumn> {
-        match self.class {
-            TermClass::Boolean => Some(ValueColumn::Boolean),
-            TermClass::Numeric => numeric_type(self.label).map(|ty| match ty {
-                NumericType::Int => ValueColumn::Int,
-                NumericType::Decimal => ValueColumn::Decimal,
-                NumericType::Float => ValueColumn::Float,
-                NumericType::Double => ValueColumn::Double,
-            }),
-            TermClass::Datatype => Some(ValueColumn::Number),
-            _ => None,
-        }
+        column_of(self.class, self.label)
     }
 
     /// The spelling the key was read off.

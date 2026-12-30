@@ -398,3 +398,79 @@ fn a_lookup_reads_only_its_sections_part() {
         assert!(read <= most, "{term:?}: {read} of {most}");
     }
 }
+
+/// A needle with a value is searched by it: its section's column gives the
+/// run of the terms of that value with no term read, and only terms of that
+/// run are decompressed, to tell their spellings apart. A value no term has
+/// reads none, a value one term has reads that term at most, and a value
+/// several spellings share reads a bisection of them at most; a batch reads
+/// no more than its lookups one at a time. Alike from any first code.
+#[test]
+fn a_valued_needle_decompresses_only_terms_of_its_value() {
+    let integer =
+        |lexical: &str| format!("\"{lexical}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    // The even integers below 16,384, each spelled once, and 100 spelled
+    // eight ways; strings before them and IRIs after.
+    let mut terms: Vec<String> = (0..8_192).map(|i| integer(&(2 * i).to_string())).collect();
+    let hundreds = [
+        "0100", "00100", "+100", "000100", "+0100", "0000100", "+00100",
+    ];
+    terms.extend(hundreds.map(integer));
+    terms.extend((0..500).map(|i| format!("\"w{i}\"")));
+    terms.extend((0..500).map(|i| format!("<http://example.org/{i}>")));
+    let terms = in_order(terms);
+    let hundred = TermKey::of(&integer("100")).value();
+    for base in [0, 1 << 33] {
+        let _base = (base > 0).then(|| CodeBase::set(base));
+        // Windows of 4,096 terms cut the integers in three.
+        let dict = dict_of(&terms, 4_096);
+        let code_of = |rank: usize| base + rank as TermCode;
+        let mut rec = Recorder::start();
+        let mut decompressed = || rec.take_count(&Event::TermDecompressed);
+        let (mut integers, mut most_read) = (Vec::new(), 0);
+        for (rank, term) in terms.iter().enumerate() {
+            let value = TermKey::of(term).value();
+            if value.is_none() {
+                continue;
+            }
+            integers.push(term.as_str());
+            // The eight spellings of 100: a bisection of them.
+            let most = if value == hundred { 4 } else { 1 };
+            assert_eq!(dict.encode_exact(term), Some(code_of(rank)), "{term}");
+            let read = decompressed();
+            assert!(read <= most, "encode {term}: {read}");
+            assert_eq!(dict.lower_bound(term), code_of(rank), "{term}");
+            let read = decompressed();
+            assert!(read <= most, "lower_bound {term}: {read}");
+            most_read += most;
+        }
+        assert_eq!(integers.len(), 8_192 + 7);
+
+        // A value no term has: where it would stand, with no term read.
+        for odd in ["1", "4001", "16383", "-5", "20000", "+00077"] {
+            let absent = integer(odd);
+            assert_eq!(dict.encode_exact(&absent), None, "{absent}");
+            assert_eq!(
+                dict.lower_bound(&absent),
+                code_of(rank_of(&terms, &absent)),
+                "{absent}"
+            );
+            assert_eq!(decompressed(), 0, "{absent}");
+        }
+        // A spelling no term has of a value one has: that value's term alone.
+        let respelled = integer("02");
+        assert_eq!(dict.encode_exact(&respelled), None);
+        assert_eq!(
+            dict.lower_bound(&respelled),
+            code_of(rank_of(&terms, &respelled))
+        );
+        assert!(decompressed() <= 2, "two lookups of a value of one term");
+
+        let codes = dict.encode_many(&integers).unwrap();
+        let ranks = (0..terms.len()).filter(|&rank| TermKey::of(&terms[rank]).value().is_some());
+        let want: Vec<Option<TermCode>> = ranks.map(|rank| Some(code_of(rank))).collect();
+        assert_eq!(codes, want);
+        let read = decompressed();
+        assert!(read <= most_read, "a batch read {read} terms");
+    }
+}

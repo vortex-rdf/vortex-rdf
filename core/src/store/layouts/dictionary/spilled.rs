@@ -12,16 +12,17 @@ use futures::StreamExt as _;
 use vortex_array::dtype::DType;
 use vortex_array::serde::{SerializeOptions, SerializedArray};
 use vortex_array::stream::{ArrayStreamAdapter, ArrayStreamExt, SendableArrayStream};
-use vortex_array::{ArrayContext, IntoArray};
+use vortex_array::{ArrayContext, ArrayRef, IntoArray, VortexSessionExecute as _};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_fsst::{FSST, FSSTArray};
 use vortex_session::registry::ReadContext;
 
 use super::bounds;
-use super::order::TypeSectionMap;
-use super::storage::{ChunkStarts, dict_child_chunk};
+use super::order::{TypeSectionMap, ValueColumn};
+use super::storage::ChunkStarts;
 use super::term_dict::{CodeSpace, TermDictionary};
+use super::values::{ColumnValues, DecimalShape, ValueCursor, ValueFields};
 use super::windows::{ResidentWindows, WindowSink, Windows};
 use crate::error::{Result, VortexRdfError};
 use crate::io::container::{NativeComponentSource, NativeComponentWrite};
@@ -29,23 +30,21 @@ use crate::session::VORTEX_SESSION;
 use crate::store::builders::spill::{spill_io_error, spill_open_error};
 use crate::store::schema::TermCode;
 
-/// One window in a [`SpillWindows`] file.
+/// One window in a [`SpillWindows`] file: its array, then the values of
+/// its valued terms ([`ColumnValues::encode_into`]).
 #[derive(Clone, Copy)]
 struct SpilledWindow {
     offset: u64,
+    /// The bytes of the window's array.
     bytes: usize,
     terms: usize,
-}
-
-/// The dtypes of a spilled dictionary: of its windows, and of the
-/// `dictionary` child's chunks, each window wrapped as written.
-struct SpilledDtypes {
-    window: DType,
-    child: DType,
+    /// The number of values of each column, which follow the array.
+    values: [usize; ValueColumn::ALL.len()],
 }
 
 /// Windows appended to one file, each in Vortex's own array serialization,
-/// so it decodes back to the same array.
+/// so it decodes back to the same array, and each followed by the values of
+/// its valued terms.
 pub(crate) struct SpillWindows {
     path: PathBuf,
     /// The directory the file is in, for error messages.
@@ -55,7 +54,8 @@ pub(crate) struct SpillWindows {
     /// The encodings the windows use, which their decode resolves.
     ctx: ArrayContext,
     windows: Vec<SpilledWindow>,
-    dtypes: Option<SpilledDtypes>,
+    /// The dtype of the windows; `None` before the first.
+    dtype: Option<DType>,
 }
 
 impl SpillWindows {
@@ -70,20 +70,17 @@ impl SpillWindows {
             end: 0,
             ctx: ArrayContext::empty(),
             windows: Vec::new(),
-            dtypes: None,
+            dtype: None,
         })
     }
 }
 
 impl WindowSink for SpillWindows {
-    fn put(&mut self, window: FSSTArray) -> Result<()> {
+    fn put(&mut self, window: FSSTArray, values: ColumnValues) -> Result<()> {
         let terms = window.len();
         let window = window.into_array();
-        if self.dtypes.is_none() {
-            self.dtypes = Some(SpilledDtypes {
-                window: window.dtype().clone(),
-                child: dict_child_chunk(window.clone())?.dtype().clone(),
-            });
+        if self.dtype.is_none() {
+            self.dtype = Some(window.dtype().clone());
         }
         let options = SerializeOptions {
             offset: 0,
@@ -96,12 +93,18 @@ impl WindowSink for SpillWindows {
                 .map_err(|e| spill_io_error(&self.dir, "write", e))?;
             bytes += buffer.len();
         }
+        let mut encoded = Vec::new();
+        values.encode_into(&mut encoded);
+        self.file
+            .write_all(&encoded)
+            .map_err(|e| spill_io_error(&self.dir, "write", e))?;
         self.windows.push(SpilledWindow {
             offset: self.end,
             bytes,
             terms,
+            values: values.counts(),
         });
-        self.end += bytes as u64;
+        self.end += (bytes + encoded.len()) as u64;
         Ok(())
     }
 }
@@ -115,13 +118,20 @@ pub(crate) struct SpilledDictionary {
     path: PathBuf,
     windows: Vec<SpilledWindow>,
     read_ctx: ReadContext,
-    dtypes: SpilledDtypes,
+    /// The dtype of the windows.
+    window: DType,
+    /// The value columns of the `dictionary` child, and the dtype of its
+    /// chunks: each window's terms with its values beside them.
+    fields: ValueFields,
+    child: DType,
     starts: ChunkStarts,
     bracketed_iris: bool,
     /// The terms' sections, the first term at code 0.
     sections: TypeSectionMap,
     /// Each window's first and last term, as its builder recorded them.
     bounds: Vec<(Box<str>, Box<str>)>,
+    /// The precision and scale of the decimal column.
+    decimal: Option<DecimalShape>,
     code_space: CodeSpace,
     /// What keeps the file: the build's spill directory guard.
     _keep: Arc<dyn Any + Send + Sync>,
@@ -142,14 +152,15 @@ impl SpilledDictionary {
             file,
             ctx,
             windows,
-            dtypes,
+            dtype,
             ..
         } = spill;
         file.into_inner()
             .map_err(|e| spill_io_error(&dir, "write", e.into_error()))?;
-        let dtypes = dtypes.ok_or_else(|| {
+        let window = dtype.ok_or_else(|| {
             VortexRdfError::InvalidOperation("a spilled dictionary holds no window".into())
         })?;
+        let fields = ValueFields::of(&built.sections, built.decimal)?;
         debug_assert!(
             windows
                 .iter()
@@ -162,12 +173,15 @@ impl SpilledDictionary {
             path,
             windows,
             read_ctx: ReadContext::new(ctx.to_ids()),
-            dtypes,
+            window,
+            child: fields.child_dtype(),
+            fields,
             code_space: CodeSpace::new(starts.len()),
             starts,
             bracketed_iris: built.bracketed_iris,
             sections: built.sections,
             bounds: built.bounds,
+            decimal: built.decimal,
             _keep: keep,
         })
     }
@@ -181,26 +195,49 @@ impl SpilledDictionary {
         self.code_space.code_at(rank)
     }
 
-    /// Window `w`, read and decoded.
-    fn window(&self, w: usize) -> Result<FSSTArray> {
-        let SpilledWindow {
-            offset,
-            bytes,
-            terms,
-        } = self.windows[w];
+    /// The `bytes` bytes of the spill file from `offset`.
+    fn read(&self, offset: u64, bytes: usize) -> Result<Vec<u8>> {
         let dir = self.path.parent().unwrap_or(&self.path);
         let mut file = File::open(&self.path).map_err(|e| spill_open_error(dir, e))?;
         let mut buf = vec![0u8; bytes];
         file.seek(SeekFrom::Start(offset))
             .and_then(|_| file.read_exact(&mut buf))
             .map_err(|e| spill_io_error(dir, "read", e))?;
+        Ok(buf)
+    }
+
+    /// Window `w`, read and decoded.
+    fn window(&self, w: usize) -> Result<FSSTArray> {
+        let SpilledWindow {
+            offset,
+            bytes,
+            terms,
+            ..
+        } = self.windows[w];
+        let buf = self.read(offset, bytes)?;
         let serialized = SerializedArray::try_from(ByteBuffer::from(buf))?;
-        let array =
-            serialized.decode(&self.dtypes.window, terms, &self.read_ctx, &VORTEX_SESSION)?;
+        let array = serialized.decode(&self.window, terms, &self.read_ctx, &VORTEX_SESSION)?;
         array.try_downcast::<FSST>().map_err(|other| {
             VortexRdfError::Deserialization(format!(
                 "a spilled dictionary window decoded as {}, not FSST",
                 other.encoding_id()
+            ))
+        })
+    }
+
+    /// The values of window `w`'s valued terms, read back.
+    pub(crate) fn window_values(&self, w: usize) -> Result<ColumnValues> {
+        let SpilledWindow {
+            offset,
+            bytes,
+            values,
+            ..
+        } = self.windows[w];
+        let encoded = self.read(offset + bytes as u64, ColumnValues::encoded_len(values))?;
+        ColumnValues::decode(values, &encoded).ok_or_else(|| {
+            VortexRdfError::Deserialization(format!(
+                "a spilled dictionary window's values read back as {} bytes",
+                encoded.len()
             ))
         })
     }
@@ -210,6 +247,7 @@ impl SpilledDictionary {
     /// the windows back one at a time.
     pub(crate) fn to_write(self: &Arc<Self>) -> Result<NativeComponentWrite> {
         TermDictionary::write_component(
+            &self.fields,
             &self.sections,
             self.bracketed_iris,
             Arc::new(SpilledWindowsSource(Arc::clone(self))),
@@ -227,37 +265,52 @@ impl SpilledDictionary {
     pub(crate) fn to_resident(&self) -> Result<TermDictionary> {
         let mut windows = ResidentWindows::new();
         for w in 0..self.windows.len() {
-            windows.put(self.window(w)?)?;
+            windows.put(self.window(w)?, self.window_values(w)?)?;
         }
         let built = Windows {
             lens: self.windows.iter().map(|w| w.terms).collect(),
             bracketed_iris: self.bracketed_iris,
             sections: self.sections.clone(),
             bounds: self.bounds.clone(),
+            decimal: self.decimal,
         };
         TermDictionary::from_windows(windows, built)
     }
 }
 
-/// A spilled dictionary's windows, wrapped as the `dictionary` child's
-/// chunks, read back in order each time the writer opens it.
+/// A spilled dictionary's windows as the `dictionary` child's chunks, each
+/// with the values of its valued terms beside its terms, read back in order
+/// each time the writer opens it.
 struct SpilledWindowsSource(Arc<SpilledDictionary>);
+
+impl SpilledDictionary {
+    /// Window `w` as a chunk of the `dictionary` child, as a
+    /// [`TermDictionary`] of the same windows hands it over.
+    fn child_chunk(&self, w: usize) -> Result<ArrayRef> {
+        let ranks = self.starts.span(w);
+        let mut ctx = VORTEX_SESSION.create_execution_ctx();
+        self.fields.chunk(
+            self.window(w)?.into_array(),
+            &self.sections,
+            ranks.start as TermCode..ranks.end as TermCode,
+            &self.window_values(w)?,
+            &mut ValueCursor::default(),
+            &mut ctx,
+        )
+    }
+}
 
 impl NativeComponentSource for SpilledWindowsSource {
     fn dtype(&self) -> &DType {
-        &self.0.dtypes.child
+        &self.0.child
     }
 
     fn open(&self) -> VortexResult<SendableArrayStream> {
         let dict = Arc::clone(&self.0);
-        let chunks = futures::stream::iter(0..dict.windows.len()).map(move |w| {
-            let chunk = dict
-                .window(w)
-                .and_then(|window| dict_child_chunk(window.into_array()));
-            chunk.map_err(Into::into)
-        });
+        let chunks = futures::stream::iter(0..dict.windows.len())
+            .map(move |w| dict.child_chunk(w).map_err(Into::into));
         Ok(ArrayStreamExt::boxed(ArrayStreamAdapter::new(
-            self.0.dtypes.child.clone(),
+            self.0.child.clone(),
             chunks,
         )))
     }
@@ -310,6 +363,47 @@ mod tests {
         assert_eq!(chunks, chunks_of(&from_resident).await);
         // Twice: the writer may open a source again.
         assert_eq!(chunks_of(&from_spilled).await, chunks);
+    }
+
+    /// A last window of one term too: Vortex's decode marks an array of one
+    /// element sorted, so the window as built says so already, and the one
+    /// read back from the spill file is the one a resident dictionary
+    /// holds.
+    #[tokio::test]
+    async fn a_spilled_window_of_one_term_writes_what_a_held_one_writes() {
+        let terms = sorted_terms(9);
+        let (resident, spilled) = both(&terms, 4);
+        let (from_resident, from_spilled) =
+            (resident.to_write().unwrap(), spilled.to_write().unwrap());
+        let chunks = chunks_of(&from_spilled).await;
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks == chunks_of(&from_resident).await, "other chunks");
+    }
+
+    /// With valued terms too: a spilled dictionary reads each window's
+    /// values back beside its terms, and writes the descriptor and the
+    /// chunks the resident one writes, a field per column and its pieces.
+    #[tokio::test]
+    async fn a_spilled_dictionary_writes_the_value_columns_the_resident_one_writes() {
+        use crate::store::layouts::dictionary::order::testing::{
+            generated_terms, in_order, mixed_terms,
+        };
+
+        for (terms, window) in [
+            (in_order(mixed_terms()), 7),
+            (in_order(generated_terms(3_000, 3)), 64),
+            (in_order(generated_terms(3_000, 3)), 3_000),
+        ] {
+            let (resident, spilled) = both(&terms, window);
+            let (from_resident, from_spilled) =
+                (resident.to_write().unwrap(), spilled.to_write().unwrap());
+            assert!(from_resident.descriptor.rules.len() > 3, "value columns");
+            assert_eq!(from_spilled.descriptor, from_resident.descriptor);
+            assert_eq!(from_spilled.source.dtype(), from_resident.source.dtype());
+            let chunks = chunks_of(&from_spilled).await;
+            assert_eq!(chunks.len(), terms.len().div_ceil(window));
+            assert!(chunks == chunks_of(&from_resident).await, "other chunks");
+        }
     }
 
     /// A spilled dictionary writes the window bounds the resident one
@@ -388,6 +482,29 @@ mod tests {
             })
             .collect();
         assert_eq!(reader_terms, terms);
+    }
+
+    /// Each window is spilled with the values of its valued terms, of every
+    /// column, and reads them back as its builder handed them over.
+    #[test]
+    fn a_spilled_window_reads_back_the_values_of_its_valued_terms() {
+        use crate::store::layouts::dictionary::order::testing::{
+            generated_terms, in_order, mixed_terms,
+        };
+        use crate::store::layouts::dictionary::values::ColumnValues;
+        use crate::store::layouts::dictionary::values::tests::values_of;
+
+        for terms in [mixed_terms(), generated_terms(3_000, 3)] {
+            let terms = in_order(terms);
+            let (_, spilled) = both(&terms, 64);
+            let mut all = ColumnValues::default();
+            for (w, slice) in terms.chunks(64).enumerate() {
+                let values = spilled.window_values(w).unwrap();
+                assert_eq!(values, values_of(slice), "window {w}");
+                all.append(values);
+            }
+            assert_eq!(all, values_of(&terms));
+        }
     }
 
     #[test]

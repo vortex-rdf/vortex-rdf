@@ -8,6 +8,7 @@ use crate::io::container;
 use crate::io::read;
 use crate::session::VORTEX_SESSION;
 use crate::store::indexes::{ComponentIdentity, adopt_component, check_component_rows};
+use crate::store::layouts::dictionary::values::ValueFields;
 use crate::store::layouts::dictionary::{TermDictionary, TypeSectionMap};
 use crate::store::layouts::{DictAccess, LayoutStrategy};
 use crate::store::predicate_counts::PredicateStats;
@@ -235,6 +236,12 @@ impl ComponentRoster {
                         )
                     })?;
                     roster.dict_sections = TypeSectionMap::from_wire(sections, 0)?;
+                    // Its value columns are read by what it declares of them.
+                    ValueFields::declared(
+                        &descriptor.dtype,
+                        &descriptor.rules,
+                        &roster.dict_sections,
+                    )?;
                 }
                 ComponentKind::Index(identity) => {
                     roster.index_children.push(IndexChild { identity, slot })
