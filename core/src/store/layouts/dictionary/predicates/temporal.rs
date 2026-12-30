@@ -410,7 +410,7 @@ impl Temporal {
             return Verdict::Unknown;
         };
         match read_temporal(self.ty, &lexical) {
-            Reading::Held(moment) if self.is_zoned(moment.tz_offset().is_some()) => self
+            Reading::Held(moment) if self.compares_with(moment.tz_offset().is_some()) => self
                 .orderings(moment.order())
                 .map_or(Verdict::Unknown, |orderings| {
                     Standing::of(orderings).verdict(op)
@@ -423,13 +423,13 @@ impl Temporal {
     /// Whether the constant is in the columns' range and has a timezone
     /// (`zoned`) or has none: whether it is compared with the values that
     /// have one, or with those that have none.
-    fn is_zoned(&self, zoned: bool) -> bool {
+    fn compares_with(&self, zoned: bool) -> bool {
         self.moment
             .is_some_and(|own| own.tz_offset().is_some() == zoned)
     }
 
     /// The orderings a held value of the constant's type, [zoned as it
-    /// is](Self::is_zoned) and in the order at `order` ([`Moment::order`]),
+    /// is](Self::compares_with) and in the order at `order` ([`Moment::order`]),
     /// may take against the constant: one, twice, but beside a constant
     /// between two microseconds, which a reader that keeps microseconds
     /// takes for either of the two. `None` for a constant out of the
@@ -487,7 +487,7 @@ impl Temporal {
     pub(super) fn part_verdict(&self, class: TermClass, valued: bool) -> PartVerdict {
         let zoned = class == TermClass::TemporalZoned;
         match (valued, zoned) {
-            (true, _) if self.is_zoned(zoned) => PartVerdict::ByValue,
+            (true, _) if self.compares_with(zoned) => PartVerdict::ByValue,
             // Only one of the two has a timezone, or the constant is out of
             // range.
             (true, _) => PartVerdict::All(Verdict::Unknown),

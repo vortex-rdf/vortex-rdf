@@ -111,7 +111,9 @@ impl ZonedDates<'_> {
     pub(crate) fn equal_run(&self, value: TermValue) -> Range<usize> {
         let needle = value.order_bits();
         let first = self.first_not(|held| held.order_bits() < needle);
-        let past = self.first_not(|held| held.order_bits() <= needle);
+        let past = lower_bound_by(first..self.days.len(), |at| {
+            self.get(at).is_some_and(|held| held.order_bits() == needle)
+        });
         first..past
     }
 }
