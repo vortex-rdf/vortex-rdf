@@ -1,7 +1,8 @@
 //! A [`FileBackedDict`]'s value columns, read a leaf at a time. Each
 //! column's flat leaves are listed when the handle opens, with no read; a
 //! leaf is decoded where a verdict, a lookup or a read of values by code
-//! ([`FileBackedDict::values_of_codes`]) needs the values of its rows, and
+//! ([`FileBackedDict::values_of_codes`],
+//! [`FileBackedDict::values_of_range`]) needs the values of its rows, and
 //! kept in a byte-bounded, least-recently-used cache
 //! ([`VALUE_CACHE_BYTES`] per open file). A search of a section's values
 //! asks the windows' bounds first, whose terms give their values with no
@@ -12,7 +13,7 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use futures::{StreamExt as _, TryStreamExt as _};
+use futures::{Stream, StreamExt as _, TryStreamExt as _};
 use vortex_array::VortexSessionExecute;
 use vortex_layout::layouts::flat::FlatLayout;
 use vortex_layout::layouts::struct_::Struct as StructLayout;
@@ -26,7 +27,9 @@ use crate::store::array::trusted_str;
 use crate::store::schema::TermCode;
 
 use super::super::order::{TermKey, TermValue, TypeSection, ValueColumn};
-use super::super::values::by_code::{CodeValuesBuilder, valued_positions};
+use super::super::values::by_code::{
+    CodeValuesBuilder, check_range, valued_positions, valued_runs,
+};
 use super::super::values::{CodeValues, ColumnValues, DecimalShape, Piece, pieces};
 use super::super::verdicts::{VerdictReads, column_of};
 use super::super::window_search::{Bounded, WindowBounds as _, search_bounds};
@@ -64,6 +67,41 @@ pub(super) struct LeafValues {
     /// of each beside where its values start among `values`. One run in a
     /// leaf this crate wrote, which is all values.
     runs: Box<[(Range<usize>, usize)]>,
+    /// Test hook: counts the leaf among its handle's while it is alive.
+    #[cfg(test)]
+    _alive: AliveLeaf,
+}
+
+/// Test hook: how many decoded leaves of one handle are alive, kept or in
+/// use, and the most there were at once since open.
+#[cfg(test)]
+#[derive(Default)]
+struct LeavesAlive {
+    alive: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+/// Test hook: one decoded leaf in its handle's count, until it is dropped.
+#[cfg(test)]
+struct AliveLeaf(Arc<LeavesAlive>);
+
+#[cfg(test)]
+impl AliveLeaf {
+    fn counted(leaves: &Arc<LeavesAlive>) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let alive = leaves.alive.fetch_add(1, Relaxed) + 1;
+        leaves.peak.fetch_max(alive, Relaxed);
+        Self(Arc::clone(leaves))
+    }
+}
+
+#[cfg(test)]
+impl Drop for AliveLeaf {
+    fn drop(&mut self) {
+        self.0
+            .alive
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl LeafValues {
@@ -91,6 +129,9 @@ pub(super) struct ValueLeaves {
     /// Test hook: leaves decoded from their segments since open.
     #[cfg(test)]
     read: std::sync::atomic::AtomicUsize,
+    /// Test hook: the decoded leaves alive.
+    #[cfg(test)]
+    alive: Arc<LeavesAlive>,
 }
 
 impl ValueLeaves {
@@ -154,6 +195,8 @@ impl ValueLeaves {
             cache: Mutex::new(ValueCache::new(budget)),
             #[cfg(test)]
             read: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            alive: Arc::default(),
         }))
     }
 
@@ -175,6 +218,13 @@ impl ValueLeaves {
     #[cfg(test)]
     pub(super) fn debug_read(&self) -> usize {
         self.read.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The most decoded leaves alive at once since open (a test
+    /// inspection).
+    #[cfg(test)]
+    pub(super) fn debug_peak(&self) -> usize {
+        self.alive.peak.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// What the kept leaves are charged (a test inspection).
@@ -254,6 +304,8 @@ impl Windows {
         let decoded = Arc::new(LeafValues {
             values,
             runs: runs.into(),
+            #[cfg(test)]
+            _alive: AliveLeaf::counted(&self.values.alive),
         });
         Ok(self.values.cache().keep(key, decoded, bytes))
     }
@@ -295,6 +347,47 @@ impl Windows {
             located.push((at, position));
         })?;
         missing.map(|()| located)
+    }
+
+    /// `(leaf, ranks)` for the codes of `codes` with a value in `column`,
+    /// ascending: their ranks cut where a section or a leaf ends, each cut
+    /// beside its leaf's place among the column's, found with no read.
+    /// `codes` is a range [`check_range`] takes.
+    fn located_runs(
+        &self,
+        column: ValueColumn,
+        codes: Range<TermCode>,
+    ) -> Result<Vec<(usize, Range<usize>)>> {
+        let leaves = &self.values.leaves[column.index()];
+        let mut located = Vec::new();
+        for (_, run) in valued_runs(&self.sections, column, codes) {
+            let mut ranks = self.code_space.ranks_of(run);
+            while !ranks.is_empty() {
+                let at = self.leaf_of(column, ranks.start)?;
+                let end = ranks.end.min(leaves[at].ranks.end);
+                located.push((at, ranks.start..end));
+                ranks.start = end;
+            }
+        }
+        Ok(located)
+    }
+
+    /// The leaves of `column` at the places `parts`, decoded, each beside
+    /// its place and in the order of `parts`: the kept ones, and the reads
+    /// of the others overlapped. The stream holds no more leaves than it
+    /// reads at once, so a caller that drops each one before it takes the
+    /// next holds that many at most.
+    fn value_leaves(
+        &self,
+        column: ValueColumn,
+        parts: impl Iterator<Item = usize>,
+    ) -> impl Stream<Item = Result<(usize, Arc<LeafValues>)>> {
+        futures::stream::iter(parts)
+            .map(move |at| async move {
+                let leaf = self.value_leaf_at(column, at).await?;
+                Ok((at, leaf))
+            })
+            .buffered(available_parallelism().max(4))
     }
 
     /// The value of the term at `rank`, a valued term of a section of
@@ -410,12 +503,7 @@ impl FileBackedDict {
             (lo.min(at), hi.max(at + 1))
         });
         let grouped = Grouped::by_part(&located, lo..hi);
-        let mut leaves = futures::stream::iter(grouped.parts())
-            .map(|at| async move {
-                let leaf = inner.value_leaf_at(column, at).await?;
-                Ok::<_, VortexRdfError>((at, leaf))
-            })
-            .buffered(available_parallelism().max(4));
+        let mut leaves = inner.value_leaves(column, grouped.parts());
         // Each position of a leaf beside its value's index there; one
         // buffer, carried from leaf to leaf.
         let mut placed: Vec<(usize, usize)> = Vec::new();
@@ -431,6 +519,39 @@ impl FileBackedDict {
                 placed.push((position, held + (rank - run.start)));
             }
             rows.put_each(&leaf.values, placed.drain(..));
+        }
+        Ok(rows.finish())
+    }
+
+    /// `TermDictionary::values_of_range` over the file, by the steps of
+    /// [`values_of_codes`](Self::values_of_codes): the range is checked and
+    /// its values placed in their leaves before a leaf is read, each leaf
+    /// is taken once, whatever sections it holds, and let go once its values
+    /// are copied out.
+    pub(crate) async fn values_of_range(
+        &self,
+        column: ValueColumn,
+        codes: Range<TermCode>,
+    ) -> Result<CodeValues> {
+        let inner = &*self.0;
+        let len = check_range(&inner.sections, &codes)?;
+        let located = inner.located_runs(column, codes.clone())?;
+        let mut rows = CodeValuesBuilder::nulls(column, len, inner.values.decimal);
+        // The rank of the first row.
+        let first = inner.code_space.ranks_of(codes).start;
+        let mut parts: Vec<usize> = located.iter().map(|&(at, _)| at).collect();
+        parts.dedup();
+        let mut leaves = inner.value_leaves(column, parts.into_iter());
+        let mut runs = located.iter().peekable();
+        while let Some((at, leaf)) = leaves.try_next().await? {
+            while let Some((_, ranks)) = runs.next_if(|(part, _)| *part == at) {
+                // One section's rows in one leaf are inside one run of it.
+                let (run, held) = leaf
+                    .run_of(ranks.start)
+                    .ok_or_else(|| no_value(column, ranks.start))?;
+                let held = held + (ranks.start - run.start);
+                rows.put_run(ranks.start - first, &leaf.values, held..held + ranks.len());
+            }
         }
         Ok(rows.finish())
     }

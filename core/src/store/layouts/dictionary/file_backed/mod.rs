@@ -11,8 +11,8 @@
 //! ([`WINDOW_CACHE_BYTES`](cache::WINDOW_CACHE_BYTES) per open file). The
 //! value columns stay in the file too, and are read a leaf at a time
 //! ([`values`]): where a predicate's verdicts need a section's values,
-//! where a needle with a value is searched by it, and where a list of codes
-//! asks for their values. A child no window search can address is lifted
+//! where a needle with a value is searched by it, and where a list or a
+//! range of codes asks for their values. A child no window search can address is lifted
 //! resident instead ([`store::persist::open`](crate::store::persist::open)).
 //!
 //! [`open`] reads the child's shape and window bounds when the handle opens,

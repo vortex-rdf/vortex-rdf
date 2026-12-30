@@ -491,4 +491,18 @@ impl DictReader {
             DictAccess::FileBacked(dict) => dict.values_of_codes(column, codes).await,
         }
     }
+
+    /// See [`DictSnapshot::values_of_range`]. A file-backed dictionary reads
+    /// only the leaves of the column that hold the range's values, each once
+    /// per call, and no term.
+    pub async fn values_of_range(
+        &self,
+        column: ValueColumn,
+        codes: Range<TermCode>,
+    ) -> Result<CodeValues> {
+        match &self.0 {
+            DictAccess::Resident(dict) => dict.values_of_range(column, codes),
+            DictAccess::FileBacked(dict) => dict.values_of_range(column, codes).await,
+        }
+    }
 }

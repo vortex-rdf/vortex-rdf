@@ -25,6 +25,7 @@ fn dictionary_reads_are_send() {
         assert_send(&reader.decode(0));
         assert_send(&reader.decode_many(&[]));
         assert_send(&reader.values_of_codes(crate::ValueColumn::Int, &[]));
+        assert_send(&reader.values_of_range(crate::ValueColumn::Int, 0..0));
     }
     let _ = check;
 }

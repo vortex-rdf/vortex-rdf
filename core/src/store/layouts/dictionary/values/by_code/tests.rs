@@ -83,42 +83,59 @@ fn values_of_codes_are_the_values_their_spellings_give() {
     }
 }
 
-/// A range reads as the list of its codes does: every row set and none
-/// descending inside a valued part, null over a tail and over the sections
-/// of other columns.
+/// A range reads as the list of its codes does, bit for bit and at any code
+/// base: every row set and none descending inside a valued part, null over a
+/// tail and over the sections of other columns, wherever the range starts
+/// and ends.
 #[test]
 fn values_of_a_range_are_the_columns_slice() {
-    let (dict, terms) = dictionary(every_kind_of_term());
-    let dict = DictSnapshot(Arc::new(dict));
-    let len = terms.len() as TermCode;
-    let same = |column, codes: Range<TermCode>| {
-        let list: Vec<TermCode> = codes.clone().collect();
-        let read = dict.values_of_range(column, codes).unwrap();
-        assert_eq!(read, dict.values_of_codes(column, &list).unwrap());
-        read
-    };
-    let (mut valued, mut tails) = (0, 0);
-    for section in dict.sections().iter() {
-        let Some(column) = section.column() else {
-            continue;
+    for base in [0, 1 << 33] {
+        let _base = (base > 0).then(|| CodeBase::set(base));
+        let (dict, terms) = dictionary(every_kind_of_term());
+        let dict = DictSnapshot(Arc::new(dict));
+        let len = terms.len() as TermCode;
+        let same = |column, codes: Range<TermCode>| {
+            let codes_of: Vec<TermCode> = codes.clone().collect();
+            let list = dict.values_of_codes(column, &codes_of).unwrap();
+            let read = dict.values_of_range(column, codes).unwrap();
+            assert_eq!(read, list);
+            assert_eq!(
+                format!("{:?}", rows_of(&read)),
+                format!("{:?}", rows_of(&list))
+            );
+            read
         };
-        let read = same(column, section.valued());
-        assert!(read.validity.all_true());
-        let bits: Vec<u128> = rows_of(&read)
-            .iter()
-            .map(|v| v.unwrap().order_bits())
-            .collect();
-        assert!(bits.windows(2).all(|pair| pair[0] <= pair[1]));
-        valued += bits.len();
-        let whole = same(column, section.codes());
-        let tail = section.tail().end - section.tail().start;
-        assert_eq!(whole.validity.false_count() as TermCode, tail);
-        tails += tail;
-    }
-    assert!(valued > 100 && tails > 0);
-    for column in ValueColumn::ALL {
-        same(column, 0..len); // every section
-        same(column, len / 3..len / 3); // no code
+        let (mut valued, mut tails, mut inside) = (0, 0, 0);
+        for section in dict.sections().iter() {
+            let Some(column) = section.column() else {
+                continue;
+            };
+            let part = section.valued();
+            let read = same(column, part.clone());
+            assert!(read.validity.all_true());
+            let bits: Vec<u128> = rows_of(&read)
+                .iter()
+                .map(|v| v.unwrap().order_bits())
+                .collect();
+            assert!(bits.windows(2).all(|pair| pair[0] <= pair[1]));
+            valued += bits.len();
+            if bits.len() >= 3 {
+                let read = same(column, part.start + 1..part.end - 1);
+                assert!(read.validity.all_true());
+                assert_eq!(read.validity.len(), bits.len() - 2);
+                inside += 1;
+            }
+            let whole = same(column, section.codes());
+            let tail = section.tail().end - section.tail().start;
+            assert_eq!(whole.validity.false_count() as TermCode, tail);
+            tails += tail;
+        }
+        assert!(valued > 100 && tails > 0 && inside > 0);
+        for column in ValueColumn::ALL {
+            same(column, base..base + len); // every section
+            same(column, base + len / 3..base + 2 * len / 3); // across sections
+            same(column, base + len / 3..base + len / 3); // no code
+        }
     }
 }
 
@@ -166,8 +183,8 @@ fn decimals_read_in_the_columns_precision_and_scale() {
 }
 
 /// A code no term has, alone or among good ones, and a range that is
-/// reversed or leaves the dictionary are `InvalidInput`; no code at all
-/// reads as no row.
+/// reversed or leaves the dictionary at either end are `InvalidInput`; no
+/// code at all reads as no row.
 #[test]
 fn codes_outside_the_dictionary_are_invalid_input() {
     for base in [0, 1 << 33] {
@@ -192,6 +209,9 @@ fn codes_outside_the_dictionary_are_invalid_input() {
         invalid(dict.values_of_range(ValueColumn::Int, base..end + 1));
         invalid(dict.values_of_range(ValueColumn::Int, end + 1..end + 1));
         invalid(dict.values_of_range(ValueColumn::Int, end..base)); // reversed
+        if base > 0 {
+            invalid(dict.values_of_range(ValueColumn::Int, base - 1..end));
+        }
         let none = dict.values_of_range(ValueColumn::Int, end..end).unwrap();
         assert_eq!(none.validity.len(), 0);
         let none = dict.values_of_codes(ValueColumn::Int, &[]).unwrap();

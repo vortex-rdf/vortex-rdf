@@ -87,6 +87,14 @@ impl FileBackedDict {
         match *self {}
     }
 
+    pub(crate) async fn values_of_range(
+        &self,
+        _column: ValueColumn,
+        _codes: Range<TermCode>,
+    ) -> Result<CodeValues> {
+        match *self {}
+    }
+
     pub(crate) async fn lift_resident(&self) -> Result<TermDictionary> {
         match *self {}
     }
