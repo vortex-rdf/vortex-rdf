@@ -317,8 +317,9 @@ fn string_perm(quads: &[RawQuad], family: CopyFamily) -> Vec<usize> {
 
 /// The permutation of positions putting the encoded dataset in `family`
 /// order: each row's codes in [`key_order`](CopyFamily::key_order) are its
-/// sort key, order-equivalent to [`CopyFamily::cmp_quads`] because
-/// sorted-dictionary codes are lexicographic ranks.
+/// sort key, the family's order of the terms in the dictionary's order,
+/// whose ranks the codes are. [`CopyFamily::cmp_quads`] is the same sort
+/// over the spellings' bytes, the order of the string layouts.
 fn code_perm(codes: &QuadCodes, family: CopyFamily) -> Vec<usize> {
     let spog = [&codes.s, &codes.p, &codes.o, &codes.g];
     let [a, b, c, d] = family.key_order().map(|component| spog[component]);
@@ -481,8 +482,8 @@ mod tests {
             }
         }
 
-        // The code comparator agrees with the string one when codes are
-        // lexicographic ranks of the terms.
+        // The code comparator sorts by the same keys: these codes rank
+        // the terms above as their bytes do, so the permutations agree.
         let codes = QuadCodes {
             s: vec![2, 0, 1],
             p: vec![0, 1, 0],

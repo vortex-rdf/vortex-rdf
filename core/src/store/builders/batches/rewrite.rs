@@ -3,9 +3,9 @@
 //! once the term merge has ranked every batch's terms
 //! ([`merge_terms`](super::term_merge::merge_terms)), each id maps to its
 //! term's global rank through the batch's id → rank table (`rank_of_{b}.bin`)
-//! and its ranks among every batch's terms. Byte order is the same order
-//! however the terms were batched, so a rewritten run stays sorted and its
-//! quads distinct.
+//! and its ranks among every batch's terms. The build's term order is the
+//! same order however the terms were batched, so a rewritten run stays
+//! sorted and its quads distinct.
 
 use std::path::{Path, PathBuf};
 

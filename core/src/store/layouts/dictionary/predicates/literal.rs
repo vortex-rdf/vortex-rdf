@@ -65,9 +65,9 @@ impl<'a> LiteralView<'a> {
     }
 }
 
-/// The kind of a term, from its spelling's first byte: the byte the kind
-/// ranges split the sorted dictionary on, so a code's range gives the same
-/// kind before its spelling is read
+/// The kind of a term, from how its spelling starts: what the kind ranges
+/// split the dictionary on, the classes of one kind being adjacent in its
+/// order, so a code's range gives the same kind before its spelling is read
 /// ([`KindRanges::kind_of_code`](super::KindRanges::kind_of_code)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {

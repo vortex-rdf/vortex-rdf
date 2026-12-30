@@ -17,11 +17,11 @@ tests pin each interface
 |---|---|
 | Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L78), [`code_chunks`](../core/src/store/read/chunks.rs#L125) |
 | Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L202), [`index_components`](../core/src/store/read/metadata.rs#L315), [`partitions`](../core/src/store/query/partitions.rs#L29) |
-| Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L246) (from [`dict_reader`](../core/src/store/mod.rs#L181)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
+| Term ↔ code, term predicates, the order of the codes (kind ranges, type sections), the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L260) (from [`dict_reader`](../core/src/store/mod.rs#L182)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
-| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L189), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L270) |
-| A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L82) ([§6](#6-a-store-file-through-vortexs-reader)) |
-| The Vortex types those calls take and return | core's re-export of Vortex, [`vortex`](../core/src/lib.rs#L98) |
+| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L189), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L284) |
+| A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L83) ([§6](#6-a-store-file-through-vortexs-reader)) |
+| The Vortex types those calls take and return | core's re-export of Vortex, [`vortex`](../core/src/lib.rs#L99) |
 
 An engine names the Vortex types in these calls (a row chunk's `ArrayRef`,
 a code column's `Buffer<TermCode>`, the `ByteBuffer` a store opens from, the
@@ -169,10 +169,26 @@ An engine also builds two encodings *from* codes:
   batch's code ranks, values = the decoded spellings) or a plain string
   array.
 
-**The default graph.** Its spelling is the empty string, so it is code 0
-exactly when any quad is in the default graph
+**The default graph.** Its spelling is the empty string, which the
+dictionary's order puts first, so it is the dictionary's first code exactly
+when any quad is in the default graph
 (`DictReader::kind_ranges().default_graph`); an engine that wants `NULL`
 for it maps that code.
+
+**The order of the codes.** A code ranks its term by type and then by value
+([file-format.md §5.1](file-format.md#51-the-order)), not by spelling: the
+default graph's `""`, the plain strings, the language-tagged strings a tag at
+a time, the booleans, the numbers a datatype at a time, the dates, every
+other datatype's literals, the literals no datatype can be read off, the
+IRIs and the blank nodes by their text, then any other spelling. A read in
+an order that sorts by object, such as `index:posg`'s, therefore yields one
+predicate's objects a type at a time, and the numbers of one datatype in the
+order of their values, the literals its grammar rejects after them. An
+engine reads which codes are of which type off the type section map
+(`DictReader::sections`,
+[matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle))
+without reading a term, and must not take the order of two codes for the
+byte order of their spellings.
 
 ## 2. Which runtime a read needs
 
@@ -270,10 +286,11 @@ same way, but for a search of consecutive codes, taken as the range they
 fill), `window`/`size_capped`/`exists` (`LIMIT`, `OFFSET`, `ASK` without
 reading past the answer), `count_many` (a batch of probes counted;
 `run_probe`/`count_probe` for one), and the dictionary handle's
-`encode_many`, `prefix_range`, `filter_codes` and `kind_ranges`.
-`encode_many` looks its terms up in byte order, each search running only
-past the one before, and reads each window of a file-backed dictionary once
-for all the terms it holds.
+`encode_many`, `prefix_range`, `filter_codes`, `kind_ranges` and `sections`.
+`encode_many` looks its terms up in the dictionary's order, each search
+bounded to its term's section and running only past the one before, and
+reads each window of a file-backed dictionary once for all the terms it
+holds.
 `filter_codes(predicate, candidates)` answers `(passed, undecided)`, both
 ascending subsets of the candidate codes: a candidate is decided only where
 the native rule is certain
@@ -287,7 +304,8 @@ candidate once for all of them.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the codes a
-predicate's `filter_codes` passes, a namespace's `prefix_range`), apply
+predicate's `filter_codes` passes, a namespace's `prefix_range`, a
+language tag's or a datatype's section off `sections`), apply
 `window` for `LIMIT`/`OFFSET` (the keeps a pass answers wait for it, and run
 only as far as its last row), and read the resulting view's chunks
 ([§1](#1-rows-as-columns-without-arrow)), filtering only what is left.
@@ -552,14 +570,14 @@ opened.
 
 ## 6. A store file through vortex's reader
 
-[`vortex_session`](../core/src/lib.rs#L82) holds this crate's store layout,
+[`vortex_session`](../core/src/lib.rs#L83) holds this crate's store layout,
 encodings and write editions. vortex's own reader opens a store file through
 it, and the file scans as the quad table: the root hands its dtype, row
 count and scan to child 0
 ([file-format.md §3](./file-format.md#3-the-store-root-vortex-rdfstorev2)),
 so a scan reads `{s, p, o, g}` in base row order, `UInt64` codes under the
 Dictionary layout, which the
-[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L246) decodes.
+[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L260) decodes.
 That is the file's base alone: a view's narrowing lives in the store, and
 its rows come out through the streams of
 [§1](#1-rows-as-columns-without-arrow). An engine on vortex's DataFusion

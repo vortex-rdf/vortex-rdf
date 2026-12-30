@@ -1,8 +1,10 @@
 //! A term dictionary read in place from its file's `dictionary` child, the
 //! file-backed arm of [`DictAccess`](super::handles::DictAccess). The handle
-//! holds the child's flat leaves (one per FSST window) and each window's
-//! first and last term, from the child's exact zone maps or else from the
-//! leaves. A call reads only the windows its terms are in: over a mapped
+//! holds the term column's flat leaves (one per FSST window), each window's
+//! first and last term, from the bounds the store holds beside the child or
+//! else from the leaves, and the type section map of the child's
+//! descriptor. The value columns stay in the file: no lookup here reads
+//! them. A call reads only the windows its terms are in: over a mapped
 //! file, a window is its segment sliced out of the map with the FSST array
 //! rebuilt over it, and only the terms asked for are decompressed. Rebuilt
 //! windows, with the search samples their lookups make, are kept in a

@@ -22,8 +22,10 @@ pub enum Keep {
     /// read as the set `Keep::set` builds of its codes.
     Set(Buffer<TermCode>),
     /// Any code in the half-open range `lo..hi`. Codes rank the dictionary's
-    /// spellings in byte order, so a term kind or an IRI namespace is one
-    /// such range (see `DictReader::prefix_range`).
+    /// terms by type and then by value, so a term kind, an IRI namespace
+    /// (see `DictReader::prefix_range`) and the literals of one language tag
+    /// or of one datatype (see `DictReader::sections`) are each one such
+    /// range.
     Range(TermCode, TermCode),
 }
 

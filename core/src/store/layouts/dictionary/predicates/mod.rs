@@ -35,12 +35,13 @@ use self::regex_filter::RegexTest;
 pub use self::text::{CaseMap, TextOptions, TextPredicate};
 use self::text::{TextConstant, TextTest};
 
-/// The code ranges of a sorted dictionary's term kinds. Codes are the ranks
-/// of the N-Triples spellings from the dictionary's first code, so each kind
-/// is one contiguous range, in byte order: the default graph's empty
-/// spelling (the first code, when any quad is in the default graph), then
-/// literals (`"`), IRIs (`<`) and blank nodes (`_:`). Spellings no dictionary
-/// of this crate holds fall in the gaps.
+/// The code ranges of a dictionary's term kinds. Codes rank the terms by
+/// type and then by value from the dictionary's first code, the classes of
+/// one kind adjacent, so each kind is one contiguous range: the default
+/// graph's empty spelling (the first code, when any quad is in the default
+/// graph), then literals (`"`), IRIs (`<`) and blank nodes (`_:`).
+/// Spellings no dictionary of this crate holds fall in the gap after the
+/// blank nodes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KindRanges {
     /// The dictionary's first code: every code is at or above it. 0 in every

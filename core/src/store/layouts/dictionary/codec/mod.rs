@@ -121,7 +121,7 @@ pub(crate) fn encode_quads(
 /// else (the dictionary travels beside the array). `s_sorted` stamps
 /// `IsSorted` on the `s` column, which queries trust as global (s, p, o, g)
 /// order: it must be `true` only for rows sorted so, and it holds over
-/// codes because code order is term order.
+/// codes because a code is its term's rank in the dictionary's order.
 pub(crate) fn build_code_chunk(
     codes: &QuadCodes,
     range: Range<usize>,

@@ -544,8 +544,9 @@ async fn test_dict_reader_gates_on_layout() {
     );
 }
 
-/// The kind ranges partition the codes in byte order — default graph,
-/// literals, IRIs, blank nodes — and every term lands in its kind's range.
+/// The kind ranges partition the codes in the dictionary's order — default
+/// graph, literals, IRIs, blank nodes — and every term lands in its kind's
+/// range.
 #[tokio::test]
 async fn test_kind_ranges_partition_codes() {
     let store = streamed_store(mixed_kind_quads(), LayoutStrategy::Dictionary, vec![]).await;

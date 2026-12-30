@@ -108,7 +108,7 @@ const turtle = await store.toRdf('turtle');   // any supported format name
 
 ## Term codes (low-level)
 
-Under the default `dictionary` layout, terms are stored as `u64` codes into a sorted term dictionary. Codes cross into JS as plain numbers, exact up to `Number.MAX_SAFE_INTEGER` (2^53 − 1): `decode` throws a `TypeError` for a value that is not a number and a `RangeError` for one that is no such integer, and a code past it throws rather than rounding. `termDict()` is the one door to code↔term translation: it returns an immutable `TermDict` handle, or `undefined` when the store's rows aren't code-addressable (a non-dictionary layout):
+Under the default `dictionary` layout, terms are stored as `u64` codes into a term dictionary sorted by type and then by value: a code is its term's rank there, so codes compare as their terms' types and values do, not as their spellings. Codes cross into JS as plain numbers, exact up to `Number.MAX_SAFE_INTEGER` (2^53 − 1): `decode` throws a `TypeError` for a value that is not a number and a `RangeError` for one that is no such integer, and a code past it throws rather than rounding. `termDict()` is the one door to code↔term translation: it returns an immutable `TermDict` handle, or `undefined` when the store's rows aren't code-addressable (a non-dictionary layout):
 
 ```javascript
 const dict = store.termDict();   // TermDict | undefined
@@ -170,7 +170,7 @@ const store = await VortexRdfStore.fromString(data, 'nquads', {
 
 | Value | Notes |
 | --- | --- |
-| `'dictionary'` (default) | Terms replaced by codes into a sorted term dictionary. Most compact and fastest to query; backs the integer `.equals` fast path on lazy quads |
+| `'dictionary'` (default) | Terms replaced by codes into a term dictionary sorted by type and then by value. Most compact and fastest to query; backs the integer `.equals` fast path on lazy quads |
 | `'default'` | All four terms as N-Triples strings |
 | `'typed-object'` | Object split into kind/value/datatype/language columns |
 

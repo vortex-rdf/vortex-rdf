@@ -243,16 +243,20 @@ impl TermDict {
     }
 
     /// The half-open code range `(lo, hi)` of the terms whose N-Triples
-    /// spelling starts with `prefix`. Codes rank spellings in byte order,
-    /// so a term kind (`"` for literals, `<` for IRIs, `_:` for blank nodes)
-    /// and an IRI namespace (`<http://example.org/`) are each one range.
+    /// spelling starts with `prefix`: a term kind (`"` for literals, `<`
+    /// for IRIs, `_:` for blank nodes), or the IRIs or the blank nodes
+    /// spelled with a longer prefix (an IRI namespace,
+    /// `<http://example.org/`), which sort by their text. Codes rank the
+    /// literals by type and then by value, so the literals spelled with a
+    /// longer prefix are not one range: a `ValueError`.
     fn prefix_range(&self, py: Python<'_>, prefix: &str) -> PyResult<(TermCode, TermCode)> {
         detached(py, || self.reader.prefix_range(prefix))
     }
 
-    /// The code of the first term not below `term` in byte order — a
-    /// present term's own code, where an absent one would sort, or the
-    /// dictionary's size when every term is below it.
+    /// The code of the first term not below `term` in the dictionary's
+    /// order, by type and then by value, `term` standing where its own type
+    /// and value put it — a present term's own code, where an absent one
+    /// would sort, or the dictionary's size when every term is below it.
     fn lower_bound(&self, py: Python<'_>, term: &str) -> PyResult<TermCode> {
         detached(py, || self.reader.lower_bound(term))
     }

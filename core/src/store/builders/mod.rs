@@ -359,7 +359,8 @@ pub(crate) fn build_struct_array(
 
 /// The requested indexes' children over a complete in-memory dataset in final
 /// row order: its term strings, or its codes under the Dictionary layout,
-/// whose order is the strings', so the children stay binary-searchable. Every
+/// each sorted as its own layout's rows are, so the children stay
+/// binary-searchable. Every
 /// in-memory index emission goes through here (the builders and the
 /// rebuilds). A dataset with more rows than an index can address is refused
 /// ([`check_indexed_rows`]). Each index builds once, however often it is

@@ -101,11 +101,13 @@ pub enum LayoutStrategy {
     ///
     /// | Column        | Type                  | Content                                             |
     /// |---------------|-----------------------|-----------------------------------------------------|
-    /// | `s`,`p`,`o`,`g` | `PrimitiveArray<u64>` | code = position of the term in the sorted dictionary |
+    /// | `s`,`p`,`o`,`g` | `PrimitiveArray<u64>` | code = position of the term in the dictionary |
     ///
-    /// Term codes are lexicographic ranks, so code comparisons are
-    /// order-isomorphic to string comparisons (sorted builders keep the
-    /// subject binary-search fast path on the code column).
+    /// The dictionary's terms are sorted by type and then by value, and a
+    /// term's code is its rank in that order: rows sorted by their codes
+    /// are in the `(s, p, o, g)` order of their terms in it, not in that of
+    /// their spellings (sorted builders keep the subject binary-search fast
+    /// path on the code column).
     ///
     /// Every requested [`IndexType`] builds its usual children, except that
     /// their term-valued columns hold codes instead of strings; the row-id

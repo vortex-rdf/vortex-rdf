@@ -1,6 +1,10 @@
 //! The term dictionary of [`LayoutStrategy::Dictionary`]: s/p/o/g stored as
-//! codes into one sorted dictionary of N-Triples spellings, a term's code
-//! being its rank, so code order is byte order. [`codec`] encodes and
+//! codes into one dictionary of N-Triples spellings sorted by type and then
+//! by value, a term's code being its rank in that order. [`order`] is the
+//! order and the type section map that says which codes hold which type,
+//! [`values`] the native columns of the terms' values, and [`bounds`] the
+//! windows' first and last terms, written beside the child. [`codec`]
+//! encodes and
 //! decodes chunks, [`ingest`] collects and interns terms at build time,
 //! [`storage`] holds a resident dictionary's terms and reads and writes the
 //! `dictionary` child, [`term_dict`] is the frozen dictionary,
