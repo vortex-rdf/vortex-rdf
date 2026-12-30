@@ -1,4 +1,4 @@
-//! A spelling taken apart: its kind from the first byte ([`kind_of`]), a
+//! A spelling taken apart: its kind from how it starts ([`kind_of`]), a
 //! literal's lexical form (its escapes decoded [strictly](Escapes::Strict)),
 //! language tag and datatype ([`LiteralView`]), and the `langMatches` rule
 //! they are read with.
@@ -80,13 +80,16 @@ pub(crate) enum Kind {
     Other,
 }
 
-/// The kind `spelling`'s first byte gives it.
+/// The kind `spelling`'s start gives it: a literal's by its quote, an
+/// IRI's by its bracket, a blank node's by `_:`, as the dictionary's order
+/// reads them ([`TermClass::kind`](super::super::order::TermClass)).
 pub(super) fn kind_of(spelling: &str) -> Kind {
-    match spelling.as_bytes().first() {
-        Some(b'"') => Kind::Literal,
-        Some(b'<') => Kind::Iri,
-        Some(b'_') => Kind::Blank,
-        // The default graph's `""`, or a foreign spelling.
+    match spelling.as_bytes() {
+        [b'"', ..] => Kind::Literal,
+        [b'<', ..] => Kind::Iri,
+        [b'_', b':', ..] => Kind::Blank,
+        // The default graph's `""`, or a foreign spelling: a `_` no colon
+        // follows is one.
         _ => Kind::Other,
     }
 }

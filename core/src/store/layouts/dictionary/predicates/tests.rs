@@ -31,6 +31,44 @@ fn kind_predicates_follow_the_first_byte() {
     }
 }
 
+/// A blank node is spelled `_:`: a `_` no colon follows is a spelling no
+/// dictionary of this crate holds, which the order puts past the blank
+/// nodes, and no predicate decides it.
+#[test]
+fn an_underscore_without_a_colon_is_no_blank_node() {
+    let predicates = [
+        p("is_blank", ""),
+        p("is_iri", ""),
+        p("is_literal", ""),
+        p("datatype", INT),
+        p("lang", ""),
+        p("lang_matches", "*"),
+        p("num_ne", "5"),
+        p("num_lt", "5"),
+        p("contains", "\"a\""),
+        TermPredicate::parse_with(
+            "str_prefix",
+            "",
+            &TextOptions {
+                as_str: true,
+                ..TextOptions::default()
+            },
+        )
+        .unwrap(),
+    ];
+    for spelling in ["_", "_a", "_a:b", "__:a", "_\u{e9}"] {
+        for predicate in &predicates {
+            assert_eq!(
+                predicate.eval(spelling),
+                Verdict::Unknown,
+                "{predicate} on {spelling:?}"
+            );
+        }
+    }
+    assert_eq!(p("is_blank", "").eval("_:"), Verdict::True);
+    assert_eq!(p("is_blank", "").eval("_:a"), Verdict::True);
+}
+
 #[test]
 fn datatype_reads_the_suffix_only() {
     let s = p("datatype", "<http://www.w3.org/2001/XMLSchema#string>");
