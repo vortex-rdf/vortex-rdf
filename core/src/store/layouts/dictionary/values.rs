@@ -1,5 +1,6 @@
 //! A dictionary's value columns: the native values of its valued terms,
-//! each in the column its section names ([`ValueColumn`]).
+//! each in the column its section names ([`ValueColumn`]), and beside them
+//! the timezones of the dateTimes that have one.
 
 pub(crate) mod by_code;
 
@@ -36,6 +37,34 @@ pub(crate) struct ColumnValues {
     float: Vec<f32>,
     double: Vec<f64>,
     number: Vec<f64>,
+    datetime: Vec<i64>,
+    tz_offset: Vec<i16>,
+}
+
+/// Where the values of a section's valued terms start among those of each
+/// column they fill; 0 for a column they do not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ValueStarts {
+    /// Among the values of the section's own column.
+    pub(crate) column: usize,
+    /// Among the timezones.
+    pub(crate) tz_offset: usize,
+}
+
+impl ValueStarts {
+    /// The start among the values of `column`, one the section fills.
+    pub(crate) fn of(self, column: ValueColumn) -> usize {
+        match column {
+            ValueColumn::TzOffset => self.tz_offset,
+            ValueColumn::Boolean
+            | ValueColumn::Int
+            | ValueColumn::Decimal
+            | ValueColumn::Float
+            | ValueColumn::Double
+            | ValueColumn::Number
+            | ValueColumn::Datetime => self.column,
+        }
+    }
 }
 
 impl ColumnValues {
@@ -48,6 +77,8 @@ impl ColumnValues {
             TermValue::Float(value) => self.float.push(value),
             TermValue::Double(value) => self.double.push(value),
             TermValue::Number(value) => self.number.push(value),
+            TermValue::Datetime(value) => self.datetime.push(value),
+            TermValue::TzOffset(value) => self.tz_offset.push(value),
         }
     }
 
@@ -59,6 +90,8 @@ impl ColumnValues {
         self.float.append(&mut other.float);
         self.double.append(&mut other.double);
         self.number.append(&mut other.number);
+        self.datetime.append(&mut other.datetime);
+        self.tz_offset.append(&mut other.tz_offset);
     }
 
     /// The number of values of `column`.
@@ -70,6 +103,8 @@ impl ColumnValues {
             ValueColumn::Float => self.float.len(),
             ValueColumn::Double => self.double.len(),
             ValueColumn::Number => self.number.len(),
+            ValueColumn::Datetime => self.datetime.len(),
+            ValueColumn::TzOffset => self.tz_offset.len(),
         }
     }
 
@@ -82,6 +117,8 @@ impl ColumnValues {
             + size_of_val(self.float.as_slice())
             + size_of_val(self.double.as_slice())
             + size_of_val(self.number.as_slice())
+            + size_of_val(self.datetime.as_slice())
+            + size_of_val(self.tz_offset.as_slice())
     }
 
     pub(crate) fn boolean(&self) -> &[bool] {
@@ -108,6 +145,14 @@ impl ColumnValues {
     pub(crate) fn number(&self) -> &[f64] {
         &self.number
     }
+
+    pub(crate) fn datetime(&self) -> &[i64] {
+        &self.datetime
+    }
+
+    pub(crate) fn tz_offset(&self) -> &[i16] {
+        &self.tz_offset
+    }
 }
 
 impl ColumnValues {
@@ -120,6 +165,8 @@ impl ColumnValues {
             ValueColumn::Float => TermValue::Float(*self.float.get(at)?),
             ValueColumn::Double => TermValue::Double(*self.double.get(at)?),
             ValueColumn::Number => TermValue::Number(*self.number.get(at)?),
+            ValueColumn::Datetime => TermValue::Datetime(*self.datetime.get(at)?),
+            ValueColumn::TzOffset => TermValue::TzOffset(*self.tz_offset.get(at)?),
         })
     }
 
@@ -151,6 +198,12 @@ impl ColumnValues {
                 }
                 ValueColumn::Number => {
                     self.number[run].partition_point(|&held| below(TermValue::Number(held)))
+                }
+                ValueColumn::Datetime => {
+                    self.datetime[run].partition_point(|&held| below(TermValue::Datetime(held)))
+                }
+                ValueColumn::TzOffset => {
+                    self.tz_offset[run].partition_point(|&held| below(TermValue::TzOffset(held)))
                 }
             }
     }
@@ -185,27 +238,37 @@ impl ColumnValues {
             TermValue::Number(_) => equal_in(&self.number[run.clone()], needle, |held| {
                 TermValue::Number(held).order_bits()
             }),
+            TermValue::Datetime(_) => equal_in(&self.datetime[run.clone()], needle, |held| {
+                TermValue::Datetime(held).order_bits()
+            }),
+            TermValue::TzOffset(_) => equal_in(&self.tz_offset[run.clone()], needle, |held| {
+                TermValue::TzOffset(held).order_bits()
+            }),
         };
         run.start + found.start..run.start + found.end
     }
 
-    /// Where each of `sections` starts among its column's values: by
-    /// section, the number of valued terms the sections before it name for
-    /// its column, 0 for a section with no column. A `Deserialization`
-    /// error unless every column holds one value for each valued term the
-    /// sections name for it.
-    pub(crate) fn section_starts(&self, sections: &TypeSectionMap) -> Result<Box<[usize]>> {
+    /// Where each of `sections` starts among the values of each column it
+    /// fills: by section, the number of valued terms the sections before it
+    /// name for the column. A `Deserialization` error unless every column
+    /// holds one value for each valued term the sections name for it.
+    pub(crate) fn section_starts(&self, sections: &TypeSectionMap) -> Result<Box<[ValueStarts]>> {
         let mut named = [0usize; ValueColumn::ALL.len()];
         let starts = sections
             .iter()
             .map(|section| {
-                let Some(column) = section.column() else {
-                    return 0;
-                };
                 let valued = section.valued();
-                let start = named[column.index()];
-                named[column.index()] += (valued.end - valued.start) as usize;
-                start
+                let mut starts = ValueStarts::default();
+                if let Some(column) = section.column() {
+                    starts.column = named[column.index()];
+                }
+                if section.holds(ValueColumn::TzOffset) {
+                    starts.tz_offset = named[ValueColumn::TzOffset.index()];
+                }
+                for column in section.columns() {
+                    named[column.index()] += (valued.end - valued.start) as usize;
+                }
+                starts
             })
             .collect();
         for column in ValueColumn::ALL {
@@ -283,6 +346,12 @@ impl ColumnValues {
             ValueColumn::Number => {
                 extend_valid(&mut self.number, &valid, primitive(ctx)?.as_slice())
             }
+            ValueColumn::Datetime => {
+                extend_valid(&mut self.datetime, &valid, primitive(ctx)?.as_slice())
+            }
+            ValueColumn::TzOffset => {
+                extend_valid(&mut self.tz_offset, &valid, primitive(ctx)?.as_slice())
+            }
             ValueColumn::Decimal => {
                 let decimals = rows.clone().execute::<DecimalArray>(ctx)?;
                 let dtype = decimals.decimal_dtype();
@@ -347,8 +416,24 @@ impl ColumnValues {
     /// The bytes [`encode_into`](Self::encode_into) writes for values of
     /// `counts`.
     pub(crate) fn encoded_len(counts: [usize; ValueColumn::ALL.len()]) -> usize {
-        let [boolean, int, decimal, float, double, number] = counts;
-        boolean + 8 * int + 16 * decimal + 4 * float + 8 * double + 8 * number
+        let [
+            boolean,
+            int,
+            decimal,
+            float,
+            double,
+            number,
+            datetime,
+            tz_offset,
+        ] = counts;
+        boolean
+            + 8 * int
+            + 16 * decimal
+            + 4 * float
+            + 8 * double
+            + 8 * number
+            + 8 * datetime
+            + 2 * tz_offset
     }
 
     /// Append the values to `out`.
@@ -360,6 +445,8 @@ impl ColumnValues {
         out.extend(self.float.iter().flat_map(|value| value.to_le_bytes()));
         out.extend(self.double.iter().flat_map(|value| value.to_le_bytes()));
         out.extend(self.number.iter().flat_map(|value| value.to_le_bytes()));
+        out.extend(self.datetime.iter().flat_map(|value| value.to_le_bytes()));
+        out.extend(self.tz_offset.iter().flat_map(|value| value.to_le_bytes()));
     }
 
     /// The values of `counts` that [`encode_into`](Self::encode_into) wrote
@@ -380,7 +467,16 @@ impl ColumnValues {
             let (values, _) = values.as_chunks::<N>();
             values.iter().copied().map(read).collect()
         }
-        let [boolean, int, decimal, float, double, number] = counts;
+        let [
+            boolean,
+            int,
+            decimal,
+            float,
+            double,
+            number,
+            datetime,
+            tz_offset,
+        ] = counts;
         let mut bytes = bytes;
         Some(Self {
             boolean: take(&mut bytes, boolean, |[value]: [u8; 1]| value != 0),
@@ -389,6 +485,8 @@ impl ColumnValues {
             float: take(&mut bytes, float, f32::from_le_bytes),
             double: take(&mut bytes, double, f64::from_le_bytes),
             number: take(&mut bytes, number, f64::from_le_bytes),
+            datetime: take(&mut bytes, datetime, i64::from_le_bytes),
+            tz_offset: take(&mut bytes, tz_offset, i16::from_le_bytes),
         })
     }
 }
@@ -529,9 +627,10 @@ impl ValueFields {
     pub(crate) fn of(sections: &TypeSectionMap, decimal: Option<DecimalShape>) -> Result<Self> {
         let mut filled = [false; ValueColumn::ALL.len()];
         for section in sections.iter() {
-            if let Some(column) = section.column()
-                && !section.valued().is_empty()
-            {
+            if section.valued().is_empty() {
+                continue;
+            }
+            for column in section.columns() {
                 filled[column.index()] = true;
             }
         }
@@ -613,10 +712,13 @@ impl ValueFields {
             }
         }
         for section in sections.iter() {
-            if let Some(column) = section.column()
-                && !section.valued().is_empty()
-                && !fields.columns().any(|held| held == column)
-            {
+            if section.valued().is_empty() {
+                continue;
+            }
+            let missing = section
+                .columns()
+                .find(|&column| !fields.columns().any(|held| held == column));
+            if let Some(column) = missing {
                 return Err(VortexRdfError::Deserialization(format!(
                     "the dictionary component's type sections name valued terms of a {} \
                      column the component does not hold",
@@ -753,7 +855,8 @@ fn field_dtype(column: ValueColumn, decimal: Option<DecimalShape>) -> Result<DTy
     let nullable = Nullability::Nullable;
     Ok(match column {
         ValueColumn::Boolean => DType::Bool(nullable),
-        ValueColumn::Int => DType::Primitive(PType::I64, nullable),
+        ValueColumn::Int | ValueColumn::Datetime => DType::Primitive(PType::I64, nullable),
+        ValueColumn::TzOffset => DType::Primitive(PType::I16, nullable),
         ValueColumn::Float => DType::Primitive(PType::F32, nullable),
         ValueColumn::Double | ValueColumn::Number => DType::Primitive(PType::F64, nullable),
         ValueColumn::Decimal => {
@@ -794,6 +897,12 @@ fn values_array(
         }
         ValueColumn::Number => {
             PrimitiveArray::new(Buffer::copy_from(&values.number()[run]), valid).into_array()
+        }
+        ValueColumn::Datetime => {
+            PrimitiveArray::new(Buffer::copy_from(&values.datetime()[run]), valid).into_array()
+        }
+        ValueColumn::TzOffset => {
+            PrimitiveArray::new(Buffer::copy_from(&values.tz_offset()[run]), valid).into_array()
         }
         ValueColumn::Decimal => {
             let DType::Decimal(decimal, _) = dtype else {

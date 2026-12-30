@@ -3,6 +3,7 @@ use std::sync::Arc;
 use super::*;
 use crate::observe::{Event, Recorder};
 use crate::store::layouts::dictionary::DictSnapshot;
+use crate::store::layouts::dictionary::order::testing::{DATETIME_CELLS, datetimes};
 use crate::store::layouts::dictionary::order::{TermKey, TermValue};
 use crate::store::layouts::dictionary::verdicts::tests::{dictionary, every_kind_of_term};
 use crate::store::test_hooks::CodeBase;
@@ -21,6 +22,8 @@ pub(crate) fn rows_of(read: &CodeValues) -> Vec<Option<TermValue>> {
         ValueBuffer::Float(values) => values.iter().copied().map(TermValue::Float).collect(),
         ValueBuffer::Double(values) => values.iter().copied().map(TermValue::Double).collect(),
         ValueBuffer::Number(values) => values.iter().copied().map(TermValue::Number).collect(),
+        ValueBuffer::Datetime(values) => values.iter().copied().map(TermValue::Datetime).collect(),
+        ValueBuffer::TzOffset(values) => values.iter().copied().map(TermValue::TzOffset).collect(),
     };
     assert_eq!(slots.len(), read.validity.len());
     slots
@@ -32,7 +35,8 @@ pub(crate) fn rows_of(read: &CodeValues) -> Vec<Option<TermValue>> {
             }
             let zero = match slot {
                 TermValue::Boolean(value) => !value,
-                TermValue::Int(value) => value == 0,
+                TermValue::Int(value) | TermValue::Datetime(value) => value == 0,
+                TermValue::TzOffset(value) => value == 0,
                 TermValue::Decimal(value) => value == 0,
                 TermValue::Float(value) => value.to_bits() == 0,
                 TermValue::Double(value) | TermValue::Number(value) => value.to_bits() == 0,
@@ -65,8 +69,8 @@ fn values_of_codes_are_the_values_their_spellings_give() {
                 .iter()
                 .map(|&rank| {
                     TermKey::of(&terms[rank])
-                        .value()
-                        .filter(|v| v.column() == column)
+                        .cells()
+                        .find(|cell| cell.column() == column)
                 })
                 .collect();
             assert!(want.iter().any(Option::is_some) && want.iter().any(Option::is_none));
@@ -135,6 +139,54 @@ fn values_of_a_range_are_the_columns_slice() {
             same(column, base..base + len); // every section
             same(column, base + len / 3..base + 2 * len / 3); // across sections
             same(column, base + len / 3..base + len / 3); // no code
+        }
+    }
+}
+
+/// The dictionary of [`datetimes`] after the integers `1` and `2`, whose
+/// values are in another column: the codes of the dateTimes start at 2.
+pub(crate) fn datetimes_after_integers() -> Vec<String> {
+    let mut terms: Vec<String> = ["1", "2"]
+        .map(|lexical| format!("\"{lexical}\"^^<http://www.w3.org/2001/XMLSchema#integer>"))
+        .into();
+    terms.extend(datetimes());
+    terms
+}
+
+/// What `column` holds for each of [`datetimes`], by code, after `before`
+/// codes of no value in it.
+pub(crate) fn datetime_rows(column: ValueColumn, before: usize) -> Vec<Option<TermValue>> {
+    let cells = DATETIME_CELLS.map(|(micros, tz_offset)| match column {
+        ValueColumn::Datetime => micros.map(TermValue::Datetime),
+        ValueColumn::TzOffset => tz_offset.map(TermValue::TzOffset),
+        other => panic!("{other:?} holds no dateTime"),
+    });
+    std::iter::repeat_n(None, before).chain(cells).collect()
+}
+
+/// A dateTime's instant and its offset read by code out of their two
+/// columns, a list's and a range's, null where a term has none: the
+/// offsets' first value is the first dateTime's with a timezone, whatever
+/// valued terms are before it in the `datetime` column and in others.
+#[test]
+fn a_datetimes_columns_read_by_code() {
+    for (terms, before) in [(datetimes(), 0), (datetimes_after_integers(), 2)] {
+        let (dict, sorted) = dictionary(terms.clone());
+        assert_eq!(sorted, terms);
+        let dict = DictSnapshot(Arc::new(dict));
+        let len = terms.len() as TermCode;
+        for column in [ValueColumn::Datetime, ValueColumn::TzOffset] {
+            let mut want = datetime_rows(column, before);
+            let range = dict.values_of_range(column, 0..len).unwrap();
+            assert_eq!(rows_of(&range), want, "{column:?}");
+            // From inside the dateTimes with a timezone.
+            let first = before + 7;
+            let part = dict.values_of_range(column, first as TermCode..len);
+            assert_eq!(rows_of(&part.unwrap()), want[first..], "{column:?}");
+            let codes: Vec<TermCode> = (0..len).rev().collect();
+            let list = dict.values_of_codes(column, &codes).unwrap();
+            want.reverse();
+            assert_eq!(rows_of(&list), want, "{column:?}");
         }
     }
 }

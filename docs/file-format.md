@@ -163,7 +163,7 @@ Two kinds of child:
 
 ### 3.1 The inventory
 
-The root's metadata is a JSON document ([`WireMetadata`](../core/src/io/container/wire.rs#L308))
+The root's metadata is a JSON document ([`WireMetadata`](../core/src/io/container/wire.rs#L311))
 carried inside the Layout flatbuffer, so it is read with the footer:
 
 ```json
@@ -206,7 +206,7 @@ carried inside the Layout flatbuffer, so it is read with the footer:
 |---|---|
 | `version` | the metadata grammar; readers reject any value but `1` |
 | `quads_sorted` | the writer's provenance that the quad rows are in **global `(s, p, o, g)` order** — the only thing a reader may restore the subject `IsSorted` stamp from, since Vortex statistics do not record sortedness |
-| `components[i]` | describes child `i + 1` ([`StoreComponentDescriptor`](../core/src/io/container/wire.rs#L144)) |
+| `components[i]` | describes child `i + 1` ([`StoreComponentDescriptor`](../core/src/io/container/wire.rs#L147)) |
 | `name` | the child's identity; non-empty, unique, never `quad-source` |
 | `role` | `dictionary`, `index` or `other`; `change-set`, reserved up to 0.16 and never written, is gone |
 | `implementation` | the slug a reader interprets the columns through — the key of the registry behind [`known_component`](../core/src/store/indexes/components.rs#L64) |
@@ -215,7 +215,7 @@ carried inside the Layout flatbuffer, so it is read with the footer:
 | `sorted` | written `true` for every index child, the dictionary, its window bounds and the predicate counts, which are sorted by definition: readers of this version binary-search an index child in its key order whatever the flag says (a writer that leaves one out of order writes a wrong file, [§10](#10-what-a-file-must-satisfy)), and the term resolvers of 0.14 and earlier only when it is set (their located code runs never read it); absent decodes as false |
 | `bracketed_iris` | dictionary children only: the writer's provenance that every IRI term (every term starting with `<`) is spelled `<`, its text, `>` — a reader may then decide a `STR()` prefix over IRIs by a code range ([§5](#5-the-dictionary-child)); written only when true, absent means false |
 | `sections` | dictionary children only, and required of them: the type section map ([§5.2](#52-the-type-section-map)) |
-| `fields` | the column shape in a closed vocabulary of kinds: the non-nullable `u32`, `u64` and `utf8`, and, for a dictionary's value columns, the nullable `nullable-bool`, `nullable-i64`, `nullable-f32`, `nullable-f64` and `nullable-decimal`, the last with its `precision` and `scale`. A value column's entry also names the `rule` its values follow ([§5.3](#53-the-value-columns)). Two fields of one name and an empty rule are refused |
+| `fields` | the column shape in a closed vocabulary of kinds: the non-nullable `u32`, `u64` and `utf8`, and, for a dictionary's value columns, the nullable `nullable-bool`, `nullable-i16`, `nullable-i64`, `nullable-f32`, `nullable-f64` and `nullable-decimal`, the last with its `precision` and `scale`. A value column's entry also names the `rule` its values follow ([§5.3](#53-the-value-columns)). Two fields of one name and an empty rule are refused |
 
 On open the layout checks that the child count is `1 + components.len()`,
 that child 0 has the root's row count, and that every component child's dtype
@@ -391,7 +391,7 @@ the dtype alone decides the layout ([§4](#4-the-quad-table)).
 ### 5.1 The order
 
 A term's place is a key read off its spelling alone
-([`TermKey`](../core/src/store/layouts/dictionary/order/key.rs#L173)): its
+([`TermKey`](../core/src/store/layouts/dictionary/order/key.rs#L239)): its
 class, its section, whether it has a value, the value, and the spelling.
 Both builds and every lookup compute the same key, so the terms and the type
 section map are all a reader needs to find a term again.
@@ -403,14 +403,15 @@ section map are all a reader needs to find a term again.
 | `lang-string` | language-tagged literals | one for each tag, as spelled | its lexical form, escapes decoded |
 | `boolean` | `xsd:boolean` | one | its value: `false`, then `true` |
 | `numeric` | `xsd:decimal`, `xsd:float`, `xsd:double` and the 13 XSD integer types | one for each datatype | its value |
-| `temporal` | `xsd:date` and `xsd:dateTime` | one for each datatype | nothing yet: every term is in the tail |
+| `temporal` | `xsd:date`, and `xsd:dateTime` without a timezone | one for each datatype | a dateTime by its local time; an `xsd:date` by nothing yet: every one is in the tail |
+| `temporal-zoned` | `xsd:dateTime` with a timezone | one, labelled by the datatype | its instant |
 | `datatype` | every other datatype | one for each datatype | the number its lexical form spells |
 | `malformed` | a literal that does not split into a lexical form and a suffix | one | nothing |
 | `iri` | IRIs | one | the text between the brackets |
 | `blank` | blank nodes (`_:`) | one | its label |
 | `foreign` | any other spelling, which no build of this crate writes | one | nothing |
 
-The classes come in this order ([`TermClass`](../core/src/store/layouts/dictionary/order/key.rs#L25)),
+The classes come in this order ([`TermClass`](../core/src/store/layouts/dictionary/order/key.rs#L26)),
 and the sections of one class in the byte order of their labels: the language
 tag, or the datatype's IRI. A section is its **valued part**, then its
 **tail**:
@@ -418,14 +419,20 @@ tag, or the datatype's IRI. A section is its **valued part**, then its
 - the valued part holds the terms the section's rule gives a place, in the
   order of their values, or of their texts as bytes. Terms of one value
   (`"9"` and `"09"`, `"0.0"` and `"-0.0"`) stand together, in the byte order
-  of their spellings;
+  of their spellings, and so do the dateTimes of one instant, whatever their
+  timezones (`"2008-06-20T00:00:00Z"` and `"2008-06-20T02:00:00+02:00"`);
 - the tail holds the section's other terms, in the byte order of their
   spellings: `"x"^^xsd:integer`, an integer past 64 bits or outside its
   type's bounds (`"300"^^xsd:byte`), `"NaN"^^xsd:double`, a string whose
-  escapes do not decode.
+  escapes do not decode, a dateTime whose fraction has a non-zero digit past
+  the sixth or whose microseconds from 1970 are past 64 bits. A dateTime of
+  a form XSD 1.1 allows that has a timezone and no value is in the tail of
+  the `temporal-zoned` section; any other without a value, `"yesterday"`
+  among them, is in the tail of the `temporal` one.
 
 So the literals, the IRIs and the blank nodes are three code ranges, the
-terms of one language or one datatype are one, and inside a valued part a
+terms of one language or one datatype are one, or up to two for `xsd:date`
+and `xsd:dateTime` (without and with a timezone), and inside a valued part a
 range of values is a range of codes. Thirteen terms, with `xsd:` for
 `http://www.w3.org/2001/XMLSchema#` (an empty cell is a null):
 
@@ -448,7 +455,7 @@ range of values is a range of codes. Thirteen terms, with `xsd:` for
 ### 5.2 The type section map
 
 The descriptor's `sections` lists the sections in code order, as parallel
-arrays ([`WireTypeSections`](../core/src/store/layouts/dictionary/order/sections.rs#L647)).
+arrays ([`WireTypeSections`](../core/src/store/layouts/dictionary/order/sections.rs#L689)).
 The thirteen terms above are written with:
 
 ```json
@@ -476,7 +483,7 @@ The thirteen terms above are written with:
 
 | Field | Meaning |
 |---|---|
-| `runs` | the sections that follow each other with one class and one column: `class`, `column` (absent where the class has no value column) and how many sections (`count`) |
+| `runs` | the sections that follow each other with one class and one column: `class`, `column`, the one its terms' values are in (absent where the terms have none), and how many sections (`count`) |
 | `labels` | each section's language tag or datatype IRI, as spelled; empty in the classes that have neither (`default-graph`, `string`, `malformed`, `iri`, `blank`, `foreign`) |
 | `sizes` | each section's number of terms, one at least. A section's first code is the sum of the sizes before it, so the sections tile the codes without a gap or an overlap |
 | `tails` | how many of a section's terms are in its tail: its last ones |
@@ -486,11 +493,11 @@ A reader refuses at open a map whose arrays differ in length, an empty
 section or run, a tail larger than its section, classes out of order, labels
 of one class not strictly ascending as bytes, a class or a column it does not
 know, and a section that names another column than its class and label give
-([`from_wire`](../core/src/store/layouts/dictionary/order/sections.rs#L508)).
+([`from_wire`](../core/src/store/layouts/dictionary/order/sections.rs#L550)).
 It holds the map for the store's lifetime, resident or file-backed: a term's
 section and part, a class's or a datatype's codes and the kind ranges are
 read off it with no term read. The public form is
-[`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs#L94),
+[`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs#L109),
 from `DictSnapshot::sections` and `DictReader::sections`
 ([matching.md §15.4](matching.md#154-predicates-and-the-dictionary-handle)).
 
@@ -507,21 +514,25 @@ terms fill, in this order. A column no term fills is not written.
 | `float` | `f32` | `nullable-f32` | `xsd-float` | the finite `xsd:float` it spells |
 | `double` | `f64` | `nullable-f64` | `xsd-double` | the finite `xsd:double` it spells |
 | `number` | `f64` | `nullable-f64` | `spelled-number` | the finite number the lexical form of a literal of any other datatype spells in `xsd:double`'s grammar |
+| `datetime` | `i64` | `nullable-i64` | `xsd-datetime-micros` | the `xsd:dateTime` it spells, in microseconds from 1970-01-01T00:00:00: the instant in UTC with a timezone, the local time without one |
+| `tz_offset` | `i16` | `nullable-i16` | `xsd-timezone` | the timezone it spells, in minutes east of UTC, -840 to 840: 0 for `Z`, `+00:00` and `-00:00` |
 
 Row *i* of a column is null unless term *i* is in the valued part of a
 section that names the column
 ([`ValueColumn`](../core/src/store/layouts/dictionary/order/sections.rs#L25)).
+No section names `tz_offset`: the valued terms of a `temporal-zoned` section
+fill it beside `datetime`, and no other term does.
 The numeric values are the ones a numeric comparison reads from the term
 ([matching.md §15.4](matching.md#154-predicates-and-the-dictionary-handle)).
 The field's `rule` names which terms have a value in the column and what
 that value is; with the type section map it is the contract a reader reads
 the values by. A reader refuses at open, whether or not it reads the columns
-([`declared`](../core/src/store/layouts/dictionary/values.rs#L589)):
+([`declared`](../core/src/store/layouts/dictionary/values.rs#L688)):
 
 - a field beside `_dict_term` that is none of these columns, or of another
   type than its column's;
 - a column whose `rule` is not the one above, or is missing;
-- a type section map whose valued terms name a column the child does not
+- a type section map whose valued terms fill a column the child does not
   hold.
 
 ### 5.4 How it is stored
@@ -634,12 +645,13 @@ values. So is every dictionary of a store loaded whole
 (`from_file_in_memory`, Python's `in_memory=True`, `from_bytes`): one scan of
 the term column keeps every window FSST-compressed, and one scan of each
 value column reads its values, eight bytes a valued term at most (sixteen a
-decimal). The load checks that each column holds a value at the rows of its
-valued terms and nowhere else, and as many values as the map names. A
-resident dictionary looks a term up as a file-backed one does, over its
-chunks' first and last terms and their samples, a term with a value sought
-by it in its section's column, held whole, which gives the run of the
-terms of that value with no term read. Code → term is a positional read.
+decimal, ten a dateTime with a timezone). The load checks that each column
+holds a value at the rows of its valued terms and nowhere else, and as many
+values as the map names. A resident dictionary looks a term up as a
+file-backed one does, over its chunks' first and last terms and their
+samples, a term with a value sought by it in its section's column, held
+whole, which gives the run of the terms of that value with no term read.
+Code → term is a positional read.
 
 ---
 

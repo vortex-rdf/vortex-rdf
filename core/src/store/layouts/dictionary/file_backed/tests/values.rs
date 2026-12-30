@@ -10,12 +10,14 @@ use super::*;
 use crate::common::vocab::XSD;
 use crate::io::read::available_parallelism;
 use crate::observe::{Event, Recorder};
-use crate::store::layouts::dictionary::order::testing::in_order;
+use crate::store::layouts::dictionary::order::testing::{datetimes, in_order};
 use crate::store::layouts::dictionary::order::{TermKey, ValueColumn};
 use crate::store::layouts::dictionary::predicates::PartVerdict;
 use crate::store::layouts::dictionary::predicates::testing::{all, p, predicates};
 use crate::store::layouts::dictionary::values::ValueBuffer;
-use crate::store::layouts::dictionary::values::by_code::tests::rows_of;
+use crate::store::layouts::dictionary::values::by_code::tests::{
+    datetime_rows, datetimes_after_integers, rows_of,
+};
 use crate::store::layouts::dictionary::verdicts::tests::{bracketed_terms, every_kind_of_term};
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::test_hooks::CodeBase;
@@ -283,6 +285,27 @@ async fn a_valued_needle_decompresses_only_terms_of_its_value() {
     assert_eq!(fbd.encode_many(&integers).await.unwrap(), want);
     let read = decompressed();
     assert!(read <= most_read, "a batch read {read} terms");
+
+    // A dateTime by its instant: 600 without a timezone, in windows of 100.
+    let terms: Vec<String> = (0..600)
+        .map(|i| {
+            let (minute, second) = (i / 60, i % 60);
+            format!("\"2008-06-20T00:{minute:02}:{second:02}\"^^<{XSD}dateTime>")
+        })
+        .collect();
+    let (native, _) = native_over(&terms, 100).await;
+    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+    assert_eq!(fbd.debug_value_leaves("datetime"), 6);
+    decompressed();
+    assert_eq!(fbd.encode_exact(&terms[250]).await.unwrap(), Some(250));
+    assert_eq!(decompressed(), 1);
+    // The one value column of the file is `datetime`.
+    assert_eq!(fbd.debug_value_leaves_read(), 1);
+    let columns: Vec<ValueColumn> = ValueColumn::ALL
+        .into_iter()
+        .filter(|column| fbd.debug_value_leaves(column.name()) > 0)
+        .collect();
+    assert_eq!(columns, [ValueColumn::Datetime]);
 }
 
 /// A dictionary whose reads wait answers as one whose reads do not: its
@@ -501,6 +524,27 @@ async fn values_by_code_are_those_of_the_resident_dictionary() {
         }
         assert_eq!(rec.take_count(&Event::TermDecompressed), 0);
         assert_eq!(fbd.debug_windows_requested(), 0, "a term window asked for");
+    }
+}
+
+/// A dateTime's instant and its offset read by code out of the file's two
+/// columns as out of memory: a list's and a range's, null where a term has
+/// none, whatever other valued terms are before them.
+#[tokio::test]
+async fn a_datetimes_columns_read_by_code() {
+    for (terms, before) in [(datetimes(), 0), (datetimes_after_integers(), 2)] {
+        let (native, _) = native_over(&terms, 2).await;
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        let len = terms.len() as TermCode;
+        for column in [ValueColumn::Datetime, ValueColumn::TzOffset] {
+            let mut want = datetime_rows(column, before);
+            let range = fbd.values_of_range(column, 0..len).await.unwrap();
+            assert_eq!(rows_of(&range), want, "{column:?}");
+            let codes: Vec<TermCode> = (0..len).rev().collect();
+            let list = fbd.values_of_codes(column, &codes).await.unwrap();
+            want.reverse();
+            assert_eq!(rows_of(&list), want, "{column:?}");
+        }
     }
 }
 

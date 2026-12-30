@@ -83,7 +83,9 @@ fn only_a_tail_and_a_text_predicate_read_terms() {
             if part == PartVerdict::ByText {
                 let reads = match key.class() {
                     TermClass::Numeric => !key.valued() && compares_numbers(&predicate),
-                    TermClass::Temporal => compares_moments(&predicate, key.label()),
+                    TermClass::Temporal | TermClass::TemporalZoned => {
+                        compares_moments(&predicate, key.label())
+                    }
                     _ => false,
                 };
                 assert!(reads, "{predicate} reads {spelling:?}");
@@ -98,7 +100,7 @@ fn parts_are_decided_as_their_class_and_label_say() {
     use PartVerdict::{All, ByText, ByValue};
     use TermClass::{
         Blank, Boolean, Datatype, DefaultGraph, Foreign, Iri, LangString, Malformed, Numeric,
-        String as Str, Temporal,
+        String as Str, Temporal, TemporalZoned,
     };
     use Verdict::{False, True, Unknown};
     let int = xsd("integer");
@@ -216,6 +218,28 @@ fn parts_are_decided_as_their_class_and_label_say() {
         (p("date_ne", day), Temporal, &datetime, false, All(Unknown)),
         (p("date_lt", day), Datatype, &stamp, false, All(False)),
         (
+            p("date_lt", day),
+            TemporalZoned,
+            &datetime,
+            true,
+            All(False),
+        ),
+        (p("datetime_eq", instant), Temporal, &datetime, true, ByText),
+        (
+            p("datetime_eq", instant),
+            TemporalZoned,
+            &datetime,
+            true,
+            ByText,
+        ),
+        (
+            p("datetime_eq", instant),
+            TemporalZoned,
+            &datetime,
+            false,
+            ByText,
+        ),
+        (
             p("datetime_eq", instant),
             Temporal,
             &datetime,
@@ -276,6 +300,20 @@ fn parts_are_decided_as_their_class_and_label_say() {
             All(False),
         ),
         (plain("contains", "\"a\""), Temporal, &date, false, ByText),
+        (
+            plain("contains", "\"a\""),
+            TemporalZoned,
+            &datetime,
+            true,
+            All(False),
+        ),
+        (
+            plain("contains", "\"a\""),
+            TemporalZoned,
+            &datetime,
+            false,
+            ByText,
+        ),
         (plain("contains", "\"a\""), Datatype, USD, true, All(False)),
         (
             plain("contains", "\"a\""),
@@ -315,6 +353,13 @@ fn parts_are_decided_as_their_class_and_label_say() {
             Temporal,
             &date,
             false,
+            All(Unknown),
+        ),
+        (
+            as_str("contains", "\"a\""),
+            TemporalZoned,
+            &datetime,
+            true,
             All(Unknown),
         ),
         (

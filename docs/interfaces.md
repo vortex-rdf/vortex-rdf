@@ -178,13 +178,14 @@ for it maps that code.
 **The order of the codes.** A code ranks its term by type and then by value
 ([file-format.md §5.1](file-format.md#51-the-order)), not by spelling: the
 default graph's `""`, the plain strings, the language-tagged strings a tag at
-a time, the booleans, the numbers a datatype at a time, the dates, every
-other datatype's literals, the literals no datatype can be read off, the
-IRIs and the blank nodes by their text, then any other spelling. A read in
-an order that sorts by object, such as `index:posg`'s, therefore yields one
-predicate's objects a type at a time, and the numbers of one datatype in the
-order of their values, the literals its grammar rejects after them. An
-engine reads which codes are of which type off the type section map
+a time, the booleans, the numbers a datatype at a time, the dates, the
+dateTimes without a timezone and then those with one, every other datatype's
+literals, the literals no datatype can be read off, the IRIs and the blank
+nodes by their text, then any other spelling. A read in an order that sorts
+by object, such as `index:posg`'s, therefore yields one predicate's objects a
+type at a time, and the numbers of one datatype in the order of their
+values, the literals its grammar rejects after them. An engine reads which
+codes are of which type off the type section map
 (`DictReader::sections`,
 [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle))
 without reading a term, and must not take the order of two codes for the
@@ -320,10 +321,12 @@ the operands of an aggregate or an expression by code, with no term decoded:
 the values of one value column in its native type, with their validity, a row
 a code, null where the code has no value in the column
 ([matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle)).
-An engine reads the column `TypeSection::column` names for a section. A null
-row says only that the dictionary holds no value for the code in that column:
-a section's tail holds the terms whose values the column cannot (an integer
-past 64 bits), and an engine reads those from their spellings. The bindings
+An engine reads the column `TypeSection::column` names for a section, and
+where `TypeSection::columns` names `tz_offset` after it, the values'
+timezones from that one. A null row says only that the dictionary holds no
+value for the code in that column: a section's tail holds the terms whose
+values the column cannot (an integer past 64 bits, a dateTime finer than a
+microsecond), and an engine reads those from their spellings. The bindings
 offer `filter_codes` alone, neither `filter_ranges` nor the reads of values.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn

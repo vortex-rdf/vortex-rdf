@@ -102,7 +102,7 @@ impl TermPredicate {
                 _ => All(number.without_value(*op, datatype_of(class, label))),
             },
             TermPredicate::Temporal(op, constant) => match class {
-                TermClass::Temporal if constant.is_of(label) => ByText,
+                TermClass::Temporal | TermClass::TemporalZoned if constant.is_of(label) => ByText,
                 _ => All(constant.without_value(*op, datatype_of(class, label))),
             },
         }

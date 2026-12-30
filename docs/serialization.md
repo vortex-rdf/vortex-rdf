@@ -674,7 +674,7 @@ FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary
 in independent windows of
 [`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs#L42)
 (65,536) terms, each window a self-contained FSST array
-([`compress_window`](../core/src/store/layouts/dictionary/windows.rs#L205)):
+([`compress_window`](../core/src/store/layouts/dictionary/windows.rs#L206)):
 its symbol table is trained on its own terms, neighbours in the order that
 share more of their substrings with each other than with the column at large, and
 its terms' lengths are bit-packed at the width of its longest term, one

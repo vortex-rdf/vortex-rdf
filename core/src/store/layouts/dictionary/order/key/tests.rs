@@ -35,6 +35,8 @@ fn classes_come_in_code_order() {
     let int = typed("7", "integer");
     let boolean = typed("true", "boolean");
     let date = typed("2008-01-01", "date");
+    let local = typed("2008-01-01T00:00:00", "dateTime");
+    let instant = typed("1999-01-01T00:00:00Z", "dateTime");
     let price = usd("5");
     assert_order(&[
         "",
@@ -43,6 +45,8 @@ fn classes_come_in_code_order() {
         &boolean,
         &int,
         &date,
+        &local,
+        &instant,
         &price,
         "\"no closing quote",
         "<http://example.org/a>",
@@ -76,6 +80,21 @@ fn a_class_is_read_off_the_spelling() {
         (
             "\"x\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
             TermClass::Temporal,
+            "http://www.w3.org/2001/XMLSchema#dateTime",
+        ),
+        (
+            "\"2008-06-20T00:00:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
+            TermClass::Temporal,
+            "http://www.w3.org/2001/XMLSchema#dateTime",
+        ),
+        (
+            "\"2008-06-20T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
+            TermClass::TemporalZoned,
+            "http://www.w3.org/2001/XMLSchema#dateTime",
+        ),
+        (
+            "\"294248-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
+            TermClass::TemporalZoned,
             "http://www.w3.org/2001/XMLSchema#dateTime",
         ),
         (
@@ -281,17 +300,131 @@ fn another_datatype_sorts_by_the_number_its_text_spells() {
     assert_order(&[eur, &negative]);
 }
 
+/// An `xsd:date` has no value, with a timezone or without one: it is in the
+/// tail of the section of the dates.
 #[test]
 fn a_date_is_in_its_sections_tail() {
     let date = typed("2008-01-02", "date");
     let earlier = typed("2007-12-31", "date");
-    let instant = typed("2008-01-01T00:00:00", "dateTime");
-    assert_order(&[&earlier, &date, &instant]);
-    for term in [&date, &earlier, &instant] {
+    let zoned = typed("2008-01-02Z", "date");
+    assert_order(&[&earlier, &date, &zoned]);
+    for term in [&date, &earlier, &zoned] {
         let key = TermKey::of(term);
+        assert_eq!(key.class(), TermClass::Temporal, "{term}");
         assert_eq!(key.value(), None, "{term}");
         assert!(!key.valued(), "{term}");
     }
+}
+
+/// DateTimes sort by their instants, those without a timezone first, and one
+/// instant spelled several ways keeps a code for each spelling, in spelling
+/// order whatever their timezones. Every one is found at its code and read
+/// back, in memory and in the file.
+#[tokio::test]
+async fn equal_instants_keep_separate_codes() {
+    use crate::store::layouts::dictionary::file_backed::FileBackedDict;
+    use crate::store::layouts::dictionary::order::testing::{DATETIME_CELLS, datetimes, in_order};
+    use crate::store::layouts::dictionary::values::tests::dictionary_of;
+    use crate::tests::{open_native_bytes, write_dict_only_store};
+
+    let terms = datetimes();
+    let reversed: Vec<String> = terms.iter().rev().cloned().collect();
+    assert_eq!(in_order(reversed), terms);
+    for (code, (term, (micros, tz_offset))) in terms.iter().zip(DATETIME_CELLS).enumerate() {
+        let key = TermKey::of(term);
+        let class = if code < 5 {
+            TermClass::Temporal
+        } else {
+            TermClass::TemporalZoned
+        };
+        assert_eq!(key.class(), class, "{term}");
+        assert_eq!(key.valued(), micros.is_some(), "{term}");
+        assert_eq!(key.value(), micros.map(TermValue::Datetime), "{term}");
+        assert_eq!(key.tz_offset(), tz_offset, "{term}");
+        let cells: Vec<TermValue> = micros
+            .map(TermValue::Datetime)
+            .into_iter()
+            .chain(tz_offset.map(TermValue::TzOffset))
+            .collect();
+        assert_eq!(key.cells().collect::<Vec<_>>(), cells, "{term}");
+    }
+
+    // One instant, whose offsets, 0 and -60, stand against the spellings.
+    let one_instant = vec![
+        typed("10000-01-01T00:00:00Z", "dateTime"),
+        typed("9999-12-31T23:00:00-01:00", "dateTime"),
+    ];
+    assert_order(&[&one_instant[0], &one_instant[1]]);
+    let [first, second] = [0, 1].map(|at| TermKey::of(&one_instant[at]));
+    assert_eq!(first.value(), second.value());
+    assert_eq!(
+        (first.tz_offset(), second.tz_offset()),
+        (Some(0), Some(-60))
+    );
+
+    for terms in [terms, one_instant] {
+        let dict = dictionary_of(&terms, 2);
+        let native = open_native_bytes(write_dict_only_store(&dict).await);
+        let file = FileBackedDict::open(&native).await.unwrap().unwrap();
+        for (code, term) in terms.iter().enumerate() {
+            let code = code as u64;
+            assert_eq!(dict.encode(term).unwrap(), Some(code), "{term}");
+            assert_eq!(dict.decode(code).as_ref(), Some(term));
+            assert_eq!(file.encode(term).await.unwrap(), Some(code), "{term}");
+        }
+        let codes: Vec<u64> = (0..terms.len() as u64).collect();
+        let read = file.decode_many(&codes).await.unwrap();
+        for (term, read) in terms.iter().zip(read) {
+            assert_eq!(&*read, term);
+        }
+    }
+}
+
+/// A dateTime has a value exactly where the columns hold its moment. One
+/// they do not hold is in a tail: that of the dateTimes with a timezone for
+/// an allowed form that has one, and the other for any other term.
+#[test]
+fn an_unheld_datetime_is_in_its_tail() {
+    use crate::store::layouts::dictionary::predicates::testing::temporal_edges;
+    use crate::store::layouts::dictionary::predicates::{
+        Reading, TemporalType, read_temporal, temporal_type,
+    };
+
+    let (mut held, mut zoned_tail, mut other_tail) = (0, 0, 0);
+    for term in temporal_edges() {
+        let Some(lit) = LiteralView::parse(&term) else {
+            continue;
+        };
+        if lit.datatype.and_then(temporal_type) != Some(TemporalType::Datetime) {
+            continue;
+        }
+        let key = TermKey::of(&term);
+        let reading = lit
+            .lexical()
+            .map(|lexical| read_temporal(TemporalType::Datetime, &lexical));
+        let (value, zoned) = match reading {
+            Some(Reading::Held(moment)) => (
+                Some(TermValue::Datetime(moment.order())),
+                moment.tz_offset().is_some(),
+            ),
+            Some(Reading::Finer(moment)) => (None, moment.tz_offset().is_some()),
+            Some(Reading::Unheld { zoned }) => (None, zoned),
+            Some(Reading::IllTyped) | None => (None, false),
+        };
+        assert_eq!(key.value(), value, "{term}");
+        assert_eq!(key.valued(), value.is_some(), "{term}");
+        assert_eq!(key.class() == TermClass::TemporalZoned, zoned, "{term}");
+        assert_eq!(key.class() == TermClass::Temporal, !zoned, "{term}");
+        match (value, zoned) {
+            (Some(_), _) => held += 1,
+            (None, true) => zoned_tail += 1,
+            (None, false) => other_tail += 1,
+        }
+    }
+    assert!(held > 10 && zoned_tail > 3 && other_tail > 10);
+    let undecoded = typed("\\uD800", "dateTime");
+    let key = TermKey::of(&undecoded);
+    assert_eq!((key.class(), key.valued()), (TermClass::Temporal, false));
 }
 
 #[test]
@@ -456,6 +589,11 @@ fn the_order_is_total() {
             ("maybe", "boolean"),
             ("2008-01-01", "date"),
             ("2008-01-01T00:00:00Z", "dateTime"),
+            ("2008-01-01T01:00:00+01:00", "dateTime"),
+            ("2008-01-01T00:00:00.0000001Z", "dateTime"),
+            ("2008-01-01T00:00:00", "dateTime"),
+            ("2007-12-31T24:00:00", "dateTime"),
+            ("yesterday", "dateTime"),
             ("2008", "gYear"),
         ]
         .into_iter()

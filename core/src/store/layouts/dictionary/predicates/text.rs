@@ -254,7 +254,11 @@ impl TextPredicate {
             // A tail's lexical form does not decode.
             TermClass::String | TermClass::LangString if valued => ByText,
             TermClass::String | TermClass::LangString => All(Verdict::Unknown),
-            TermClass::Boolean | TermClass::Numeric | TermClass::Temporal | TermClass::Datatype => {
+            TermClass::Boolean
+            | TermClass::Numeric
+            | TermClass::Temporal
+            | TermClass::TemporalZoned
+            | TermClass::Datatype => {
                 match (self.as_str, valued) {
                     (true, _) if rdflib_normalizes(label) => All(Verdict::Unknown),
                     (true, _) => ByText,

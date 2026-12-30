@@ -87,8 +87,46 @@ pub(crate) fn mixed_terms() -> Vec<String> {
         .map(|(lexical, local)| typed(lexical, local)),
     );
     terms.extend([usd("1"), usd("1.0"), usd("10"), usd("9.5"), usd("one")]);
+    terms.extend(datetimes());
     terms
 }
+
+/// `xsd:dateTime` literals in the order their codes take: without a
+/// timezone, three of a value and two of none, then with one, five of a
+/// value, four of them one instant, and one of none.
+pub(crate) fn datetimes() -> Vec<String> {
+    [
+        "2008-06-19T24:00:00",
+        "2008-06-20T00:00:00",
+        "2008-06-20T00:00:01",
+        "2008-06-20T00:00:00.1234567",
+        "yesterday",
+        "2008-06-20T00:00:00+14:00",
+        "2008-06-20T00:00:00+00:00",
+        "2008-06-20T00:00:00-00:00",
+        "2008-06-20T00:00:00Z",
+        "2008-06-20T02:00:00+02:00",
+        "2008-06-20T00:00:00.1234567Z",
+    ]
+    .map(|lexical| format!("\"{lexical}\"^^<{XSD}dateTime>"))
+    .into()
+}
+
+/// The values of [`datetimes`], by code: what the `datetime` column holds
+/// for each and what the `tz_offset` column does.
+pub(crate) const DATETIME_CELLS: [(Option<i64>, Option<i16>); 11] = [
+    (Some(1_213_920_000_000_000), None),
+    (Some(1_213_920_000_000_000), None),
+    (Some(1_213_920_001_000_000), None),
+    (None, None),
+    (None, None),
+    (Some(1_213_869_600_000_000), Some(840)),
+    (Some(1_213_920_000_000_000), Some(0)),
+    (Some(1_213_920_000_000_000), Some(0)),
+    (Some(1_213_920_000_000_000), Some(0)),
+    (Some(1_213_920_000_000_000), Some(120)),
+    (None, None),
+];
 
 /// About `n` distinct spellings drawn from every class by a fixed sequence,
 /// in no order: numbers with and without leading zeros, texts one a prefix

@@ -72,6 +72,18 @@ const HELD: &[(TemporalType, &str, i64, Option<i16>)] = &[
         i64::MIN,
         Some(0),
     ),
+    (
+        Datetime,
+        "2008-06-20T00:00:00-14:00",
+        1_213_970_400_000_000,
+        Some(-840),
+    ),
+    (
+        Datetime,
+        "2008-06-20T00:00:00+13:59",
+        1_213_869_660_000_000,
+        Some(839),
+    ),
     (Date, "2008-06-20", 20_232_000, None),
     (Date, "2008-06-20Z", 20_232_000, Some(0)),
     (Date, "2008-06-20+14:00", 20_231_160, Some(840)),
@@ -103,15 +115,16 @@ const FINER: &[(&str, i64, Option<i16>)] = &[
     ("294247-01-10T04:00:54.7758079Z", i64::MAX, Some(0)),
 ];
 
-/// Allowed forms out of the columns' range.
-const UNHELD: &[(TemporalType, &str)] = &[
-    (Datetime, "294247-01-10T04:00:54.775808Z"),
-    (Datetime, "294247-01-10T04:00:54.7758081Z"),
-    (Datetime, "294247-01-10T06:00:54.775807"),
-    (Datetime, "-290308-12-21T19:59:05.224191Z"),
-    (Date, "5881580-07-12"),
-    (Date, "-5877641-06-22"),
-    (Date, "100000000000000000000-02-29"),
+/// Allowed forms out of the columns' range, and whether each has a
+/// timezone.
+const UNHELD: &[(TemporalType, &str, bool)] = &[
+    (Datetime, "294247-01-10T04:00:54.775808Z", true),
+    (Datetime, "294247-01-10T04:00:54.7758081Z", true),
+    (Datetime, "294247-01-10T06:00:54.775807", false),
+    (Datetime, "-290308-12-21T19:59:05.224191Z", true),
+    (Date, "5881580-07-12", false),
+    (Date, "-5877641-06-22", false),
+    (Date, "100000000000000000000-02-29", false),
 ];
 
 /// Forms the datatype does not allow.
@@ -128,6 +141,7 @@ const ILL_TYPED: &[(TemporalType, &str)] = &[
     (Datetime, "2008-06-20T00:00:00."),
     (Datetime, "2008-06-20T00:00:00z"),
     (Datetime, "2008-06-20T00:00:00+14:01"),
+    (Datetime, "2008-06-20T00:00:00+05:60"),
     (Datetime, "2008-06-20T00:00:00+15:00"),
     (Datetime, "2008-06-20T00:00:00+0200"),
     (Date, "2008-06-20T00:00:00"),
@@ -149,7 +163,7 @@ pub(crate) fn lexicals() -> Vec<&'static str> {
     let mut lexicals: Vec<&str> = HELD.iter().map(|&(_, lexical, ..)| lexical).collect();
     lexicals.extend(DAYS.iter().map(|&(lexical, _)| lexical));
     lexicals.extend(FINER.iter().map(|&(lexical, ..)| lexical));
-    lexicals.extend(UNHELD.iter().map(|&(_, lexical)| lexical));
+    lexicals.extend(UNHELD.iter().map(|&(_, lexical, _)| lexical));
     lexicals.extend(ILL_TYPED.iter().map(|&(_, lexical)| lexical));
     lexicals
 }
@@ -240,9 +254,9 @@ fn a_lexical_form_is_read_as_its_moment() {
         assert_eq!(moment.order(), order, "{lexical:?}");
         assert_eq!(moment.tz_offset(), tz_offset, "{lexical:?}");
     }
-    for &(ty, lexical) in UNHELD {
+    for &(ty, lexical, zoned) in UNHELD {
         let read = read_temporal(ty, lexical);
-        assert_eq!(read, Reading::Unheld, "{ty:?} {lexical:?}");
+        assert_eq!(read, Reading::Unheld { zoned }, "{ty:?} {lexical:?}");
     }
     for &(ty, lexical) in ILL_TYPED {
         let read = read_temporal(ty, lexical);

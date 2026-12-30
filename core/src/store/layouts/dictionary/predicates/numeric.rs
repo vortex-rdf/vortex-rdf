@@ -552,7 +552,10 @@ impl Number {
             TermValue::Decimal(units) => Num::of_units(units),
             TermValue::Float(value) => Num::Float(value),
             TermValue::Double(value) => Num::Double(value),
-            TermValue::Boolean(_) | TermValue::Number(_) => return None,
+            TermValue::Boolean(_)
+            | TermValue::Number(_)
+            | TermValue::Datetime(_)
+            | TermValue::TzOffset(_) => return None,
         };
         Some(self.against(value))
     }

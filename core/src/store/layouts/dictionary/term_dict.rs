@@ -28,7 +28,7 @@ use super::order::{TermValue, TypeSection, TypeSectionMap, ValueColumn};
 use super::predicates::{KindRanges, TermPredicate};
 use super::storage::{DictCursor, ResidentChunks};
 use super::values::by_code::{CodeValuesBuilder, check_range, valued_positions, valued_runs};
-use super::values::{CodeValues, ValueColumns};
+use super::values::{CodeValues, ValueColumns, ValueStarts};
 use super::verdicts::{FilterRanges, VerdictReads, column_of, decide, ranges};
 use super::window_search::{
     Bounded, WindowBounds as _, find_many_inside, group_by_window, search_bounds, search_inside,
@@ -65,9 +65,10 @@ pub(crate) struct TermDictionary {
     bracketed_iris: bool,
     /// The values of the valued terms, by column.
     pub(super) values: ValueColumns,
-    /// By section, where its valued terms' values start among its column's
+    /// By section, where its valued terms' values start among those of each
+    /// column they fill
     /// ([`ColumnValues::section_starts`](super::values::ColumnValues::section_starts)).
-    value_starts: Box<[usize]>,
+    value_starts: Box<[ValueStarts]>,
 }
 
 /// The rank of `code` in a dictionary of `len` terms from `base`; `None` when
@@ -230,15 +231,15 @@ impl TermDictionary {
         codes: Range<TermCode>,
     ) -> Result<(ValueColumn, Range<usize>)> {
         let column = column_of(section, &codes)?;
-        let first = self.value_index(section, codes.start);
+        let first = self.value_index(section, column, codes.start);
         Ok((column, first..first + (codes.end - codes.start) as usize))
     }
 
-    /// Where the value of `code`, a valued term of `section`, is among its
-    /// column's.
+    /// Where the value of `code`, a valued term of `section`, is among those
+    /// of `column`, one the section's terms fill.
     #[inline]
-    fn value_index(&self, section: &TypeSection<'_>, code: TermCode) -> usize {
-        self.value_starts[section.index()] + (code - section.valued().start) as usize
+    fn value_index(&self, section: &TypeSection<'_>, column: ValueColumn, code: TermCode) -> usize {
+        self.value_starts[section.index()].of(column) + (code - section.valued().start) as usize
     }
 
     /// The sections of the terms, by code.
@@ -342,7 +343,7 @@ impl TermDictionary {
         let Some(section) = self.sections.section_of_code(codes.start) else {
             return ranks;
         };
-        let first = self.value_starts[section];
+        let first = self.value_starts[section].column;
         let equal = self
             .values
             .values
@@ -527,7 +528,7 @@ impl TermDictionary {
     ) -> Result<CodeValues> {
         let mut placed = Vec::new();
         valued_positions(&self.sections, column, codes, |position, section, code| {
-            placed.push((position, self.value_index(section, code)));
+            placed.push((position, self.value_index(section, column, code)));
         })?;
         let mut rows = CodeValuesBuilder::nulls(column, codes.len(), self.values.decimal);
         rows.put_each(&self.values.values, placed.into_iter());
@@ -545,7 +546,7 @@ impl TermDictionary {
         let len = check_range(&self.sections, &codes)?;
         let mut rows = CodeValuesBuilder::nulls(column, len, self.values.decimal);
         for (section, run) in valued_runs(&self.sections, column, codes.clone()) {
-            let first = self.value_index(&section, run.start);
+            let first = self.value_index(&section, column, run.start);
             let held = first..first + (run.end - run.start) as usize;
             let at = (run.start - codes.start) as usize;
             rows.put_run(at, &self.values.values, held);

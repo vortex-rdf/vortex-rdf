@@ -319,6 +319,8 @@ mod tests {
                     "float",
                     "double",
                     "number",
+                    "datetime",
+                    "tz_offset",
                 ]
                 .into(),
                 vec![
@@ -329,6 +331,8 @@ mod tests {
                     DType::Primitive(PType::F32, nullable),
                     DType::Primitive(PType::F64, nullable),
                     DType::Primitive(PType::F64, nullable),
+                    DType::Primitive(PType::I64, nullable),
+                    DType::Primitive(PType::I16, nullable),
                 ],
             ),
             Nullability::NonNullable,
@@ -357,6 +361,8 @@ mod tests {
                 ("float", "xsd-float"),
                 ("double", "xsd-double"),
                 ("number", "spelled-number"),
+                ("datetime", "xsd-datetime-micros"),
+                ("tz_offset", "xsd-timezone"),
             ]),
             ..dict_descriptor(valued_dict_dtype(9, 2))
         };
@@ -375,7 +381,9 @@ mod tests {
                 r#""rule":"xsd-decimal"},"#,
                 r#"{"name":"float","kind":"nullable-f32","rule":"xsd-float"},"#,
                 r#"{"name":"double","kind":"nullable-f64","rule":"xsd-double"},"#,
-                r#"{"name":"number","kind":"nullable-f64","rule":"spelled-number"}]}]}"#,
+                r#"{"name":"number","kind":"nullable-f64","rule":"spelled-number"},"#,
+                r#"{"name":"datetime","kind":"nullable-i64","rule":"xsd-datetime-micros"},"#,
+                r#"{"name":"tz_offset","kind":"nullable-i16","rule":"xsd-timezone"}]}]}"#,
             )
         );
         assert_eq!(

@@ -78,7 +78,7 @@ impl SortKey {
             placed.label_end = (start + label.len()) as u32;
         }
         match key.rank() {
-            Rank::Value(value) => placed.bits = value.order_bits(),
+            Rank::Value { value, .. } => placed.bits = value.order_bits(),
             Rank::Text { raw, text } => {
                 placed.bits = head(text.as_bytes());
                 placed.text_end = (1 + raw.len()) as u32;

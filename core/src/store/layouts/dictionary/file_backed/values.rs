@@ -39,8 +39,8 @@ use super::{FileBackedDict, Windows};
 
 /// The charge one open file's kept value leaves may hold: their values'
 /// bytes plus [`VALUE_ENTRY_OVERHEAD`] each, the least recently used
-/// dropped first. A leaf of 65,536 values is 512 KiB of integers, doubles
-/// or numbers and 1 MiB of decimals, so seven or three fit.
+/// dropped first. A leaf of 65,536 values is 512 KiB of integers, doubles,
+/// numbers or dateTimes and 1 MiB of decimals, so seven or three fit.
 pub(super) const VALUE_CACHE_BYTES: usize = 4 << 20;
 
 /// What each kept leaf is charged beyond its values' bytes: its `Arc`, its

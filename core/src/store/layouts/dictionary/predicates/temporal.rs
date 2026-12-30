@@ -6,8 +6,9 @@
 //! date as a day, each beside its timezone. Two moments that both have a
 //! timezone, or both have none, compare by [`Moment::order`]. One with a
 //! timezone against one without is left to the engine, whose implicit
-//! timezone decides it, and so is a value a moment cannot hold. [`Temporal`]
-//! is a predicate's parsed constant.
+//! timezone decides it, and so is a value a moment cannot hold. The
+//! dictionary's order reads a dateTime by the same model. [`Temporal`] is a
+//! predicate's parsed constant.
 
 use std::cmp::Ordering;
 
@@ -129,8 +130,9 @@ pub(crate) enum Reading {
     /// An allowed dateTime with a non-zero digit past the sixth of its
     /// fraction, cut to the microsecond at or below it, which is in range.
     Finer(Moment),
-    /// An allowed form out of the columns' range.
-    Unheld,
+    /// An allowed form out of the columns' range, and whether it has a
+    /// timezone.
+    Unheld { zoned: bool },
     /// A form the datatype does not allow: the literal has no value.
     IllTyped,
 }
@@ -146,7 +148,9 @@ pub(crate) fn read_temporal(ty: TemporalType, lexical: &str) -> Reading {
     match form.moment(ty) {
         Some(moment) if form.finer => Reading::Finer(moment),
         Some(moment) => Reading::Held(moment),
-        None => Reading::Unheld,
+        None => Reading::Unheld {
+            zoned: form.tz_offset.is_some(),
+        },
     }
 }
 
@@ -366,7 +370,7 @@ impl Temporal {
         let (moment, finer) = match read_temporal(ty, &lexical) {
             Reading::Held(moment) => (Some(moment), false),
             Reading::Finer(moment) => (Some(moment), true),
-            Reading::Unheld => (None, false),
+            Reading::Unheld { .. } => (None, false),
             Reading::IllTyped => return None,
         };
         Some(Self {
@@ -408,7 +412,7 @@ impl Temporal {
             Reading::Held(moment) if self.zoned_as(moment) => {
                 Standing::of(self.orderings(moment)).verdict(op)
             }
-            Reading::Held(_) | Reading::Finer(_) | Reading::Unheld => Verdict::Unknown,
+            Reading::Held(_) | Reading::Finer(_) | Reading::Unheld { .. } => Verdict::Unknown,
             Reading::IllTyped => no_value(op),
         }
     }

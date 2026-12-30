@@ -1612,7 +1612,7 @@ batch form in [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs
 code in `column` the keep admits — `Keep::Set` (ascending, unique),
 `Keep::Range(lo, hi)` or `Keep::Ranges`, several ascending ranges with a
 code between any two
-([`Keep::ranges`](../core/src/store/query/keep/codes.rs#L99), below).
+([`Keep::ranges`](../core/src/store/query/keep/codes.rs#L100), below).
 Codes rank the dictionary's terms by type and then by value
 ([file-format.md §5.1](file-format.md#51-the-order)), so a term kind
 (literals, IRIs, blank nodes), the literals of one language tag or of one
@@ -1677,7 +1677,7 @@ only its codes, and bounds between two ranges, or outside them all, hold
 none. Where a way below searches a sorted column for a range, it searches
 each range in turn, two searches a range, each from the run before it, and
 where a rule counts a set's codes it counts two a range
-([`Keep::searched_codes`](../core/src/store/query/keep/codes.rs#L205)). A
+([`Keep::searched_codes`](../core/src/store/query/keep/codes.rs#L206)). A
 located run narrows to the ranges' span on the
 slot it sorts, from the first one's first code to the last one's end, and
 tests them on it, or leaves them to the general match where their searches
@@ -2105,12 +2105,12 @@ numeric section's tail (a lexical form with no value in the column), the
 dates or the dateTimes under a comparison with a constant of their
 datatype, and the terms a string test reads the text of. No verdict is
 memoized. A conjunction (`TermPredicate::All`, built from predicates, never
-parsed) is one predicate: false when a member is, else undecided when a member is,
-else true. Its members cut a section's codes one by one, so a range such
-as `?x > 5 && ?x < 10` passes the one run of codes between its bounds, and
-a candidate a member fails by its section or its code is never read; any
-other is read once and evaluated member by member, stopping at the first
-that fails it.
+parsed) is one predicate: false when a member is, else undecided when a
+member is, else true. Its members cut a section's codes one by one, so a
+range such as `?x > 5 && ?x < 10` passes the one run of codes between its
+bounds, and a candidate a member fails by its section or its code is never
+read; any other is read once and evaluated member by member, stopping at the
+first that fails it.
 
 `filter_ranges(&TermPredicate)` answers the same question for every code
 of the dictionary at once, with no candidate and no term read but the few
@@ -2132,24 +2132,26 @@ comparison's runs end, kept decoded in a cache of their own
 Kinds:
 `is_literal`, `is_iri`, `is_blank`, `datatype`, `lang`,
 `lang_matches`, `num_*`, `date_*`, `datetime_*`, and the string kinds
-`str_prefix`, `contains`, `strstarts`, `strends`, `regex` with `TextOptions` (`case`,
-`as_str`, regex `flags`). Verdicts are conservative: a candidate passes or
-fails only where the native rule is certain, and is undecided wherever the
-engine may read it differently.
+`str_prefix`, `contains`, `strstarts`, `strends`, `regex` with `TextOptions`
+(`case`, `as_str`, regex `flags`). Verdicts are conservative: a candidate
+passes or fails only where the native rule is certain, and is undecided
+wherever the engine may read it differently.
 
 The handle also gives the order the codes rank the terms in.
 `sections()` is the dictionary's type section map
-([`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs#L94),
+([`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs#L109),
 [file-format.md §5.2](file-format.md#52-the-type-section-map)), which both
 residencies hold, so no call on it reads a term: the sections in code order,
 each the terms of one class and of one language tag or datatype
-([`TypeSection`](../core/src/store/layouts/dictionary/order/sections.rs#L115):
+([`TypeSection`](../core/src/store/layouts/dictionary/order/sections.rs#L130):
 its `class`, its `label`, its `codes`, split into the `valued` part, in the
 value's order, and the `tail`, and the value `column` its valued terms
-fill). `find(class, label)` gives the section of a tag or a datatype,
-`codes_of_class` the range of a class, `section_of_code` the section a code
-is in, and `lang_range(range)` the sections whose tags `langMatches` matches
-against a range, beside those it leaves undecided.
+fill, which `columns` gives with the `tz_offset` of a section of dateTimes
+with a timezone). `find(class, label)` gives the section of a tag or a
+datatype in a class (`xsd:dateTime` has one in `Temporal` and one in
+`TemporalZoned`), `codes_of_class` the range of a class, `section_of_code`
+the section a code is in, and `lang_range(range)` the sections whose tags
+`langMatches` matches against a range, beside those it leaves undecided.
 `kind_ranges()` is read off the same map. `lower_bound(term)` is the code of
 the first term not below `term` in the order, `term` standing where its own
 type and value put it; `prefix_range(prefix)` is the range of a term kind
@@ -2168,25 +2170,28 @@ takes a literal's value with no term decoded. `values_of_codes(column,
 codes)` answers for a list of codes, a row a code in the list's order, in any
 order and with repeats; `values_of_range(column, codes)` answers for a range
 of codes, a row for every code, ascending. `column` is a `ValueColumn`, the
-one `TypeSection::column` names for a section. Both answer a
+one `TypeSection::column` names for a section or `tz_offset`. Both answer a
 [`CodeValues`](../core/src/store/layouts/dictionary/values/by_code.rs#L25):
 the values in the column's type, a
 [`ValueBuffer`](../core/src/store/layouts/dictionary/values/by_code.rs#L35),
 beside their validity. `boolean` reads as `bool`, `int` as `i64`, `float` as
-`f32`, `double` and `number` as `f64`, and `decimal` as `i128` whole numbers
-of 10^-`scale`, at the column's precision and scale. A code is null where it
-has no value in the column: a code in a tail, a code in a section of another
-column or of none, and every code for a column the dictionary does not hold.
-A null row's value is 0 or `false`. Inside a section's `valued` range every
-row of the section's column is set and none descends, so a caller can search
-it; a range over anything else is the column's slice, with a row per code.
-Equal values keep separate codes (the integers `"10"` and `"010"`), so a read
-by code is exact per term. A code outside the dictionary is an `InvalidInput`
-error, where `decode_many` answers `None`; so is a range that is reversed or
-leaves the dictionary. A file-backed dictionary reads only the leaves that
-hold the asked codes' values, each once per call, through the cache of decoded
-value leaves ([file-format.md §5.4](file-format.md#54-how-it-is-stored)), and
-no term; a resident one copies from the columns it holds.
+`f32`, `double` and `number` as `f64`, `decimal` as `i128` whole numbers of
+10^-`scale`, at the column's precision and scale, `datetime` as `i64`
+microseconds from 1970 and `tz_offset` as `i16` minutes east of UTC. A code
+is null where it has no value in the column: a code in a tail, a code in a
+section of another column or of none, and every code for a column the
+dictionary does not hold. A null row's value is 0 or `false`. Inside a
+section's `valued` range every row of the section's `column` is set and none
+descends, so a caller can search it; the timezones beside it are set and in
+no order; a range over anything else is the column's slice, with a row per
+code. Equal values keep separate codes (the integers `"10"` and `"010"`, one
+instant in two timezones), so a read by code is exact per term. A code
+outside the dictionary is an `InvalidInput` error, where `decode_many`
+answers `None`; so is a range that is reversed or leaves the dictionary. A
+file-backed dictionary reads only the leaves that hold the asked codes'
+values, each once per call, through the cache of decoded value leaves
+([file-format.md §5.4](file-format.md#54-how-it-is-stored)), and no term; a
+resident one copies from the columns it holds.
 
 The `num_*` kinds follow SPARQL 1.1, which maps `<`, `<=`, `>`, `>=`, `=` and
 `!=` between numbers to XPath's `op:numeric-*` operators: an `xsd:float` is a

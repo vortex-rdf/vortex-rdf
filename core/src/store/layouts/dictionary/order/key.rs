@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::common::vocab::{XSD, XSD_STRING};
 use crate::store::array::trusted_str;
 use crate::store::layouts::dictionary::predicates::{
-    Kind, LiteralView, NumericType, NumericValue, numeric_type, numeric_value, spelled_number,
+    Kind, LiteralView, Moment, NumericType, NumericValue, Reading, TemporalType, numeric_type,
+    numeric_value, read_temporal, spelled_number, temporal_type,
 };
 
 use super::sections::ValueColumn;
@@ -34,30 +35,38 @@ pub enum TermClass {
     Boolean = 3,
     /// The XSD numeric datatypes, a section each, by value.
     Numeric = 4,
-    /// `xsd:date` and `xsd:dateTime`, a section each.
+    /// `xsd:date` and `xsd:dateTime` without a timezone, a section each, a
+    /// dateTime by its local time; and the literals of the two that have no
+    /// value and are not in the tail of a
+    /// [`TemporalZoned`](Self::TemporalZoned) section.
     Temporal = 5,
+    /// `xsd:dateTime` with a timezone, by its instant, the timezone apart:
+    /// one instant's spellings are in spelling order. In the tail, the
+    /// allowed forms with a timezone that the columns do not hold.
+    TemporalZoned = 6,
     /// Every other datatype, a section each, by the number its text spells.
-    Datatype = 6,
+    Datatype = 7,
     /// A literal that does not split into a lexical form and a suffix.
-    Malformed = 7,
+    Malformed = 8,
     /// IRIs, by the text between the brackets.
-    Iri = 8,
+    Iri = 9,
     /// Blank nodes (`_:`), by label.
-    Blank = 9,
+    Blank = 10,
     /// Any other spelling, which no dictionary this crate builds holds: a
     /// `_` with no colon is one.
-    Foreign = 10,
+    Foreign = 11,
 }
 
 impl TermClass {
     /// Every class, in code order.
-    pub(crate) const ALL: [TermClass; 11] = [
+    pub(crate) const ALL: [TermClass; 12] = [
         TermClass::DefaultGraph,
         TermClass::String,
         TermClass::LangString,
         TermClass::Boolean,
         TermClass::Numeric,
         TermClass::Temporal,
+        TermClass::TemporalZoned,
         TermClass::Datatype,
         TermClass::Malformed,
         TermClass::Iri,
@@ -74,6 +83,7 @@ impl TermClass {
             | TermClass::Boolean
             | TermClass::Numeric
             | TermClass::Temporal
+            | TermClass::TemporalZoned
             | TermClass::Datatype
             | TermClass::Malformed => Kind::Literal,
             TermClass::Iri => Kind::Iri,
@@ -83,7 +93,8 @@ impl TermClass {
     }
 }
 
-/// A valued term's value, as its value column holds it.
+/// What a value column holds for a valued term: its value, or the timezone
+/// beside it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum TermValue {
@@ -99,6 +110,12 @@ pub enum TermValue {
     Double(f64),
     /// The finite number the text of a literal of another datatype spells.
     Number(f64),
+    /// An `xsd:dateTime`, in microseconds from 1970-01-01T00:00:00: of UTC
+    /// with a timezone, of its local time without one.
+    Datetime(i64),
+    /// The timezone of an `xsd:dateTime` that has one, in minutes east of
+    /// UTC: held beside the term's value, and no term's value itself.
+    TzOffset(i16),
 }
 
 impl TermValue {
@@ -114,6 +131,8 @@ impl TermValue {
             TermValue::Float(_) => ValueColumn::Float,
             TermValue::Double(_) => ValueColumn::Double,
             TermValue::Number(_) => ValueColumn::Number,
+            TermValue::Datetime(_) => ValueColumn::Datetime,
+            TermValue::TzOffset(_) => ValueColumn::TzOffset,
         }
     }
 
@@ -131,7 +150,10 @@ impl TermValue {
         };
         match self {
             TermValue::Boolean(value) => u128::from(value),
-            TermValue::Int(value) => u128::from(value as u64 ^ SIGN_64),
+            TermValue::Int(value) | TermValue::Datetime(value) => {
+                u128::from(value as u64 ^ SIGN_64)
+            }
+            TermValue::TzOffset(value) => u128::from(value as u16 ^ (1 << 15)),
             TermValue::Decimal(value) => value as u128 ^ (1 << 127),
             // A float widens to a double exactly, and in order.
             TermValue::Float(value) => double(f64::from(value)),
@@ -151,6 +173,10 @@ pub(super) fn column_of(class: TermClass, label: &str) -> Option<ValueColumn> {
             NumericType::Float => ValueColumn::Float,
             NumericType::Double => ValueColumn::Double,
         }),
+        TermClass::Temporal | TermClass::TemporalZoned => match temporal_type(label) {
+            Some(TemporalType::Datetime) => Some(ValueColumn::Datetime),
+            Some(TemporalType::Date) | None => None,
+        },
         TermClass::Datatype => Some(ValueColumn::Number),
         _ => None,
     }
@@ -159,13 +185,53 @@ pub(super) fn column_of(class: TermClass, label: &str) -> Option<ValueColumn> {
 /// Where a term stands in its section.
 #[derive(Debug)]
 pub(super) enum Rank<'a> {
-    /// In the valued part of a section sorted by value.
-    Value(TermValue),
+    /// In the valued part of a section sorted by value. The timezone, in
+    /// minutes east of UTC where the class has one, takes no part in the
+    /// order.
+    Value {
+        value: TermValue,
+        tz_offset: Option<i16>,
+    },
     /// In the valued part of a section sorted by text: `raw` as spelled,
     /// from the spelling's second byte, and `text` with its escapes decoded.
     Text { raw: &'a str, text: Cow<'a, str> },
     /// In the tail, sorted by spelling.
     Tail,
+}
+
+/// The class of `lit`, a literal of `ty`, and its place in its section. A
+/// dateTime the columns hold has a value, and an allowed one they do not
+/// hold is in the tail of the class its timezone names; every other
+/// literal, a date included, is in the [`Temporal`](TermClass::Temporal)
+/// tail.
+fn temporal_place(ty: TemporalType, lit: &LiteralView<'_>) -> (TermClass, Rank<'static>) {
+    let class_of = |zoned: bool| {
+        if zoned {
+            TermClass::TemporalZoned
+        } else {
+            TermClass::Temporal
+        }
+    };
+    let without_value = (TermClass::Temporal, Rank::Tail);
+    let lexical = match ty {
+        TemporalType::Date => return without_value,
+        TemporalType::Datetime => lit.lexical(),
+    };
+    let Some(lexical) = lexical else {
+        return without_value;
+    };
+    match read_temporal(ty, &lexical) {
+        Reading::Held(Moment::Datetime { micros, tz_offset }) => {
+            let value = TermValue::Datetime(micros);
+            (
+                class_of(tz_offset.is_some()),
+                Rank::Value { value, tz_offset },
+            )
+        }
+        Reading::Finer(moment) => (class_of(moment.tz_offset().is_some()), Rank::Tail),
+        Reading::Unheld { zoned } => (class_of(zoned), Rank::Tail),
+        Reading::Held(Moment::Date { .. }) | Reading::IllTyped => without_value,
+    }
 }
 
 /// A term's place in the order, read off its spelling.
@@ -230,7 +296,13 @@ impl<'a> TermKey<'a> {
             },
             None => Rank::Tail,
         };
-        let value = |value: Option<TermValue>| value.map_or(Rank::Tail, Rank::Value);
+        let value = |value: Option<TermValue>| match value {
+            Some(value) => Rank::Value {
+                value,
+                tz_offset: None,
+            },
+            None => Rank::Tail,
+        };
         let datatype = match (lit.lang, lit.datatype) {
             (Some(tag), _) => return of(TermClass::LangString, tag, text(&lit)),
             (None, None) => return of(TermClass::String, "", text(&lit)),
@@ -248,6 +320,10 @@ impl<'a> TermKey<'a> {
             });
             return of(TermClass::Numeric, datatype, value(held));
         }
+        if let Some(ty) = temporal_type(datatype) {
+            let (class, rank) = temporal_place(ty, &lit);
+            return of(class, datatype, rank);
+        }
         match datatype.strip_prefix(XSD) {
             Some("boolean") => {
                 let truth = match lit.lexical().as_deref() {
@@ -261,7 +337,6 @@ impl<'a> TermKey<'a> {
                     value(truth.map(TermValue::Boolean)),
                 )
             }
-            Some("date" | "dateTime") => of(TermClass::Temporal, datatype, Rank::Tail),
             _ => {
                 let number = lit.lexical().and_then(|text| spelled_number(&text));
                 of(
@@ -304,9 +379,24 @@ impl<'a> TermKey<'a> {
     /// in a section sorted by text.
     pub(crate) fn value(&self) -> Option<TermValue> {
         match self.rank {
-            Rank::Value(value) => Some(value),
+            Rank::Value { value, .. } => Some(value),
             Rank::Text { .. } | Rank::Tail => None,
         }
+    }
+
+    /// The timezone of a valued term that has one, in minutes east of UTC.
+    pub(crate) fn tz_offset(&self) -> Option<i16> {
+        match self.rank {
+            Rank::Value { tz_offset, .. } => tz_offset,
+            Rank::Text { .. } | Rank::Tail => None,
+        }
+    }
+
+    /// What each column the term fills holds for it: its value, then its
+    /// offset.
+    pub(crate) fn cells(&self) -> impl Iterator<Item = TermValue> {
+        let tz_offset = self.tz_offset().map(TermValue::TzOffset);
+        self.value().into_iter().chain(tz_offset)
     }
 
     /// Whether `other` is of this key's part of its section: of its class
@@ -324,7 +414,7 @@ impl<'a> TermKey<'a> {
     /// the spelling in a tail. None where values order the part.
     pub(crate) fn part_text(&self) -> &[u8] {
         match &self.rank {
-            Rank::Value(_) => &[],
+            Rank::Value { .. } => &[],
             Rank::Text { text, .. } => text.as_bytes(),
             Rank::Tail => self.spelling.as_bytes(),
         }
@@ -416,15 +506,17 @@ impl Rank<'_> {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
-            (Rank::Value(a), Rank::Value(b)) => a.order_bits().cmp(&b.order_bits()),
+            (Rank::Value { value: a, .. }, Rank::Value { value: b, .. }) => {
+                a.order_bits().cmp(&b.order_bits())
+            }
             (Rank::Text { text: a, .. }, Rank::Text { text: b, .. }) => {
                 a.as_bytes().cmp(b.as_bytes())
             }
             (Rank::Tail, Rank::Tail) => Ordering::Equal,
             (Rank::Tail, _) => Ordering::Greater,
             (_, Rank::Tail) => Ordering::Less,
-            (Rank::Value(_), Rank::Text { .. }) => Ordering::Less,
-            (Rank::Text { .. }, Rank::Value(_)) => Ordering::Greater,
+            (Rank::Value { .. }, Rank::Text { .. }) => Ordering::Less,
+            (Rank::Text { .. }, Rank::Value { .. }) => Ordering::Greater,
         }
     }
 }

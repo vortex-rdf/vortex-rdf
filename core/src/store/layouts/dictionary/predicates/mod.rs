@@ -40,7 +40,7 @@ pub(crate) use self::numeric::{
 use self::regex_filter::RegexTest;
 pub(crate) use self::sections::PartVerdict;
 pub use self::temporal::Temporal;
-use self::temporal::TemporalType;
+pub(crate) use self::temporal::{Moment, Reading, TemporalType, read_temporal, temporal_type};
 pub use self::text::{CaseMap, TextOptions, TextPredicate};
 use self::text::{TextConstant, TextTest};
 

@@ -127,7 +127,13 @@ fn the_sections_tile_the_code_space_in_order() {
             (Numeric, &*int, Some(ValueColumn::Int), 19..20, 20),
             (Numeric, &*integer, Some(ValueColumn::Int), 20..24, 23),
             (Temporal, &*date, None, 24..25, 24),
-            (Temporal, &*date_time, None, 25..26, 25),
+            (
+                Temporal,
+                &*date_time,
+                Some(ValueColumn::Datetime),
+                25..26,
+                26
+            ),
             (
                 Datatype,
                 "http://example.org/USD",
@@ -426,6 +432,7 @@ fn a_section_of_another_column_than_its_class_and_label_give_is_refused() {
         TypeSectionMap::from_wire(&wire, 0)
     };
     let integer = format!("{XSD}integer");
+    let (date, datetime) = (format!("{XSD}date"), format!("{XSD}dateTime"));
     let custom = "http://example.org/T";
     for (runs, label) in [
         (
@@ -439,6 +446,15 @@ fn a_section_of_another_column_than_its_class_and_label_give_is_refused() {
         ),
         (r#"{"class":"string","count":1}"#, ""),
         (r#"{"class":"lang-string","count":1}"#, "en"),
+        (
+            r#"{"class":"temporal","column":"datetime","count":1}"#,
+            datetime.as_str(),
+        ),
+        (
+            r#"{"class":"temporal-zoned","column":"datetime","count":1}"#,
+            datetime.as_str(),
+        ),
+        (r#"{"class":"temporal","count":1}"#, date.as_str()),
     ] {
         read(runs, label).unwrap_or_else(|error| panic!("{runs} {label}: {error}"));
     }
@@ -462,6 +478,13 @@ fn a_section_of_another_column_than_its_class_and_label_give_is_refused() {
         (
             r#"{"class":"datatype","column":"double","count":1}"#,
             custom,
+        ),
+        // The dateTimes in no column, and in the column of their offsets.
+        (r#"{"class":"temporal","count":1}"#, datetime.as_str()),
+        (r#"{"class":"temporal-zoned","count":1}"#, datetime.as_str()),
+        (
+            r#"{"class":"temporal-zoned","column":"tz-offset","count":1}"#,
+            datetime.as_str(),
         ),
         // A column where a class has none.
         (r#"{"class":"string","column":"number","count":1}"#, ""),
@@ -550,6 +573,49 @@ fn a_map_moves_to_another_first_code() {
             .contains("more terms than there are codes"),
         "{error}"
     );
+}
+
+/// The valued terms of a section of dateTimes with a timezone fill two
+/// columns, the instants' and the offsets'; those of any other section fill
+/// its own column, or none. The stored map names the first alone, which the
+/// class adds the second to.
+#[test]
+fn a_zoned_section_fills_two_columns() {
+    let terms = [
+        typed("1", "integer"),
+        typed("2008-06-20", "date"),
+        typed("2008-06-20T00:00:00", "dateTime"),
+        typed("2008-06-20T00:00:00Z", "dateTime"),
+        typed("2008-06-20T00:00:00.1234567Z", "dateTime"),
+        "<http://example.org/a>".to_owned(),
+    ];
+    let map = map_of(&terms, 0);
+    let wire = serde_json::to_string(&map.to_wire()).unwrap();
+    assert!(
+        wire.contains(r#"{"class":"temporal-zoned","column":"datetime","count":1}"#),
+        "{wire}"
+    );
+    let read = TypeSectionMap::from_wire(&serde_json::from_str(&wire).unwrap(), 0).unwrap();
+    assert_eq!(read, map);
+    use ValueColumn::{Datetime, Int, TzOffset};
+    let want: [(TermClass, &[ValueColumn]); 5] = [
+        (TermClass::Numeric, &[Int]),
+        (TermClass::Temporal, &[]),
+        (TermClass::Temporal, &[Datetime]),
+        (TermClass::TemporalZoned, &[Datetime, TzOffset]),
+        (TermClass::Iri, &[]),
+    ];
+    assert_eq!(read.len(), want.len());
+    for (section, (class, columns)) in read.iter().zip(want) {
+        assert_eq!(section.class(), class);
+        assert_eq!(section.columns().collect::<Vec<_>>(), columns, "{class:?}");
+        assert_eq!(section.column(), columns.first().copied(), "{class:?}");
+        for column in ValueColumn::ALL {
+            assert_eq!(section.holds(column), columns.contains(&column));
+        }
+    }
+    let zoned = read.section(3);
+    assert_eq!((zoned.valued(), zoned.tail()), (3..4, 4..5));
 }
 
 /// Terms pushed out of the order of their sections are refused: a map is

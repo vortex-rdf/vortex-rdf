@@ -37,17 +37,28 @@ pub enum ValueColumn {
     /// The number the text of a literal of any other datatype spells, as
     /// `f64`.
     Number,
+    /// `xsd:dateTime` values, as `i64` microseconds from
+    /// 1970-01-01T00:00:00: of UTC with a timezone, of the local time
+    /// without one.
+    Datetime,
+    /// The timezones of the values that have one, as `i16` minutes east of
+    /// UTC. No section's own column: the terms of a
+    /// [`TemporalZoned`](TermClass::TemporalZoned) section fill it beside
+    /// theirs.
+    TzOffset,
 }
 
 impl ValueColumn {
     /// Every column, in the order of their fields in the dictionary child.
-    pub(crate) const ALL: [ValueColumn; 6] = [
+    pub(crate) const ALL: [ValueColumn; 8] = [
         ValueColumn::Boolean,
         ValueColumn::Int,
         ValueColumn::Decimal,
         ValueColumn::Float,
         ValueColumn::Double,
         ValueColumn::Number,
+        ValueColumn::Datetime,
+        ValueColumn::TzOffset,
     ];
 
     /// The column's field name in the dictionary child.
@@ -59,6 +70,8 @@ impl ValueColumn {
             ValueColumn::Float => "float",
             ValueColumn::Double => "double",
             ValueColumn::Number => "number",
+            ValueColumn::Datetime => "datetime",
+            ValueColumn::TzOffset => "tz_offset",
         }
     }
 
@@ -73,6 +86,8 @@ impl ValueColumn {
             ValueColumn::Float => "xsd-float",
             ValueColumn::Double => "xsd-double",
             ValueColumn::Number => "spelled-number",
+            ValueColumn::Datetime => "xsd-datetime-micros",
+            ValueColumn::TzOffset => "xsd-timezone",
         }
     }
 
@@ -137,6 +152,33 @@ impl<'a> TypeSection<'a> {
     /// The column holding the values of the section's valued terms.
     pub fn column(&self) -> Option<ValueColumn> {
         self.map.column[self.index]
+    }
+
+    /// Every column the section's valued terms fill, [`column`](Self::column)
+    /// first.
+    pub fn columns(&self) -> impl Iterator<Item = ValueColumn> {
+        let tz_offset = ValueColumn::TzOffset;
+        self.column()
+            .into_iter()
+            .chain(self.holds(tz_offset).then_some(tz_offset))
+    }
+
+    /// Whether the section's valued terms fill `column`.
+    pub(crate) fn holds(&self, column: ValueColumn) -> bool {
+        match column {
+            // Told by the class: the stored map names the values' column
+            // alone.
+            ValueColumn::TzOffset => {
+                self.class() == TermClass::TemporalZoned && self.column().is_some()
+            }
+            ValueColumn::Boolean
+            | ValueColumn::Int
+            | ValueColumn::Decimal
+            | ValueColumn::Float
+            | ValueColumn::Double
+            | ValueColumn::Number
+            | ValueColumn::Datetime => self.column() == Some(column),
+        }
     }
 
     /// The section's codes.
