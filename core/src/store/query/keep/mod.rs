@@ -66,8 +66,8 @@ mod sorted;
 mod subjects;
 mod zones;
 
-pub use codes::Keep;
 pub(in crate::store::query) use codes::KeepTest;
+pub use codes::{CodeRanges, Keep};
 pub(in crate::store) use pending::PendingKeeps;
 pub(in crate::store::query) use sorted::SortedColumn;
 pub(in crate::store::query) use subjects::Located;

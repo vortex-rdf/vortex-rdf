@@ -44,6 +44,7 @@ impl Keep {
         match self {
             Keep::Set(codes) => ZoneCodes::Set(ascending_unique(codes.clone())),
             Keep::Range(lo, hi) => ZoneCodes::Range(*lo..*hi),
+            Keep::Ranges(ranges) => ZoneCodes::Ranges(ranges.bounds().clone()),
         }
     }
 
@@ -394,7 +395,8 @@ mod tests {
     /// A keep settles on exact bounds as counting the codes of the bounds it
     /// admits does: every range and every set of a small code space, a
     /// set's codes each named once, each twice, or every other one twice (a
-    /// set built by hand may name a code twice), over every bounds within
+    /// set built by hand may name a code twice), and every keep of the
+    /// ranges its codes fill ([`Keep::ranges`]), over every bounds within
     /// it; and at the top of the codes, where the bounds' count of codes
     /// would overflow.
     #[test]
@@ -426,7 +428,11 @@ mod tests {
             keeps.push(named(&|_| 1));
             keeps.push(named(&|_| 2));
             keeps.push(named(&|at| 1 + at % 2));
+            keeps.push(Keep::ranges(codes.iter().map(|&code| code..code + 1)));
         }
+        // The sets of several runs of codes, one of three codes or more.
+        let several = keeps.iter().filter(|keep| matches!(keep, Keep::Ranges(_)));
+        assert_eq!(several.count(), 86, "keeps of several ranges");
         for keep in &keeps {
             for min in 0..=8 {
                 for max in min..=8 {
@@ -447,6 +453,10 @@ mod tests {
         assert_eq!(Keep::set([0, top]).on_bounds(0, top), None);
         assert_eq!(Keep::Range(0, top).on_bounds(0, top), None);
         assert_eq!(Keep::Range(1, top).on_bounds(0, 0), Some(false));
+        let ends = Keep::ranges([0..3, top - 3..top]);
+        assert_eq!(ends.on_bounds(top - 3, top - 1), Some(true));
+        assert_eq!(ends.on_bounds(3, top - 4), Some(false));
+        assert_eq!(ends.on_bounds(top - 1, top), None);
     }
 
     /// Crossed bounds, a minimum above the maximum, which no valid zone or
@@ -456,6 +466,7 @@ mod tests {
         assert_eq!(Keep::set([3, 5, 9]).on_bounds(9, 3), None);
         assert_eq!(Keep::set([4]).on_bounds(9, 3), None);
         assert_eq!(Keep::range(0..100).on_bounds(50, 10), None);
+        assert_eq!(Keep::ranges([0..100, 200..300]).on_bounds(50, 10), None);
     }
 
     /// Two disjoint selections merge in base order, whatever their shapes;

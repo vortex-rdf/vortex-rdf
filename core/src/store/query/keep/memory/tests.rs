@@ -125,10 +125,11 @@ fn pass_selections() -> Vec<(&'static str, RowSelection)> {
 }
 
 /// Over every row of a base sorted by subject (an `All` selection), a
-/// keep on `s` is a binary search, a range as one run of the column and a
-/// small set as a run per code, each equal to the per-row pass; a set
-/// with more searches than the base has rows, and a keep on `p`, which
-/// the base's subjects do not hold constant, decline to the pass.
+/// keep on `s` is a binary search, a range as one run of the column, a
+/// small set as a run per code and several ranges as a run each, each equal
+/// to the per-row pass; a set or ranges whose searches cost more than the
+/// pass, and a keep on `p`, which the base's subjects do not hold constant,
+/// decline to the pass.
 #[test]
 fn subject_keep_over_every_row_is_a_search() {
     let codes = base_codes(6_000);
@@ -153,6 +154,8 @@ fn subject_keep_over_every_row_is_a_search() {
         Keep::range(700..701),
         Keep::range(last + 1..last + 9),
         Keep::set([0, 3, 499, 500, 1_001, last]),
+        Keep::ranges([10..40, 700..701, 1_000..1_500]),
+        Keep::ranges([0..5, last - 3..last + 9]),
     ] {
         let narrowed =
             search(QuadColumn::S, &keep).unwrap_or_else(|| panic!("{keep:?} is searched"));
@@ -168,6 +171,10 @@ fn subject_keep_over_every_row_is_a_search() {
     ));
     // A thousand codes take thirteen steps each, past what a pass costs.
     let wide = Keep::set((0..1_000).map(|i| i * 3 / 2));
+    assert!(search(QuadColumn::S, &wide).is_none());
+    // As do the two searches each of five hundred ranges.
+    let wide = Keep::ranges((0..500).map(|i| 4 * i..4 * i + 3));
+    assert!(matches!(&wide, Keep::Ranges(ranges) if ranges.iter().len() == 500));
     assert!(search(QuadColumn::S, &wide).is_none());
     assert!(search(QuadColumn::P, &Keep::range(0..5)).is_none());
 }
@@ -201,6 +208,8 @@ fn piecewise_pass_equals_the_per_row_pass() {
                 Keep::set((0..top).step_by(2)),
                 Keep::set([1, top / 2, top - 1]),
                 Keep::range(top..top + 5),
+                Keep::ranges([0..top / 4, top / 2..top / 2 + 3]),
+                Keep::ranges([1..4, top - 1..top + 5]),
             ] {
                 let test = keep.test(ROWS);
                 let brute = |selection: &RowSelection| -> Vec<u64> {

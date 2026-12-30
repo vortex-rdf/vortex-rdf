@@ -188,8 +188,8 @@ async fn a_listings_rows_are_merged_by_the_row_id_sort() {
 /// order, window for window and chunk for chunk, and its count counts them.
 /// A keep beside it is tested on the rows it lists, a second range on its
 /// slot too, a pinned one leaves it to list, a range running past the
-/// dictionary lists to the index's end, and an empty or inverted range
-/// leaves no row, listing nothing.
+/// dictionary lists to the index's end, several ranges list a slice each,
+/// and an empty or inverted range leaves no row, listing nothing.
 #[tokio::test]
 async fn range_keeps_on_reference_runs_list_their_slice() {
     // A keep of one code here reaches its own path, not the slot it would bind.
@@ -280,6 +280,27 @@ async fn range_keeps_on_reference_runs_list_their_slice() {
                 false,
                 2,
                 2,
+            ),
+            // Several ranges: a slice each, two searches a slice.
+            (
+                predicate,
+                vec![(
+                    QuadColumn::O,
+                    Keep::ranges([objects[0]..objects[3], objects[4]..past]),
+                )],
+                false,
+                2,
+                4,
+            ),
+            (
+                CodePattern::new(None, Some(p), None, Some(g)),
+                vec![(
+                    QuadColumn::O,
+                    Keep::ranges([objects[0]..objects[3], objects[4]..objects[6]]),
+                )],
+                false,
+                2,
+                4,
             ),
         ];
         for (pattern, keeps, tested, slot, searches) in cases {
@@ -1194,6 +1215,58 @@ async fn the_listing_question_counts_a_sets_codes_as_its_searches_take_them() {
             assert!(!codes.is_empty(), "{tag}: the listing was asked");
             assert!(codes.iter().all(|&n| n == asked), "{tag}: {codes:?}");
         }
+    }
+}
+
+/// The listing question counts several ranges as two searches a range, the
+/// two ends of each one's slice: it is asked with that count before the
+/// listing is built, and again after each slice is found, with the searches
+/// made so far.
+#[tokio::test]
+async fn the_listing_question_counts_two_searches_a_range() {
+    use crate::store::query::planner::Question;
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((0, 0));
+    let quads = tree_quads(400);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let first = code_of(store, "<http://example.org/n0002>").await;
+        let second = code_of(store, "<http://example.org/n0010>").await;
+        assert_eq!(second, first + 8, "{residency}: consecutive codes");
+        // Three parents a range, five children a parent.
+        let keep = Keep::ranges([first..first + 3, second..second + 3]);
+        assert!(matches!(keep, Keep::Ranges(_)), "{residency}: {keep:?}");
+        let probe =
+            Probe::from(CodePattern::new(None, Some(sub), None, None)).keep(QuadColumn::O, keep);
+        let rec = Recorder::start();
+        assert_eq!(store.count_probe(&probe).await.unwrap(), 30, "{residency}");
+        let asked = rec.picked(|event| match event {
+            Event::Planned {
+                question:
+                    Question::Listing {
+                        codes, searched, ..
+                    },
+                ..
+            } => Some((*codes, *searched)),
+            _ => None,
+        });
+        assert!(
+            asked.iter().all(|&(codes, _)| codes == 4),
+            "{residency}: two searches a range: {asked:?}"
+        );
+        let mut searched: Vec<usize> = asked.iter().map(|&(_, searched)| searched).collect();
+        searched.dedup();
+        assert_eq!(
+            searched,
+            [0, 2, 4],
+            "{residency}: asked before the listing and after each slice: {asked:?}"
+        );
     }
 }
 
