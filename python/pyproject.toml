@@ -28,9 +28,9 @@ dependencies = []
 [dependency-groups]
 # pytest-codspeed instruments bench/test_codspeed.py; it is a dev
 # dependency rather than a bench extra so `uv sync` alone can run it. rdflib
-# and pyoxigraph (for the numeric kinds, which follow SPARQL 1.1) are the
-# oracles of tests/test_filter_codes_differential.py; the bindings
-# themselves depend on nothing.
+# and pyoxigraph (for the numeric, date and dateTime kinds, which compare by
+# value) are the oracles of tests/test_filter_codes_differential.py; the
+# bindings themselves depend on nothing.
 dev = [
   "pytest>=8",
   "maturin>=1.8,<2",

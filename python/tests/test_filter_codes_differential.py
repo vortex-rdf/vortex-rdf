@@ -4,12 +4,14 @@ Every kind's verdicts are compared code by code with an engine's answer for
 the same term. A passed code must be true for the engine, a failed one false;
 an undecided one is the caller's.
 
-The numeric kinds follow SPARQL 1.1 (§17.3 maps the comparisons between
-numbers to XPath's `op:numeric-*` operators and their type promotion), and
-are compared with Oxigraph's answers: pyoxigraph loads the stored spellings
-with its own N-Triples parser (one triple per code) and answers one
-`FILTER(?o op constant)` query per kind and constant, where an evaluation
-error is false. Oxigraph passes the W3C SPARQL test suite.
+The numeric and dateTime kinds follow SPARQL 1.1 (§17.3 maps the
+comparisons between numbers to XPath's `op:numeric-*` operators and their
+type promotion, and those between dateTimes to `op:dateTime-*`), the date
+kinds XPath's `op:date-*`. All three are compared with Oxigraph's answers:
+pyoxigraph loads the stored spellings with its own N-Triples parser (one
+triple per code) and answers one `FILTER(?o op constant)` query per kind and
+constant, where an evaluation error is false. Oxigraph passes the W3C SPARQL
+test suite.
 
 Every other kind follows rdflib 7.6, and is compared with what its SPARQL
 operators answer for the same term, held the way an rdflib store holds it:
@@ -27,8 +29,10 @@ The corpus covers language tags, `xsd:string`, other datatypes, IRIs, blank
 nodes, N-Triples escapes, trailing newlines, non-ASCII text and control
 characters, and for the numeric kinds single-precision floats, promotion
 between the numeric types, ill-typed lexical forms and values outside their
-type's range; a table of 64-bit integers around the edges of `xsd:long` and
-`xsd:unsignedLong` checks which of them are decided. Set
+type's range, and for the date and dateTime kinds values with and without a
+timezone, ill-typed forms, a dateTime finer than a microsecond and an
+`xsd:dateTimeStamp`; a table of 64-bit integers around the edges of
+`xsd:long` and `xsd:unsignedLong` checks which of them are decided. Set
 `VORTEX_RDF_BSBM10K_STORE` to a BSBM 10K Dictionary store to also compare its
 literals.
 
@@ -65,6 +69,13 @@ XSD = "http://www.w3.org/2001/XMLSchema#"
 RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 TEXT_KINDS = {"str_prefix", "contains", "strstarts", "strends", "regex"}
 NUM_OPS = {"num_lt": "<", "num_le": "<=", "num_gt": ">", "num_ge": ">=", "num_eq": "=", "num_ne": "!="}
+DATE_OPS = {"date_lt": "<", "date_le": "<=", "date_gt": ">", "date_ge": ">=", "date_eq": "=", "date_ne": "!="}
+DATETIME_OPS = {
+    "datetime_lt": "<", "datetime_le": "<=", "datetime_gt": ">", "datetime_ge": ">=",
+    "datetime_eq": "=", "datetime_ne": "!=",
+}
+#: The kinds that compare by value, whose oracle is Oxigraph.
+COMPARED = NUM_OPS | DATE_OPS | DATETIME_OPS
 STR_FNS = {
     "str_prefix": op.Builtin_STRSTARTS,
     "strstarts": op.Builtin_STRSTARTS,
@@ -168,8 +179,8 @@ def open_corpus(built: Built, residency: str) -> Corpus:
 
 
 def oracle(kind, arg, term, flags="", case=None, as_str=False) -> bool:
-    """rdflib 7.6's FILTER verdict on `term` for every kind but the numeric
-    ones; an evaluation error is false."""
+    """rdflib 7.6's FILTER verdict on `term` for every kind outside
+    `COMPARED`; an evaluation error is false."""
     try:
         if kind in TEXT_KINDS:
             text = term
@@ -203,11 +214,19 @@ def oracle(kind, arg, term, flags="", case=None, as_str=False) -> bool:
         return False
 
 
+def sparql_constant(kind: str, arg: str) -> str:
+    """`arg` as SPARQL writes it: the bare lexical form of a date or dateTime
+    kind as a literal of the kind's datatype, anything else as it is (an
+    N-Triples literal, or the bare number of a numeric kind)."""
+    if kind in NUM_OPS or arg.startswith('"'):
+        return arg
+    return literal(arg, datatype=XSD + ("date" if kind in DATE_OPS else "dateTime"))
+
+
 def oxigraph_passing(corpus: Corpus, kind: str, arg: str) -> set[int]:
-    """The codes whose term Oxigraph's FILTER keeps under a numeric `kind`
-    with the constant `arg` (an N-Triples literal or a bare SPARQL number):
-    SPARQL 1.1's verdict, where an evaluation error is false."""
-    query = f"SELECT ?s WHERE {{ ?s <urn:p> ?o FILTER(?o {NUM_OPS[kind]} {arg}) }}"
+    """The codes whose term Oxigraph's FILTER keeps under a `COMPARED` `kind`
+    with the constant `arg`, where an evaluation error is false."""
+    query = f"SELECT ?s WHERE {{ ?s <urn:p> ?o FILTER(?o {COMPARED[kind]} {sparql_constant(kind, arg)}) }}"
     return {int(row["s"].value[len("urn:s:") :]) for row in corpus.oxigraph.query(query)}
 
 
@@ -220,7 +239,7 @@ def str_undecided(term) -> bool:
 
 
 def compare(corpus: Corpus, kind, arg, *, flags="", case=None, as_str=False):
-    """Native vs the kind's engine (Oxigraph for the numeric kinds, rdflib
+    """Native vs the kind's engine (Oxigraph for the `COMPARED` kinds, rdflib
     for the others) for every candidate; returns the native `(passed,
     undecided)` as sets of codes. Every disagreement is reported at once."""
     passed, undecided = corpus.term_dict.filter_codes(
@@ -229,7 +248,7 @@ def compare(corpus: Corpus, kind, arg, *, flags="", case=None, as_str=False):
     passed = set(memoryview(passed).cast("Q"))
     undecided = set(memoryview(undecided).cast("Q"))
     where = f"{kind} {arg!r} flags={flags!r} case={case} as_str={as_str}"
-    sparql = oxigraph_passing(corpus, kind, arg) if kind in NUM_OPS else None
+    sparql = oxigraph_passing(corpus, kind, arg) if kind in COMPARED else None
     engine = "rdflib" if sparql is None else "Oxigraph"
     problems = []
     if passed & undecided:
@@ -313,10 +332,33 @@ DATATYPED = [
 ]
 
 
+#: Dates and dateTimes the columns hold, by whether they have a timezone:
+#: spellings of one instant, `24:00:00`, neighbouring microseconds, years
+#: before 1 CE and past four digits, and zoned dates whose days descend while
+#: their first moments ascend.
+HELD = {
+    ("date", False): ["2008-06-19", "2008-06-20", "-0001-01-01", "12008-06-20"],
+    ("date", True): ["2008-06-20Z", "2008-06-20+14:00", "2008-06-19-10:00", "2008-06-19-12:00"],
+    ("dateTime", False): ["2008-06-20T00:00:00", "2008-06-19T24:00:00"],
+    ("dateTime", True): [
+        "2008-06-20T00:00:00Z", "2008-06-20T02:00:00+02:00",
+        "2008-06-20T00:00:00.123456Z", "2008-06-20T00:00:00.123457Z",
+    ],
+}
+#: A form each datatype does not allow.
+ILL_FORMED = {"date": "2008-06-31", "dateTime": "yesterday"}
+#: A dateTime finer than a microsecond, which the columns do not hold.
+UNHELD = "2008-06-20T00:00:00.1234567Z"
+STAMP = literal("2008-06-20T00:00:00Z", datatype=XSD + "dateTimeStamp")
+
+
 def corpus_terms() -> list[str]:
     terms = [literal(t) for t in TEXTS]
     terms += [literal(t, lang=lang) for t in TEXTS[:12] for lang in ("en", "en-gb", "fr")]
     terms += [literal(t, datatype=XSD + dt) for t, dt in DATATYPED]
+    terms += [literal(t, datatype=XSD + dt) for (dt, _), lexicals in HELD.items() for t in lexicals]
+    terms += [literal(t, datatype=XSD + dt) for dt, t in ILL_FORMED.items()]
+    terms += [literal(UNHELD, datatype=XSD + "dateTime"), STAMP]
     terms += [literal("ab", datatype="http://ex.org/dt"), literal("a\nb", datatype="http://ex.org/dt")]
     return terms + [
         "<http://ex.org/a>", "<http://ex.org/ab>", "<http://ex.org/b/c>", "<urn:x:caf\u00e9>",
@@ -554,6 +596,58 @@ def test_a_constant_past_the_decided_range_leaves_numbers_undecided(corpus, kind
         assert corpus.spellings.index(spelling) in undecided, f"{kind} {arg!r}: decided {spelling}"
     if kind != "num_ne":
         assert corpus.spellings.index('"abc"') not in passed | undecided
+
+
+# --- Dates and dateTimes ------------------------------------------------------------
+
+#: A constant of each datatype with a timezone, as a literal, and one without,
+#: as a bare lexical form, each equal to a corpus term: `(kind, arg, zoned)`.
+#: The dateTimes add a constant between two microseconds.
+TEMPORAL_CASES = [
+    (kind, arg, zoned)
+    for ops, constants in [
+        (DATE_OPS, [(f'"2008-06-20Z"^^<{XSD}date>', True), ("2008-06-20", False)]),
+        (
+            DATETIME_OPS,
+            [(f'"2008-06-20T00:00:00Z"^^<{XSD}dateTime>', True), ("2008-06-20T00:00:00", False), (UNHELD, True)],
+        ),
+    ]
+    for kind in ops
+    for arg, zoned in constants
+]
+#: The kinds under which each microsecond next to `UNHELD` is undecided: the
+#: two readings of that constant, as the one or the other, answer apart.
+BESIDE_UNHELD = {
+    "2008-06-20T00:00:00.123456Z": {"datetime_lt", "datetime_ge", "datetime_eq", "datetime_ne"},
+    "2008-06-20T00:00:00.123457Z": {"datetime_le", "datetime_gt", "datetime_eq", "datetime_ne"},
+}
+
+
+@pytest.mark.parametrize("kind, arg, zoned", TEMPORAL_CASES)
+def test_date_kinds_agree_with_oxigraph(corpus, kind, arg, zoned):
+    """Every verdict agrees with Oxigraph's, and the comparison is not
+    vacuous. A held value of the constant's datatype is decided where both
+    have a timezone or neither has one (bar the microseconds either side of a
+    constant between two), and undecided where only one has. A form the
+    datatype does not allow and a string fail, but are undecided under `!=`.
+    A `dateTimeStamp` is undecided against a dateTime."""
+    passed, undecided = compare(corpus, kind, arg)
+    datatype = "date" if kind in DATE_OPS else "dateTime"
+
+    def code_of(lexical: str) -> int:
+        return corpus.spellings.index(literal(lexical, datatype=XSD + datatype))
+
+    for lexical in HELD[datatype, zoned]:
+        beside = arg == UNHELD and kind in BESIDE_UNHELD.get(lexical, ())
+        assert (code_of(lexical) in undecided) == beside, f"{kind} {arg!r}: on {lexical}"
+    for lexical in HELD[datatype, not zoned]:
+        assert code_of(lexical) in undecided, f"{kind} {arg!r}: decided {lexical}"
+    for code in (code_of(ILL_FORMED[datatype]), corpus.spellings.index('"abc"')):
+        spelling = corpus.spellings[code]
+        assert code not in passed, f"{kind} {arg!r}: passed {spelling}"
+        assert (code in undecided) == kind.endswith("_ne"), f"{kind} {arg!r}: on {spelling}"
+    if datatype == "dateTime":
+        assert corpus.spellings.index(STAMP) in undecided, f"{kind} {arg!r}: decided {STAMP}"
 
 
 # --- Regex over the corpus ----------------------------------------------------------
@@ -919,3 +1013,8 @@ def test_bsbm_10k_literals_agree_with_the_engines():
     compare(sample, "lang", "en")
     compare(sample, "num_lt", f'"500"^^<{XSD}integer>')
     compare(sample, "datatype", XSD + "dateTime")
+    for kind, datatype in [("date_ge", "date"), ("datetime_gt", "dateTime")]:
+        own = [spelling for spelling in spellings if spelling.endswith(f"^^<{XSD}{datatype}>")]
+        assert own, f"the sample holds no xsd:{datatype}"
+        passed, _ = compare(sample, kind, own[len(own) // 2])
+        assert passed, f"{kind} {own[len(own) // 2]} passes nothing"

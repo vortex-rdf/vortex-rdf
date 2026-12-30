@@ -179,7 +179,8 @@ for it maps that code.
 ([file-format.md §5.1](file-format.md#51-the-order)), not by spelling: the
 default graph's `""`, the plain strings, the language-tagged strings a tag at
 a time, the booleans, the numbers a datatype at a time, the dates and then the
-dateTimes without a timezone, the dates and then the dateTimes with one, every
+dateTimes without a timezone (`TermClass::Temporal`), the dates and then the
+dateTimes with one (`TermClass::TemporalZoned`), every
 other datatype's literals, the literals no datatype can be read off, the IRIs
 and the blank nodes by their text, then any other spelling. A read in an order
 that sorts by object, such as `index:posg`'s, therefore yields one predicate's
@@ -309,8 +310,11 @@ candidates: `FilterRanges`, the code ranges whose terms pass (`passed`) and
 those the dictionary's order leaves undecided (`undecided`), each list
 ascending with a code between any two of its ranges; every other code
 fails. A kind, a datatype or a language tag passes whole type sections, a
-numeric comparison one range of each numeric section, found by searching
-the section's value column, and a `STR()` prefix the one range of its IRIs
+numeric comparison one range of each numeric section, a date or dateTime
+comparison (`TermPredicate::Temporal`, of a `Temporal` constant) one range of
+the one section of its datatype whose values have a timezone as the constant
+does, or have none as it has none, each found by searching the section's value
+columns, and a `STR()` prefix the one range of its IRIs
 ([matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle)).
 An engine keeps `passed` as one keep (`Keep::ranges`, on the rows of any
 run, in the run's order) before it holds a candidate, and asks
@@ -323,14 +327,17 @@ code, null where the code has no value in the column
 ([matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle)).
 An engine reads the column `TypeSection::column` names for a section, and
 where `TypeSection::columns` names `tz_offset` after it, the values' timezones
-from that one. The days of the dates with a timezone are as written and may
-descend with the code: those dates sort by their first moments,
-`date * 1440 - tz_offset` in minutes. A null row says only that the dictionary
-holds no value for the code in that column: a section's tail holds the terms
-whose values the column cannot (an integer past 64 bits, a date whose days
-from 1970 are past 32 bits, a dateTime finer than a microsecond), and an
-engine reads those from their spellings. The bindings offer `filter_codes`
-alone, neither `filter_ranges` nor the reads of values.
+from that one: `ValueColumn::Datetime` reads as `ValueBuffer::Datetime`, `i64`
+microseconds from 1970, `ValueColumn::Date` as `ValueBuffer::Date`, `i32` days
+from 1970, and `ValueColumn::TzOffset` as `ValueBuffer::TzOffset`, `i16`
+minutes east of UTC. The days of the dates with a timezone are as written and
+may descend with the code: those dates sort by their first moments,
+`date * 1440 - tz_offset` in minutes. A null row says only that the dictionary holds
+no value for the code in that column: a section's tail holds the terms whose
+values the column cannot (an integer past 64 bits, a date whose days from 1970
+are past 32 bits, a dateTime finer than a microsecond), and an engine reads
+those from their spellings. The bindings offer `filter_codes` alone, neither
+`filter_ranges` nor the reads of values.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the ranges a

@@ -2262,8 +2262,8 @@ The rules are in the
 its [`numeric.rs`](../core/src/store/layouts/dictionary/predicates/numeric.rs),
 [`temporal.rs`](../core/src/store/layouts/dictionary/predicates/temporal.rs)
 and [`regex_filter/mod.rs`](../core/src/store/layouts/dictionary/predicates/regex_filter/mod.rs),
-the numeric kinds checked against Oxigraph and the string and term kinds
-against rdflib by `python/tests/test_filter_codes_differential.py`.
+the numeric, date and dateTime kinds checked against Oxigraph and the string
+and term kinds against rdflib by `python/tests/test_filter_codes_differential.py`.
 
 ---
 

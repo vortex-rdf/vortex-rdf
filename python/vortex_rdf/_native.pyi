@@ -167,6 +167,34 @@ class TermDict:
         ``"300"^^xsd:byte`` or ``"INF"^^xsd:double``), raises ``ValueError``.
         Every definite verdict is the one Oxigraph gives.
 
+        The date and dateTime kinds ``date_lt``, ``date_le``, ``date_gt``,
+        ``date_ge``, ``date_eq``, ``date_ne``, ``datetime_lt``,
+        ``datetime_le``, ``datetime_gt``, ``datetime_ge``, ``datetime_eq``
+        and ``datetime_ne`` compare a term with an ``xsd:date`` or an
+        ``xsd:dateTime`` constant. `arg` is an N-Triples literal of that
+        datatype or its bare lexical form (``2008-06-20``,
+        ``2008-06-20T00:00:00Z``), one the datatype allows, else
+        ``ValueError``. Two values of the datatype that both have a timezone
+        compare as instants, a date by its first moment, and two that both
+        have none compare in local time; where only one of the two has a
+        timezone, every operator is undecided. A value is not held, and is
+        undecided against any constant of its datatype, where a dateTime's
+        microseconds from 1970 are past 64 bits (in UTC when it has a
+        timezone) or its fraction has a non-zero digit past the sixth, and
+        where a date's days from 1970 are past 32 bits; a constant out of
+        that range leaves every allowed value undecided. A dateTime constant
+        with such a fraction, as an engine's ``NOW()`` can be, is compared
+        all the same: it is between two microseconds, a reader that keeps
+        microseconds takes it for one of them, and a term at either is
+        decided only where both readings give one verdict. Ordering a
+        literal of another datatype (a date against a dateTime included) or
+        one whose form its datatype does not allow fails, and so does
+        ``_eq``; ``_ne`` leaves both undecided. An ``xsd:dateTimeStamp`` is
+        undecided against a dateTime constant under every operator, and so
+        are a lexical form of the constant's datatype whose escapes do not
+        decode, a datatype IRI spelled with escapes and a literal that does
+        not split. An IRI or a blank node passes ``_ne`` and fails the rest.
+
         Other kinds: ``is_literal``, ``is_iri``, ``is_blank``, ``datatype``,
         ``lang``, ``lang_matches``. ``lang_matches`` is BCP 47 basic
         filtering, decided for ``*`` and for a range of ASCII letters, digits
