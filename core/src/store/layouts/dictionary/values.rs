@@ -68,6 +68,17 @@ impl ColumnValues {
         }
     }
 
+    /// The bytes the values take.
+    #[cfg(feature = "file-io")]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.boolean.len()
+            + size_of_val(self.int.as_slice())
+            + size_of_val(self.decimal.as_slice())
+            + size_of_val(self.float.as_slice())
+            + size_of_val(self.double.as_slice())
+            + size_of_val(self.number.as_slice())
+    }
+
     pub(crate) fn boolean(&self) -> &[bool] {
         &self.boolean
     }
@@ -95,9 +106,7 @@ impl ColumnValues {
 }
 
 impl ColumnValues {
-    /// The value at `at` among `column`'s; `None` past its last (a test
-    /// inspection).
-    #[cfg(test)]
+    /// The value at `at` among `column`'s; `None` past its last.
     pub(crate) fn get(&self, column: ValueColumn, at: usize) -> Option<TermValue> {
         Some(match column {
             ValueColumn::Boolean => TermValue::Boolean(*self.boolean.get(at)?),
@@ -107,6 +116,38 @@ impl ColumnValues {
             ValueColumn::Double => TermValue::Double(*self.double.get(at)?),
             ValueColumn::Number => TermValue::Number(*self.number.get(at)?),
         })
+    }
+
+    /// Among the values `run` of `column`: the index of the first that is
+    /// not `below`, `run.end` when every one is. `below` holds for the
+    /// run's first values and for none after them.
+    pub(crate) fn first_not(
+        &self,
+        column: ValueColumn,
+        run: Range<usize>,
+        below: impl Fn(TermValue) -> bool,
+    ) -> usize {
+        run.start
+            + match column {
+                ValueColumn::Boolean => {
+                    self.boolean[run].partition_point(|&held| below(TermValue::Boolean(held)))
+                }
+                ValueColumn::Int => {
+                    self.int[run].partition_point(|&held| below(TermValue::Int(held)))
+                }
+                ValueColumn::Decimal => {
+                    self.decimal[run].partition_point(|&held| below(TermValue::Decimal(held)))
+                }
+                ValueColumn::Float => {
+                    self.float[run].partition_point(|&held| below(TermValue::Float(held)))
+                }
+                ValueColumn::Double => {
+                    self.double[run].partition_point(|&held| below(TermValue::Double(held)))
+                }
+                ValueColumn::Number => {
+                    self.number[run].partition_point(|&held| below(TermValue::Number(held)))
+                }
+            }
     }
 
     /// Among the values `run` of `value`'s column, which ascend: the run of
@@ -181,7 +222,7 @@ impl ColumnValues {
     /// in units of 10^-18. A `Deserialization` error for a value at a row
     /// of a null piece or a null at a row of a piece of values, and for a
     /// decimal those units do not hold.
-    fn take(
+    pub(crate) fn take(
         &mut self,
         column: ValueColumn,
         rows: &ArrayRef,

@@ -1,7 +1,10 @@
-//! The cache of the windows a [`FileBackedDict`](super::FileBackedDict)
-//! rebuilds: one per open file, bounded by a byte budget
-//! ([`WINDOW_CACHE_BYTES`]), the least recently used window evicted first.
+//! The caches of what a [`FileBackedDict`](super::FileBackedDict) rebuilds
+//! from its file: the term windows ([`WindowCache`]) and the leaves of the
+//! value columns ([`ValueCache`](super::values::ValueCache)), each one per
+//! open file and bounded by a byte budget, the least recently used entry
+//! evicted first ([`ByteLru`]).
 
+use std::hash::Hash;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -22,101 +25,112 @@ pub(super) const WINDOW_CACHE_BYTES: usize = 4 << 20;
 /// (1,024).
 pub(in crate::store::layouts::dictionary) const WINDOW_ENTRY_OVERHEAD: usize = 4 << 10;
 
-/// The rebuilt windows of one file, by window index, bounded by their charge
-/// (their chunks' bytes plus [`WINDOW_ENTRY_OVERHEAD`] each). A lookup
-/// refreshes a window's recency; an insert evicts the least recently used
-/// windows until the new one fits, and a window charged more than the whole
-/// budget is not kept. An evicted window a read still holds lives until that
-/// read ends.
-pub(super) struct WindowCache {
+/// What one file's cache keeps, by key, bounded by the entries' charge. A
+/// lookup refreshes an entry's recency; keeping one evicts the least
+/// recently used entries until the new one fits, and an entry charged more
+/// than the whole budget is not kept. An evicted entry a read still holds
+/// lives until that read ends.
+pub(super) struct ByteLru<K, V> {
     budget: usize,
-    /// The cached windows' total charge.
+    /// The kept entries' total charge.
     pub(super) bytes: usize,
     /// The last recency stamp handed out.
     clock: u64,
-    pub(super) windows: FxHashMap<usize, CachedWindow>,
+    pub(super) entries: FxHashMap<K, Cached<V>>,
 }
 
-/// A cached window, its charge and the stamp of its last use.
-pub(super) struct CachedWindow {
-    chunk: Arc<TermChunk>,
+/// A kept entry, its charge and the stamp of its last use.
+pub(super) struct Cached<V> {
+    value: Arc<V>,
     bytes: usize,
     last_use: u64,
 }
 
-impl WindowCache {
+impl<K: Copy + Eq + Hash, V> ByteLru<K, V> {
     /// An empty cache of `budget` bytes.
     pub(super) fn new(budget: usize) -> Self {
         Self {
             budget,
             bytes: 0,
             clock: 0,
-            windows: FxHashMap::default(),
+            entries: FxHashMap::default(),
         }
     }
 
-    /// The most the cached windows may be charged.
+    /// The most the kept entries may be charged.
     pub(super) fn budget(&self) -> usize {
         self.budget
     }
 
+    /// Drop `key`'s entry, if there is one.
+    #[cfg(test)]
+    pub(super) fn remove(&mut self, key: K) {
+        if let Some(evicted) = self.entries.remove(&key) {
+            self.bytes -= evicted.bytes;
+        }
+    }
+
+    /// `key`'s entry, marked the most recently used.
+    pub(super) fn get(&mut self, key: K) -> Option<Arc<V>> {
+        let cached = self.entries.get_mut(&key)?;
+        self.clock += 1;
+        cached.last_use = self.clock;
+        Some(Arc::clone(&cached.value))
+    }
+
+    /// Keep `value`, charged `bytes`, as `key`'s entry and return the one
+    /// to use: the entry already there when another task rebuilt it first,
+    /// else `value` itself (kept unless its charge exceeds the budget).
+    pub(super) fn keep(&mut self, key: K, value: Arc<V>, bytes: usize) -> Arc<V> {
+        if let Some(kept) = self.get(key) {
+            return kept;
+        }
+        if bytes > self.budget {
+            return value;
+        }
+        while self.bytes + bytes > self.budget {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, cached)| cached.last_use)
+                .map(|(&key, _)| key)
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.bytes -= evicted.bytes;
+            }
+        }
+        self.clock += 1;
+        self.bytes += bytes;
+        self.entries.insert(
+            key,
+            Cached {
+                value: Arc::clone(&value),
+                bytes,
+                last_use: self.clock,
+            },
+        );
+        value
+    }
+}
+
+/// The rebuilt windows of one file, by window index, bounded by their charge
+/// (their chunks' bytes plus [`WINDOW_ENTRY_OVERHEAD`] each).
+pub(super) type WindowCache = ByteLru<usize, TermChunk>;
+
+impl WindowCache {
     /// What a window holding `chunk` is charged: its bytes
     /// ([`TermChunk::heap_bytes`]) plus [`WINDOW_ENTRY_OVERHEAD`].
     pub(super) fn charge(chunk: &TermChunk) -> usize {
         chunk.heap_bytes().saturating_add(WINDOW_ENTRY_OVERHEAD)
     }
 
-    /// Drop window `w`'s entry, if there is one.
-    #[cfg(test)]
-    pub(super) fn remove(&mut self, w: usize) {
-        if let Some(evicted) = self.windows.remove(&w) {
-            self.bytes -= evicted.bytes;
-        }
-    }
-
-    /// Window `w`'s chunk, marked the most recently used.
-    pub(super) fn get(&mut self, w: usize) -> Option<Arc<TermChunk>> {
-        let cached = self.windows.get_mut(&w)?;
-        self.clock += 1;
-        cached.last_use = self.clock;
-        Some(Arc::clone(&cached.chunk))
-    }
-
-    /// Keep `chunk` as window `w`'s entry and return the chunk to use: the
-    /// entry already there when another task rebuilt the window first, else
-    /// `chunk` itself (kept unless its charge exceeds the budget).
+    /// Keep `chunk` as window `w`'s entry and return the chunk to use
+    /// ([`keep`](ByteLru::keep)).
     pub(super) fn insert(&mut self, w: usize, chunk: Arc<TermChunk>) -> Arc<TermChunk> {
-        if let Some(kept) = self.get(w) {
-            return kept;
-        }
         let bytes = Self::charge(&chunk);
-        if bytes > self.budget {
-            return chunk;
-        }
-        while self.bytes + bytes > self.budget {
-            let Some(oldest) = self
-                .windows
-                .iter()
-                .min_by_key(|(_, cached)| cached.last_use)
-                .map(|(&w, _)| w)
-            else {
-                break;
-            };
-            if let Some(evicted) = self.windows.remove(&oldest) {
-                self.bytes -= evicted.bytes;
-            }
-        }
-        self.clock += 1;
-        self.bytes += bytes;
-        self.windows.insert(
-            w,
-            CachedWindow {
-                chunk: Arc::clone(&chunk),
-                bytes,
-                last_use: self.clock,
-            },
-        );
-        chunk
+        self.keep(w, chunk, bytes)
     }
 }
 
@@ -249,7 +263,7 @@ mod tests {
         let first = cache.insert(3, chunk());
         let second = cache.insert(3, chunk());
         assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(cache.windows.len(), 1);
+        assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.bytes, first.heap_bytes() + WINDOW_ENTRY_OVERHEAD);
     }
 

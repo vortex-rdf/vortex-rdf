@@ -516,7 +516,7 @@ The numeric values are the ones a numeric comparison reads from the term
 The field's `rule` names which terms have a value in the column and what
 that value is; with the type section map it is the contract a reader reads
 the values by. A reader refuses at open, whether or not it reads the columns
-([`declared`](../core/src/store/layouts/dictionary/values.rs#L543)):
+([`declared`](../core/src/store/layouts/dictionary/values.rs#L584)):
 
 - a field beside `_dict_term` that is none of these columns, or of another
   type than its column's;
@@ -562,7 +562,7 @@ newer version of the component is skipped the same way.
 **Reading it from a file.** A file store is memory-mapped
 ([`from_file`](../core/src/store/persist/open/file.rs#L75)) and the dictionary stays in
 its child
-([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L192)).
+([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L200)).
 At open the handle reads the window bounds — one small leaf — and keeps, per
 window, its leaf and its first and last term, beside the type section map.
 Windows whose bounds are not in the dictionary's order fail the open.
@@ -812,7 +812,7 @@ kernel's decision; no segment cache sits in between.
 What a file store keeps for its lifetime, and what bounds it. The opened handle
 ([`NativeStoreFile`](../core/src/store/persist/native_file.rs#L44)) and the file-backed
 dictionary handle
-([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L192))
+([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L200))
 keep:
 
 | Kept | Bound |
@@ -825,7 +825,7 @@ keep:
 | the dictionary readers in the reader tree (vortex-layout's, one per dictionary layout a read reaches): each keeps its layout's values behind a `vortex.shared` wrapper, whose cache keeps their decoded copy once Vortex decodes the column, and, per filter expression evaluated on the column, that expression's result over the values | per dictionary layout, its values decoded, 8 bytes an entry and at most 65,535 entries a table, once Vortex has decoded the column (a probe read never does). It grows with the dictionary-encoded data the reads decode; nothing caps or reports it, and it goes with the reader tree |
 | the dictionary child's reader, the window leaf layouts, the dictionary's window bounds ([§5.4](#54-how-it-is-stored)) and its type section map, with the kind ranges read off it | two terms per 65,536-term window; per section, its label and a few integers |
 | the predicate counts, read at open ([§3.2](#32-the-predicate-counts)) | 32 bytes for each predicate the quads hold, shared by every view of the store |
-| the rebuilt dictionary windows (FSST, code offsets as 32-bit values), so a repeated probe or decode of a window skips the rebuild | [`WINDOW_CACHE_BYTES`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L17) (4 MiB) per opened file, charging each window its code offsets at 4 bytes each, the most its search samples may take (152 bytes a sample, 127 samples in 65,536 terms: about 19 KiB) and [`WINDOW_ENTRY_OVERHEAD`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L23) (4 KiB); least recently used evicted; an FSST window of 65,536 terms is charged about 280 KiB, so 14 fit. For a memory-mapped file store, which every `from_file` store is, the code bytes are slices of the map, so the charge bounds the heap the cache holds |
+| the rebuilt dictionary windows (FSST, code offsets as 32-bit values), so a repeated probe or decode of a window skips the rebuild | [`WINDOW_CACHE_BYTES`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L20) (4 MiB) per opened file, charging each window its code offsets at 4 bytes each, the most its search samples may take (152 bytes a sample, 127 samples in 65,536 terms: about 19 KiB) and [`WINDOW_ENTRY_OVERHEAD`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L26) (4 KiB); least recently used evicted; an FSST window of 65,536 terms is charged about 280 KiB, so 14 fit. For a memory-mapped file store, which every `from_file` store is, the code bytes are slices of the map, so the charge bounds the heap the cache holds |
 
 Keeps (`VALUES`, FILTER code sets) never become filter expressions, so the
 two memos only see a workload's pattern shapes. Apart from the dictionary
@@ -1029,8 +1029,8 @@ open rather than being read around.
 | data block target | ~1 MiB (Vortex's default); ~2 MiB for an id column (a term code or a row id) that does not dictionary-encode | [`ONE_MEG`](../core/src/io/container/sources.rs#L113), [`child_strategy`](../core/src/io/container/sources.rs#L168) |
 | `DICT_CHUNK_ROWS` | 65,536 terms per FSST window and leaf | [`storage/mod.rs`](../core/src/store/layouts/dictionary/storage/mod.rs#L42) |
 | `WHOLE_RUN_MIN_ROWS` | 64 rows — a read of runs of rows (`RunReads`: the runs a keep's searches found, as a window in memory or a batch on file cuts them, planned once for every column read at them) takes each of at least this many rows whole, in one pass (on file a leaf's piece at a time), and each stretch of shorter ones between them at their rows, listed once, in one batched read (on file a leaf's share of them at a time), which unpacks each chunk the stretch touches once, where a whole read costs a call a run ([matching.md §15.1](matching.md#151-keep--a-code-set-or-range-per-column)) | [`runs.rs`](../encoded-search/src/runs.rs#L12) |
-| `WINDOW_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's window cache may hold, and a chunk decode hold in place, each window charged its code offsets, the most its search samples may take, and `WINDOW_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L17) |
-| `WINDOW_ENTRY_OVERHEAD` | 4 KiB charged per cached window beyond its chunk's bytes | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L23) |
+| `WINDOW_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's window cache may hold, and a chunk decode hold in place, each window charged its code offsets, the most its search samples may take, and `WINDOW_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L20) |
+| `WINDOW_ENTRY_OVERHEAD` | 4 KiB charged per cached window beyond its chunk's bytes | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L26) |
 | `DICT_VERSION` | 3 | [`container/mod.rs`](../core/src/io/container/mod.rs#L49) |
 | `DICT_BOUNDS_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L62) |
 | `INDEX_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L66) |

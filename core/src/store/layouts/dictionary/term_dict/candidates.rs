@@ -1,8 +1,9 @@
 //! The candidate checks both dictionary forms make for a term predicate: the
-//! candidates' precondition ([`check_candidates`]), each candidate's verdict
-//! from its kind ([`kind_verdicts`]), the IRI candidates a prefix's code range
-//! decides ([`iri_prefix_to_decide`], [`decide_iris`]), and the verdicts split
-//! into passed and undecided codes ([`split_verdicts`]).
+//! candidates' precondition ([`check_candidates`]), the IRI candidates a
+//! prefix's code range decides ([`iri_prefix_to_decide`], [`decide_iris`])
+//! among those their sections and values leave to read
+//! ([`decide`](super::super::verdicts::decide)), and the verdicts split into
+//! passed and undecided codes ([`split_verdicts`]).
 
 use std::ops::Range;
 
@@ -36,32 +37,8 @@ pub(in super::super) fn check_candidates(codes: &[TermCode], code_space: CodeSpa
     Ok(())
 }
 
-/// Each candidate's verdict from its kind
-/// ([`TermPredicate::code_kind_verdicts`]), `Unknown` where only its
-/// spelling decides, beside the positions of those candidates in `codes`,
-/// ascending: the ones to read.
-pub(in super::super) fn kind_verdicts(
-    predicate: &TermPredicate,
-    kinds: &KindRanges,
-    codes: &[TermCode],
-) -> (Vec<Verdict>, Vec<usize>) {
-    let verdict_of = predicate.code_kind_verdicts(kinds);
-    let mut read = Vec::new();
-    let verdicts = codes
-        .iter()
-        .enumerate()
-        .map(|(at, &code)| {
-            verdict_of(code).unwrap_or_else(|| {
-                read.push(at);
-                Verdict::Unknown
-            })
-        })
-        .collect();
-    (verdicts, read)
-}
-
-/// The prefix whose code range decides the IRI candidates
-/// [`kind_verdicts`] left to `read` ([`decide_iris`]): `predicate`'s
+/// The prefix whose code range decides the IRI candidates left to `read`
+/// ([`decide_iris`]): `predicate`'s
 /// ([`TermPredicate::iri_prefix`]), when the dictionary's IRIs are all
 /// bracketed and an IRI is among the candidates to read. `None` otherwise:
 /// they are read.

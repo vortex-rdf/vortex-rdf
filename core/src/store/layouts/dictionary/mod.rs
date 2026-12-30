@@ -37,6 +37,7 @@ pub(crate) mod spilled;
 pub(crate) mod storage;
 pub(crate) mod term_dict;
 pub(crate) mod values;
+mod verdicts;
 mod window_search;
 pub(crate) mod windows;
 

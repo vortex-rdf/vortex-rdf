@@ -2,9 +2,11 @@
 //! apart into its flat leaves, one per FSST window, and each window's first
 //! and last term are read from the bounds the store holds beside the child
 //! ([`bounds`](super::super::bounds)), in one read; without them, from the
-//! leaves, a read a leaf. A child no window search can address opens
-//! nothing, and the caller lifts it resident; windows out of term order, or
-//! sections of another number of terms, fail the open.
+//! leaves, a read a leaf. The value columns' leaves are listed with no read
+//! ([`ValueLeaves`]). A child no window search can address opens nothing,
+//! and the caller lifts it resident; windows out of term order, sections of
+//! another number of terms, or a value column of another number of rows,
+//! fail the open.
 
 use std::cmp::Ordering;
 use std::sync::atomic::AtomicBool;
@@ -27,7 +29,12 @@ use super::super::order::cmp_terms;
 use super::super::storage::{COL_DICT_TERM, ChunkStarts, TermChunk};
 use super::super::term_dict::{CodeSpace, next_dictionary_id, sections_over};
 use super::cache::{WINDOW_CACHE_BYTES, WindowCache};
+use super::values::{VALUE_CACHE_BYTES, ValueLeaves};
 use super::{FileBackedDict, Window, Windows};
+
+/// The budgets of the window cache and of the kept value leaves.
+#[cfg(test)]
+const BUDGETS: [usize; 2] = [WINDOW_CACHE_BYTES, VALUE_CACHE_BYTES];
 
 /// A window's first and last term.
 type Bounds = super::super::bounds::WindowTerms;
@@ -54,7 +61,17 @@ impl FileBackedDict {
         native: &NativeStoreFile,
         budget: usize,
     ) -> Result<Option<Self>> {
-        Self::open_over(native, budget, native.segment_source()).await
+        Self::open_with_budgets(native, budget, VALUE_CACHE_BYTES).await
+    }
+
+    /// [`open`](Self::open) with a window cache of `windows` bytes and
+    /// value leaves kept within `values` bytes.
+    pub(in crate::store::layouts::dictionary) async fn open_with_budgets(
+        native: &NativeStoreFile,
+        windows: usize,
+        values: usize,
+    ) -> Result<Option<Self>> {
+        Self::open_over(native, [windows, values], native.segment_source()).await
     }
 
     /// [`open`](Self::open) over a source whose every segment read waits
@@ -62,7 +79,7 @@ impl FileBackedDict {
     #[cfg(test)]
     pub(crate) async fn open_with_waiting_reads(native: &NativeStoreFile) -> Result<Option<Self>> {
         let source = Arc::new(super::fixtures::WaitingSource(native.segment_source()));
-        Self::open_over(native, WINDOW_CACHE_BYTES, source).await
+        Self::open_over(native, BUDGETS, source).await
     }
 
     /// [`open`](Self::open) over a source whose every read fails while
@@ -76,7 +93,7 @@ impl FileBackedDict {
             inner: native.segment_source(),
             fail,
         });
-        Self::open_over(native, WINDOW_CACHE_BYTES, source).await
+        Self::open_over(native, BUDGETS, source).await
     }
 
     /// [`open`](Self::open) over a source that counts the segment reads
@@ -90,15 +107,16 @@ impl FileBackedDict {
             inner: native.segment_source(),
             reads: Arc::clone(&reads),
         });
-        let opened = Self::open_over(native, WINDOW_CACHE_BYTES, source).await?;
+        let opened = Self::open_over(native, BUDGETS, source).await?;
         Ok((opened, reads))
     }
 
-    /// [`open_with_budget`](Self::open_with_budget) reading the file's
-    /// segments through `source`.
+    /// [`open_with_budgets`](Self::open_with_budgets), the budgets of the
+    /// window cache and of the kept value leaves as `budgets`, reading the
+    /// file's segments through `source`.
     async fn open_over(
         native: &NativeStoreFile,
-        budget: usize,
+        [budget, value_budget]: [usize; 2],
         source: Arc<dyn SegmentSource>,
     ) -> Result<Option<Self>> {
         let Some(reader) = native.component_reader(DICT_COMPONENT_NAME)? else {
@@ -108,6 +126,10 @@ impl FileBackedDict {
             return Ok(None);
         };
         let Some(leaves) = term_column(&child) else {
+            return Ok(None);
+        };
+        let terms = leaves.iter().map(|(_, rows)| rows).sum();
+        let Some(values) = ValueLeaves::of(&child, terms, value_budget)? else {
             return Ok(None);
         };
         let bounds = match stored_bounds(native, &source, leaves.len()).await? {
@@ -147,6 +169,7 @@ impl FileBackedDict {
             sections,
             bracketed_iris: native.dict_bracketed_iris(),
             cache: Mutex::new(WindowCache::new(budget)),
+            values,
             reads_wait: AtomicBool::new(false),
             #[cfg(test)]
             rebuilt: std::sync::atomic::AtomicUsize::new(0),

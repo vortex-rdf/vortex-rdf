@@ -9,8 +9,8 @@
 //! SPARQL engine to decide. A caller never gets a wrong definite answer.
 //! The numeric kinds follow SPARQL 1.1, as the `numeric` submodule details;
 //! the others follow rdflib 7.6 where it reads a term in its own way. Over
-//! candidate codes, a code whose kind range decides it
-//! ([`TermPredicate::kind_verdict`]) is not read.
+//! candidate codes, a code its part of its type section decides
+//! ([`TermPredicate::part_verdict`]) is not read.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -22,6 +22,9 @@ use crate::store::schema::TermCode;
 mod literal;
 mod numeric;
 mod regex_filter;
+mod sections;
+#[cfg(test)]
+pub(crate) mod testing;
 mod text;
 
 use self::literal::kind_of;
@@ -32,6 +35,7 @@ pub(crate) use self::numeric::{
     spelled_number,
 };
 use self::regex_filter::RegexTest;
+pub(crate) use self::sections::PartVerdict;
 pub use self::text::{CaseMap, TextOptions, TextPredicate};
 use self::text::{TextConstant, TextTest};
 
@@ -89,21 +93,6 @@ impl KindRanges {
             .chain(self.literals.end..self.iris.start)
             .chain(self.iris.end..self.blanks.start)
             .chain(self.blanks.end..self.len)
-    }
-}
-
-impl KindRanges {
-    /// The kind of `code`'s spelling, read off the ranges.
-    pub(crate) fn kind_of_code(&self, code: TermCode) -> Kind {
-        if self.literals.contains(&code) {
-            Kind::Literal
-        } else if self.iris.contains(&code) {
-            Kind::Iri
-        } else if self.blanks.contains(&code) {
-            Kind::Blank
-        } else {
-            Kind::Other
-        }
     }
 }
 
@@ -400,65 +389,6 @@ impl TermPredicate {
                 }
                 verdict
             }
-        }
-    }
-
-    /// The verdict every code of `kind` gets without its spelling being
-    /// read, or `None` when the spelling decides. Always agrees with `eval`
-    /// on a spelling of that kind.
-    pub(crate) fn kind_verdict(&self, kind: Kind) -> Option<Verdict> {
-        match (self, kind) {
-            (_, Kind::Other) => Some(Verdict::Unknown),
-            // A member failing the kind fails the conjunction; otherwise
-            // the spelling decides it when it decides a member.
-            (TermPredicate::All(members), kind) => {
-                let mut verdict = Some(Verdict::True);
-                for member in members {
-                    match member.kind_verdict(kind) {
-                        Some(Verdict::False) => return Some(Verdict::False),
-                        Some(Verdict::Unknown) => verdict = verdict.and(Some(Verdict::Unknown)),
-                        Some(Verdict::True) => {}
-                        None => verdict = None,
-                    }
-                }
-                verdict
-            }
-            (TermPredicate::IsLiteral, kind) => Some(Verdict::from(kind == Kind::Literal)),
-            (TermPredicate::IsIri, kind) => Some(Verdict::from(kind == Kind::Iri)),
-            (TermPredicate::IsBlank, kind) => Some(Verdict::from(kind == Kind::Blank)),
-            (_, Kind::Literal) => None,
-            // Term inequality holds for every non-literal.
-            (TermPredicate::Num(NumOp::Ne, _), _) => Some(Verdict::True),
-            // `STR()` of an IRI is its string: read it. rdflib's `STR()` of a
-            // blank node is its label, which this layer does not decide.
-            (TermPredicate::Text(text), Kind::Iri) if text.as_str => None,
-            (TermPredicate::Text(text), Kind::Blank) if text.as_str => Some(Verdict::Unknown),
-            (
-                TermPredicate::Datatype(_)
-                | TermPredicate::Lang(_)
-                | TermPredicate::LangMatches(_)
-                | TermPredicate::Num(..)
-                | TermPredicate::Text(_),
-                _,
-            ) => Some(Verdict::False),
-        }
-    }
-
-    /// [`Self::kind_verdict`] of each code's kind, read off `kinds`. The
-    /// four kinds' verdicts are taken once: a verdict depends on the kind
-    /// alone, so a call over many candidates asks the predicate (and a
-    /// conjunction each member) once per kind, not once per candidate.
-    pub(crate) fn code_kind_verdicts<'k>(
-        &self,
-        kinds: &'k KindRanges,
-    ) -> impl Fn(TermCode) -> Option<Verdict> + use<'k> {
-        let [literal, iri, blank, other] = [Kind::Literal, Kind::Iri, Kind::Blank, Kind::Other]
-            .map(|kind| self.kind_verdict(kind));
-        move |code| match kinds.kind_of_code(code) {
-            Kind::Literal => literal,
-            Kind::Iri => iri,
-            Kind::Blank => blank,
-            Kind::Other => other,
         }
     }
 

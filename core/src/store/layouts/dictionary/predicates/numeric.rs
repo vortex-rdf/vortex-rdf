@@ -19,6 +19,7 @@ use std::cmp::Ordering;
 
 use crate::common::vocab::XSD;
 
+use super::super::order::TermValue;
 use super::literal::LiteralView;
 use super::{NumOp, Verdict};
 
@@ -143,6 +144,27 @@ impl Num {
         mantissa.checked_mul(i128::from(*unit))
     }
 
+    /// Whether the value is below zero.
+    fn is_negative(self) -> bool {
+        match self {
+            Num::Int(i) => i < 0,
+            Num::Dec { mantissa, .. } => mantissa < 0,
+            Num::Float(f) => f < 0.0,
+            Num::Double(f) => f < 0.0,
+        }
+    }
+
+    /// The decimal of `units` of 10^-18, as a lexical form of it parses:
+    /// without trailing fractional zeros.
+    fn of_units(units: i128) -> Self {
+        let (mut mantissa, mut scale) = (units, MAX_DECIDED_SCALE);
+        while scale > 0 && mantissa % 10 == 0 {
+            mantissa /= 10;
+            scale -= 1;
+        }
+        Num::Dec { mantissa, scale }
+    }
+
     /// An integer or a decimal as `(mantissa, scale)`.
     fn scaled(self) -> Option<(i128, u32)> {
         match self {
@@ -244,6 +266,37 @@ fn halfway_between_floats(x: f64) -> bool {
     f64::from(near) != x && (f64::from(near) + f64::from(far)) / 2.0 == x
 }
 
+/// Where a number stands against a constant: the orderings it may take
+/// once XPath has promoted both ([`compare_nums`]), which give each
+/// operator's verdict, and a rank that does not descend as the values of
+/// one numeric column ascend ([`Number::standings_ascend`]), the same for
+/// the values of one column only where the orderings are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Standing {
+    /// 0 and 6 for a number left to the engine, below and above the ones
+    /// the model orders; between them, 1 where both orderings are `Less`
+    /// up to 5 where both are `Greater`. Both orderings ascend with the
+    /// number, so two numbers of one rank have the same two.
+    rank: u8,
+    orderings: Option<[Ordering; 2]>,
+}
+
+impl Standing {
+    /// The rank, which orders the standings of one column's values.
+    pub(crate) fn rank(self) -> u8 {
+        self.rank
+    }
+
+    /// The verdict of `number <op> constant`: where the engines' roundings
+    /// part, a verdict both give.
+    pub(crate) fn verdict(self, op: NumOp) -> Verdict {
+        match self.orderings {
+            Some([p, q]) if op.apply(p) == op.apply(q) => op.apply(p),
+            _ => Verdict::Unknown,
+        }
+    }
+}
+
 /// What a literal is to a numeric comparison.
 enum Operand {
     /// A number of the model, in the range the spec and Oxigraph decide
@@ -343,13 +396,11 @@ pub(crate) fn numeric_value(lit: &LiteralView<'_>) -> Option<NumericValue> {
 /// [`promote_to_double`] leaves to the engine. An integer of any length is
 /// not one.
 pub(crate) fn decimal_has_long_fraction(units: i128) -> bool {
-    let mut mantissa = units.unsigned_abs();
-    let mut scale = MAX_DECIDED_SCALE;
-    while scale > 0 && mantissa.is_multiple_of(10) {
-        mantissa /= 10;
-        scale -= 1;
-    }
-    scale > 0 && mantissa >= F64_EXACT_MANTISSA
+    matches!(
+        Num::of_units(units),
+        Num::Dec { mantissa, scale }
+            if scale > 0 && mantissa.unsigned_abs() >= F64_EXACT_MANTISSA
+    )
 }
 
 /// The finite number `lexical` spells in `xsd:double`'s grammar, which is
@@ -455,14 +506,77 @@ impl Number {
         }
     }
 
+    /// Whether the model decides a comparison with this constant
+    /// ([`Num::decided`]): past that range every number is left to the
+    /// engine.
+    pub(super) fn is_decided(&self) -> bool {
+        self.value.decided()
+    }
+
+    /// `value <op> self` for a numeric literal's value as its value column
+    /// holds it ([`numeric_value`]): the verdict [`compare`](Self::compare)
+    /// gives the literal. `None` for a value of no numeric column.
+    pub(super) fn compare_value(&self, op: NumOp, value: TermValue) -> Option<Verdict> {
+        Some(self.standing(value)?.verdict(op))
+    }
+
+    /// Where `value`, a numeric literal's as its value column holds it,
+    /// stands against the constant. `None` for a value of no numeric
+    /// column.
+    pub(crate) fn standing(&self, value: TermValue) -> Option<Standing> {
+        let value = match value {
+            TermValue::Int(value) => Num::Int(value.into()),
+            TermValue::Decimal(units) => Num::of_units(units),
+            TermValue::Float(value) => Num::Float(value),
+            TermValue::Double(value) => Num::Double(value),
+            TermValue::Boolean(_) | TermValue::Number(_) => return None,
+        };
+        Some(self.against(value))
+    }
+
+    /// Whether the [standings](Self::standing) of a numeric column's values
+    /// do not descend as the values ascend, so that the values of one
+    /// standing are one run of the column. They do not, but against a float
+    /// or a double in a decimal column that holds a fraction of more than
+    /// 15 significant digits (`long_fractions`): no double holds such a
+    /// decimal exactly, so the model leaves it to the engine, between two
+    /// neighbours it decides.
+    pub(crate) fn standings_ascend(&self, long_fractions: bool) -> bool {
+        !long_fractions || matches!(self.value, Num::Int(_) | Num::Dec { .. })
+    }
+
+    /// Where `value` stands against the constant.
+    fn against(&self, value: Num) -> Standing {
+        let orderings = compare_nums(value, self.value);
+        let rank = match orderings {
+            Some([p, q]) => 1 + p as i8 + 1 + q as i8 + 1,
+            // Left to the engine: a value too wide to promote, at the
+            // column's end its sign names, or every value of the column.
+            None if value.is_negative() => 0,
+            None => 6,
+        };
+        Standing {
+            rank: rank as u8,
+            orderings,
+        }
+    }
+
+    /// `lit <op> self` for every literal typed `datatype`, no numeric
+    /// datatype: the verdict [`compare`](Self::compare) gives each, none
+    /// having a numeric value.
+    pub(super) fn without_value(&self, op: NumOp, datatype: &str) -> Verdict {
+        let operand = if datatype.contains('\\') {
+            Operand::Undecided
+        } else {
+            Operand::NoValue
+        };
+        self.verdict(op, operand)
+    }
+
     /// `operand <op> self` under SPARQL 1.1.
     fn verdict(&self, op: NumOp, operand: Operand) -> Verdict {
         match operand {
-            Operand::Number(value) => match compare_nums(value, self.value) {
-                // Where the engines' roundings part, a verdict both give.
-                Some([p, q]) if op.apply(p) == op.apply(q) => op.apply(p),
-                _ => Verdict::Unknown,
-            },
+            Operand::Number(value) => self.against(value).verdict(op),
             // `!=` falls back to RDF term inequality, which the spec makes a
             // type error between two literals that are not the same term,
             // while Oxigraph, knowing both datatypes, answers that the terms
@@ -479,7 +593,279 @@ impl Number {
 
 #[cfg(test)]
 mod tests {
-    use super::{INTEGER, Num, NumKind, XSD, halfway_between_floats, numeric_kind};
+    use super::{
+        INTEGER, LiteralView, Num, NumKind, NumOp, Number, NumericValue, TermValue, XSD,
+        halfway_between_floats, numeric_kind, numeric_value,
+    };
+
+    /// The value `lexical` has in the column of the XSD datatype `local`.
+    fn column_value(lexical: &str, local: &str) -> TermValue {
+        let spelling = format!("\"{lexical}\"^^<{XSD}{local}>");
+        let lit = LiteralView::parse(&spelling).unwrap();
+        match numeric_value(&lit).unwrap_or_else(|| panic!("{spelling} has a value")) {
+            NumericValue::Int(value) => TermValue::Int(value),
+            NumericValue::Decimal(value) => TermValue::Decimal(value),
+            NumericValue::Float(value) => TermValue::Float(value),
+            NumericValue::Double(value) => TermValue::Double(value),
+        }
+    }
+
+    /// The values of `lexicals` in the column of `local`, ascending.
+    fn column(lexicals: &[&str], local: &str) -> Vec<TermValue> {
+        let mut values: Vec<TermValue> = lexicals
+            .iter()
+            .map(|lexical| column_value(lexical, local))
+            .collect();
+        values.sort_by_key(|value| value.order_bits());
+        values
+    }
+
+    const INTEGERS: &[&str] = &[
+        "-9223372036854775808",
+        "-9007199254740993",
+        "-9007199254740992",
+        "-9007199254740991",
+        "-16777217",
+        "-16777216",
+        "-1000",
+        "-9",
+        "-1",
+        "0",
+        "1",
+        "4",
+        "5",
+        "6",
+        "8",
+        "9",
+        "1000",
+        "16777215",
+        "16777216",
+        "16777217",
+        "16777218",
+        "9007199254740991",
+        "9007199254740992",
+        "9007199254740993",
+        "9223372036854775807",
+    ];
+
+    /// Decimals of at most 15 significant digits where they have a
+    /// fraction.
+    const SHORT_DECIMALS: &[&str] = &[
+        "-99999999999999999999",
+        "-9007199254740993",
+        "-9007199254740992",
+        "-1000.5",
+        "-4.5",
+        "-0.1",
+        "0",
+        "0.1",
+        "0.5",
+        "1",
+        "4.5",
+        "5",
+        "5.000000000001",
+        "8.533622",
+        "8.53362226486206",
+        "8.5336223",
+        "999.999999999999",
+        "1000",
+        "1000.5",
+        "16777216",
+        "16777217",
+        "12345678901234.5",
+        "9007199254740992",
+        "9007199254740993",
+        "99999999999999999999",
+    ];
+
+    /// Decimals whose fraction makes more than 15 significant digits.
+    const LONG_DECIMALS: &[&str] = &[
+        "-1.0000000000000001",
+        "0.100000000000000005",
+        "0.100000000000000055",
+        "1.0000000000000001",
+        "4.50000000000000001",
+        "8.533622264862061",
+        "1234567890123456.7",
+    ];
+
+    const FLOATS: &[&str] = &[
+        "-1e38",
+        "-1000",
+        "-4.5",
+        "-0.1",
+        "-0",
+        "0",
+        "1e-45",
+        "0.1",
+        "1",
+        "4.5",
+        "5",
+        "8.533622",
+        "1e3",
+        "16777216",
+        "9007199254740992",
+        "1e38",
+    ];
+
+    const DOUBLES: &[&str] = &[
+        "-1e300",
+        "-9007199254740993",
+        "-1000",
+        "-4.5",
+        "-0.1",
+        "-0",
+        "0",
+        "5e-324",
+        "0.1",
+        "1",
+        "1.0000000000000002",
+        "4.5",
+        "5",
+        "8.53362226486206",
+        "1e3",
+        "16777216",
+        "9007199254740992",
+        "9007199254740994",
+        "1e20",
+        "1e300",
+    ];
+
+    /// Constants of every type of the model, exact ones and ones a
+    /// comparison promotes, rounds or leaves to the engine.
+    fn constants() -> Vec<Number> {
+        let typed = |lexical: &str, local: &str| format!("\"{lexical}\"^^<{XSD}{local}>");
+        [
+            "5".to_owned(),
+            "-1".to_owned(),
+            "0".to_owned(),
+            "4.5".to_owned(),
+            "0.1".to_owned(),
+            "1000".to_owned(),
+            "1e3".to_owned(),
+            "-0.0e0".to_owned(),
+            "9007199254740992".to_owned(),
+            "9007199254740993".to_owned(),
+            "-9007199254740993".to_owned(),
+            "99999999999999999999".to_owned(),
+            "99999999999999999999.5".to_owned(),
+            "1.0000000000000001".to_owned(),
+            "8.53362226486206".to_owned(),
+            "16777217".to_owned(),
+            typed("0.1", "float"),
+            typed("8.533622", "float"),
+            typed("16777216", "float"),
+            typed("-1000", "float"),
+            typed("1.5", "double"),
+            typed("0.1", "double"),
+            typed("9007199254740992", "double"),
+            typed("-9007199254740992", "double"),
+            typed("1e300", "double"),
+        ]
+        .iter()
+        .map(|arg| Number::parse(arg).unwrap_or_else(|| panic!("{arg} is a constant")))
+        .collect()
+    }
+
+    const OPS: [NumOp; 6] = [
+        NumOp::Lt,
+        NumOp::Le,
+        NumOp::Gt,
+        NumOp::Ge,
+        NumOp::Eq,
+        NumOp::Ne,
+    ];
+
+    /// As a column's values ascend, their standings against a constant do
+    /// not descend, and the values of one standing get one verdict from
+    /// each operator, the one the comparison gives each: so a verdict's
+    /// values are runs of the column, which two searches bound.
+    #[test]
+    fn standings_ascend_with_a_columns_values() {
+        let short_and_long: Vec<&str> = [SHORT_DECIMALS, LONG_DECIMALS].concat();
+        let columns = [
+            ("integer", column(INTEGERS, "integer"), false),
+            ("decimal", column(SHORT_DECIMALS, "decimal"), false),
+            ("decimal", column(&short_and_long, "decimal"), true),
+            ("float", column(FLOATS, "float"), false),
+            ("double", column(DOUBLES, "double"), false),
+        ];
+        let mut runs = 0;
+        for constant in constants() {
+            for (name, values, long_fractions) in &columns {
+                let standings: Vec<_> = values
+                    .iter()
+                    .map(|&value| constant.standing(value).unwrap())
+                    .collect();
+                for (value, standing) in values.iter().zip(&standings) {
+                    for op in OPS {
+                        assert_eq!(
+                            Some(standing.verdict(op)),
+                            constant.compare_value(op, *value),
+                            "{value:?} {op:?} {constant:?}"
+                        );
+                    }
+                }
+                if !constant.standings_ascend(*long_fractions) {
+                    continue;
+                }
+                runs += 1;
+                for (at, pair) in standings.windows(2).enumerate() {
+                    assert!(
+                        pair[0].rank() <= pair[1].rank(),
+                        "{name}: {:?} then {:?} against {constant:?}",
+                        values[at],
+                        values[at + 1]
+                    );
+                    if pair[0].rank() == pair[1].rank() {
+                        for op in OPS {
+                            assert_eq!(
+                                pair[0].verdict(op),
+                                pair[1].verdict(op),
+                                "{name}: {:?} and {:?} {op:?} {constant:?}",
+                                values[at],
+                                values[at + 1]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Only a float or a double against the long fractions is left out.
+        assert!(runs > 100, "{runs} columns checked");
+    }
+
+    /// Against a float or a double, a decimal column's long fractions stand
+    /// apart from their neighbours: the standings do not ascend, and no
+    /// other column's fail to.
+    #[test]
+    fn long_fractions_stand_apart_only_against_floats() {
+        let all: Vec<&str> = [SHORT_DECIMALS, LONG_DECIMALS].concat();
+        let values = column(&all, "decimal");
+        let descends = |constant: &Number| {
+            let ranks: Vec<u8> = values
+                .iter()
+                .map(|&value| constant.standing(value).unwrap().rank())
+                .collect();
+            ranks.windows(2).any(|pair| pair[0] > pair[1])
+        };
+        let double = Number::parse("1e3").unwrap();
+        let float = Number::parse(&format!("\"0.1\"^^<{XSD}float>")).unwrap();
+        let exact = Number::parse("4.5").unwrap();
+        assert!(descends(&double) && !double.standings_ascend(true));
+        assert!(descends(&float) && !float.standings_ascend(true));
+        assert!(!descends(&exact) && exact.standings_ascend(true));
+        assert!(double.standings_ascend(false));
+    }
+
+    /// A value of no numeric column has no standing.
+    #[test]
+    fn only_a_numeric_columns_value_has_a_standing() {
+        let five = Number::parse("5").unwrap();
+        assert!(five.standing(TermValue::Boolean(true)).is_none());
+        assert!(five.standing(TermValue::Number(5.0)).is_none());
+        assert!(five.standing(TermValue::Int(5)).is_some());
+    }
 
     /// Each numeric XSD datatype is read from its whole IRI, and no other
     /// IRI is: not its local name in another namespace, within a longer local

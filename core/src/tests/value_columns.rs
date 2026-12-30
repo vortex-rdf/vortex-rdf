@@ -218,6 +218,33 @@ async fn a_column_written_in_chunks_of_nulls_and_values_is_read_alike() {
             "{how}: another dictionary"
         );
     }
+
+    // Left in its file, the dictionary reads a leaf's values at the rows
+    // its type sections name, among the leaf's nulls: every comparison and
+    // every lookup answers as on the terms' spellings.
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let reader = store.dict_reader().unwrap();
+    assert!(reader.is_file_backed());
+    let terms = terms_of(&typed_quads());
+    let codes: Vec<TermCode> = (0..terms.len() as TermCode).collect();
+    assert_eq!(
+        reader.decode_many(&codes).await.unwrap(),
+        terms.iter().cloned().map(Some).collect::<Vec<_>>()
+    );
+    for predicate in crate::store::layouts::dictionary::predicates::testing::predicates() {
+        let (passed, undecided) = reader.filter_codes(&predicate, &codes).await.unwrap();
+        let verdict_of = |code: &TermCode| predicate.eval(&terms[*code as usize]);
+        let want = |verdict| {
+            let of = codes.iter().filter(|code| verdict_of(code) == verdict);
+            of.copied().collect::<Vec<_>>()
+        };
+        assert_eq!(passed.as_slice(), want(Verdict::True), "{predicate}");
+        assert_eq!(undecided.as_slice(), want(Verdict::Unknown), "{predicate}");
+    }
+    for (code, term) in terms.iter().enumerate() {
+        let found = reader.encode(term).await.unwrap();
+        assert_eq!(found, Some(code as TermCode), "{term}");
+    }
 }
 
 /// A column's values are its valued terms': a child holding a value at the
@@ -284,6 +311,32 @@ async fn values_at_other_rows_than_the_valued_terms_are_refused() {
             assert!(
                 error.to_string().contains("int column"),
                 "{case} {how}: {error}"
+            );
+        }
+
+        // Left in its file, the dictionary opens with no column read, and
+        // refuses the column where a comparison or a lookup reads it.
+        let store = VortexRdfStore::from_file(&path).await.unwrap();
+        let reader = store.dict_reader().unwrap();
+        assert!(reader.is_file_backed());
+        let below_two = TermPredicate::parse("num_lt", "2").unwrap();
+        let one = format!("\"1\"^^<{XSD}integer>");
+        let compared = reader.filter_codes(&below_two, &[0, 1, 2, 3, 4]).await;
+        let found = reader.encode(&one).await;
+        if reads {
+            assert_eq!(compared.unwrap().0.as_slice(), [1], "{case}");
+            assert_eq!(found.unwrap(), Some(1), "{case}");
+            continue;
+        }
+        for error in [compared.err(), found.err()] {
+            let error = error.unwrap_or_else(|| panic!("{case} read from a file"));
+            assert!(
+                matches!(error, VortexRdfError::Deserialization(_)),
+                "{case} from a file: {error}"
+            );
+            assert!(
+                error.to_string().contains("int column"),
+                "{case} from a file: {error}"
             );
         }
     }

@@ -41,7 +41,7 @@ impl FileBackedDict {
 
     /// The indices of the cached windows, ascending.
     pub(crate) fn debug_cached_windows(&self) -> Vec<usize> {
-        let mut cached: Vec<usize> = self.0.cache().windows.keys().copied().collect();
+        let mut cached: Vec<usize> = self.0.cache().entries.keys().copied().collect();
         cached.sort_unstable();
         cached
     }
@@ -54,7 +54,26 @@ impl FileBackedDict {
     /// Drop every cached window.
     pub(crate) fn debug_clear_cache(&self) {
         let mut cache = self.0.cache();
-        cache.windows.clear();
+        cache.entries.clear();
         cache.bytes = 0;
+    }
+
+    /// The leaves of the value column `name`, the ones all null too.
+    pub(crate) fn debug_value_leaves(&self, name: &str) -> usize {
+        let column = super::super::order::ValueColumn::ALL
+            .into_iter()
+            .find(|column| column.name() == name)
+            .expect("a value column's name");
+        self.0.values.leaf_count(column)
+    }
+
+    /// Value leaves read from their segments since the handle opened.
+    pub(crate) fn debug_value_leaves_read(&self) -> usize {
+        self.0.values.debug_read()
+    }
+
+    /// What the kept value leaves are charged.
+    pub(crate) fn debug_cached_value_bytes(&self) -> usize {
+        self.0.values.debug_cached_bytes()
     }
 }

@@ -911,6 +911,19 @@ pub(crate) async fn write_dict_only_store_with_bounds(
     .await
 }
 
+/// [`write_dict_only_store`] with `child` in place of `dict`'s own
+/// component: its dictionary child laid out another way.
+pub(crate) async fn write_dict_only_store_as(
+    dict: &crate::store::layouts::dictionary::TermDictionary,
+    child: crate::io::container::NativeComponentWrite,
+) -> Vec<u8> {
+    unstamped_store_bytes(
+        vec![bare_code_quad_array(&[0])],
+        vec![child, dict.to_bounds_write().unwrap()],
+    )
+    .await
+}
+
 /// [`write_dict_only_store`] without the bounds component: a reader finds
 /// no window bounds and reads them from each window.
 pub(crate) async fn write_dict_only_store_without_bounds(

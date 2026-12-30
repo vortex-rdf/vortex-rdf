@@ -234,9 +234,15 @@ impl DictSnapshot {
     /// inside the dictionary (else an `InvalidInput` error): `(passed,
     /// undecided)`, both ascending subsets of `codes`. An undecided candidate
     /// is for a full SPARQL engine to decide; one in neither fails the
-    /// predicate. Only the candidates their kind does not decide are read,
-    /// each once: a conjunction ([`TermPredicate::All`]) evaluates all its
-    /// members on that one read. Nothing is memoized.
+    /// predicate. A candidate is decided with no term read where its type
+    /// section decides it (a kind, a datatype, a language tag), where its
+    /// code does (a numeric comparison passes one code range of a numeric
+    /// section, found by searching the section's value column) and where
+    /// its value does (a decimal whose section holds long fractions,
+    /// against a float or a double). The others are read, each once: a
+    /// section's terms of no value, and the candidates of a predicate on a
+    /// term's text. A conjunction ([`TermPredicate::All`]) evaluates all
+    /// its members on that one read. Nothing is memoized.
     pub fn filter_codes(
         &self,
         predicate: &TermPredicate,
@@ -389,7 +395,9 @@ impl DictReader {
     }
 
     /// See [`DictSnapshot::filter_codes`]. A file-backed dictionary reads
-    /// only the windows holding the candidates it must read.
+    /// only the windows holding the candidates it must read, and of a value
+    /// column only the leaves where a comparison's code ranges end and the
+    /// leaves of the candidates their values decide.
     pub async fn filter_codes(
         &self,
         predicate: &TermPredicate,
