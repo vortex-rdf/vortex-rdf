@@ -1156,8 +1156,8 @@ fn all_is_the_three_valued_conjunction() {
     }
 }
 
-/// A `STR()` prefix's code range decides no conjunction: one names no
-/// prefix, though its only member does.
+/// A conjunction names no prefix of its own, though its only member does:
+/// a `STR()` prefix's code range decides the member, not the conjunction.
 #[test]
 fn a_conjunction_names_no_iri_prefix() {
     let as_str = TextOptions {

@@ -15,6 +15,7 @@ use super::FileBackedDict;
 use super::order::TypeSectionMap;
 use super::predicates::{KindRanges, TermPredicate};
 use super::term_dict::TermDictionary;
+use super::verdicts::FilterRanges;
 
 /// How a resolved Dictionary layout reaches its term dictionary: whole in
 /// memory (`Resident`), or left in the file's `dictionary` child and read on
@@ -237,18 +238,40 @@ impl DictSnapshot {
     /// predicate. A candidate is decided with no term read where its type
     /// section decides it (a kind, a datatype, a language tag), where its
     /// code does (a numeric comparison passes one code range of a numeric
-    /// section, found by searching the section's value column) and where
-    /// its value does (a decimal whose section holds long fractions,
-    /// against a float or a double). The others are read, each once: a
-    /// section's terms of no value, and the candidates of a predicate on a
-    /// term's text. A conjunction ([`TermPredicate::All`]) evaluates all
-    /// its members on that one read. Nothing is memoized.
+    /// section, found by searching the section's value column, and a
+    /// `STR()` prefix the one code range of its IRIs) and where its value
+    /// does (a decimal whose section holds long fractions, against a float
+    /// or a double). The others are read, each once: a section's terms of
+    /// no value, and the candidates of a predicate on a term's text. A
+    /// conjunction ([`TermPredicate::All`]) fails a candidate one member
+    /// fails by its section or its code, and evaluates all its members on
+    /// the one read of any other. Nothing is memoized.
     pub fn filter_codes(
         &self,
         predicate: &TermPredicate,
         codes: &[TermCode],
     ) -> Result<(Buffer<TermCode>, Buffer<TermCode>)> {
         self.0.filter_codes(predicate, codes)
+    }
+
+    /// The code ranges `predicate` passes and the ranges it leaves
+    /// undecided over the whole dictionary ([`FilterRanges`]): what
+    /// [`filter_codes`](Self::filter_codes) decides before it reads a
+    /// term, for every code at once. Every code of a passed range passes,
+    /// and every code in neither list fails. A section's codes are decided
+    /// whole (a kind, a datatype, a language tag); a numeric comparison
+    /// passes one range of each numeric section, found by searching the
+    /// section's value column; a `STR()` prefix passes the one range of its
+    /// IRIs. A conjunction ([`TermPredicate::All`]) passes where every
+    /// member passes and fails where one fails. Undecided are the codes
+    /// `filter_codes` reads a term or a value for, and those it leaves to a
+    /// full SPARQL engine: a section's terms of no value, a kind a
+    /// predicate on a term's text reads, a decimal section of long
+    /// fractions against a float or a double. An engine keeps its rows by
+    /// the passed ranges, and asks `filter_codes` only about the codes its
+    /// rows hold in the undecided ones.
+    pub fn filter_ranges(&self, predicate: &TermPredicate) -> Result<FilterRanges> {
+        self.0.filter_ranges(predicate)
     }
 }
 
@@ -406,6 +429,17 @@ impl DictReader {
         match &self.0 {
             DictAccess::Resident(dict) => dict.filter_codes(predicate, codes),
             DictAccess::FileBacked(dict) => dict.filter_codes(predicate, codes).await,
+        }
+    }
+
+    /// See [`DictSnapshot::filter_ranges`]. A file-backed dictionary reads
+    /// of a value column only the leaves where a comparison's ranges end,
+    /// and of the terms only the two windows the bounds of a prefix's IRIs
+    /// are searched in.
+    pub async fn filter_ranges(&self, predicate: &TermPredicate) -> Result<FilterRanges> {
+        match &self.0 {
+            DictAccess::Resident(dict) => dict.filter_ranges(predicate),
+            DictAccess::FileBacked(dict) => dict.filter_ranges(predicate).await,
         }
     }
 }

@@ -12,6 +12,7 @@ use vortex_buffer::Buffer;
 use super::order::TypeSectionMap;
 use super::predicates::{KindRanges, TermPredicate};
 use super::term_dict::TermDictionary;
+use super::verdicts::FilterRanges;
 use crate::error::Result;
 use crate::store::schema::TermCode;
 
@@ -70,6 +71,10 @@ impl FileBackedDict {
         _predicate: &TermPredicate,
         _codes: &[TermCode],
     ) -> Result<(Buffer<TermCode>, Buffer<TermCode>)> {
+        match *self {}
+    }
+
+    pub(crate) async fn filter_ranges(&self, _predicate: &TermPredicate) -> Result<FilterRanges> {
         match *self {}
     }
 

@@ -5,10 +5,12 @@ use futures::FutureExt as _;
 use super::*;
 use crate::common::vocab::XSD;
 use crate::store::layouts::dictionary::TermDictionary;
-use crate::store::layouts::dictionary::order::TermKey;
 use crate::store::layouts::dictionary::order::testing::{generated_terms, in_order, mixed_terms};
+use crate::store::layouts::dictionary::order::{TermClass, TermKey};
 use crate::store::layouts::dictionary::predicates::PartVerdict;
-use crate::store::layouts::dictionary::predicates::testing::{numeric_edges, p, predicates};
+use crate::store::layouts::dictionary::predicates::testing::{
+    all as all_of, numeric_edges, p, predicates, text,
+};
 
 /// A resident dictionary of `terms`, and the terms in its order.
 pub(crate) fn dictionary(terms: Vec<String>) -> (TermDictionary, Vec<String>) {
@@ -26,9 +28,17 @@ pub(crate) fn every_kind_of_term() -> Vec<String> {
     terms
 }
 
+/// Terms of every class whose IRIs all close, so that a prefix's code range
+/// stands in for reading them.
+pub(crate) fn bracketed_terms() -> Vec<String> {
+    let mut terms = generated_terms(2_000, 0xd1c7);
+    terms.extend(numeric_edges());
+    terms
+}
+
 /// `decide` on a dictionary whose reads never wait.
 fn decided(
-    values: &impl ValueReads,
+    values: &impl VerdictReads,
     sections: &TypeSectionMap,
     predicate: &TermPredicate,
     codes: &[TermCode],
@@ -39,13 +49,42 @@ fn decided(
         .unwrap()
 }
 
+/// `ranges` on a dictionary whose reads never wait.
+fn ranged(
+    values: &impl VerdictReads,
+    sections: &TypeSectionMap,
+    predicate: &TermPredicate,
+) -> FilterRanges {
+    ranges(values, sections, predicate)
+        .now_or_never()
+        .expect("a resident dictionary's values are read without waiting")
+        .unwrap()
+}
+
+/// Which of the first `len` codes `ranges` hold, the ranges checked to
+/// ascend with a code between any two of them and none empty.
+pub(crate) fn held_by(ranges: &[Range<TermCode>], len: usize) -> Vec<bool> {
+    let mut held = vec![false; len];
+    let mut past = None;
+    for range in ranges {
+        assert!(range.start < range.end, "an empty range in {ranges:?}");
+        assert!(
+            past.is_none_or(|past| past < range.start),
+            "{ranges:?} overlap, abut or descend"
+        );
+        past = Some(range.end);
+        held[range.start as usize..range.end as usize].fill(true);
+    }
+    held
+}
+
 /// The values a decision reads of a dictionary, counted.
 struct Counted<'d> {
     dict: &'d TermDictionary,
     read: AtomicUsize,
 }
 
-impl ValueReads for Counted<'_> {
+impl VerdictReads for Counted<'_> {
     async fn value_of(&self, section: &TypeSection<'_>, code: TermCode) -> Result<TermValue> {
         self.read.fetch_add(1, Relaxed);
         self.dict.value_of(section, code).await
@@ -62,6 +101,10 @@ impl ValueReads for Counted<'_> {
             below(value)
         };
         self.dict.first_not(section, codes, counted).await
+    }
+
+    async fn iri_prefix_codes(&self, prefix: &str) -> Result<Option<Range<TermCode>>> {
+        self.dict.iri_prefix_codes(prefix).await
     }
 }
 
@@ -217,4 +260,205 @@ fn only_the_candidates_sections_are_decided() {
     assert!(read.is_empty());
     assert!(verdicts.iter().all(|&verdict| verdict == Verdict::False));
     assert_eq!(counted.read.load(Relaxed), 0);
+}
+
+/// A `STR()` prefix decides an IRI by its place in the prefix's code range,
+/// alone and as a member of a conjunction, which fails outside the range
+/// and reads an IRI inside it only where another member's text decides.
+#[test]
+fn a_prefix_decides_iris_by_its_code_range_in_a_conjunction_too() {
+    let (dict, terms) = dictionary(bracketed_terms());
+    assert!(dict.bracketed_iris());
+    let all: Vec<TermCode> = (0..terms.len() as TermCode).collect();
+    let prefix = || text("str_prefix", "http://example.org/resource/", true, None);
+    let iris = dict.kind_ranges().iris.clone();
+    let under = dict.prefix_range("<http://example.org/resource/").unwrap();
+    assert!(iris.start < under.start && under.start + 100 < under.end && under.end <= iris.end);
+    for (predicate, iris_read) in [
+        (prefix(), 0..0),
+        (all_of([p("is_iri", ""), prefix()]), 0..0),
+        (
+            all_of([prefix(), text("contains", "\"x1\"", true, None)]),
+            under.clone(),
+        ),
+    ] {
+        let (verdicts, read) = decided(&dict, dict.sections(), &predicate, &all);
+        let read_iris: Vec<TermCode> = read
+            .iter()
+            .map(|&at| all[at])
+            .filter(|code| iris.contains(code))
+            .collect();
+        assert_eq!(read_iris, iris_read.collect::<Vec<_>>(), "{predicate}");
+        let mut read = read.into_iter().peekable();
+        for (at, &code) in all.iter().enumerate() {
+            if read.next_if_eq(&at).is_none() {
+                let term = &terms[code as usize];
+                assert_eq!(
+                    verdicts[at],
+                    predicate.eval(term),
+                    "{predicate} on {term:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Every code of a range a predicate passes evaluates true on its spelling,
+/// and every code outside its passed and undecided ranges evaluates false.
+/// A code is undecided only where its spelling is, where its text decides,
+/// or in a decimal section of long fractions.
+#[test]
+fn a_predicates_ranges_stand_as_its_spellings_do() {
+    let mut ranged_codes = 0usize;
+    for terms in [every_kind_of_term(), bracketed_terms()] {
+        let (dict, terms) = dictionary(terms);
+        let sections = dict.sections();
+        for predicate in predicates() {
+            let found = ranged(&dict, sections, &predicate);
+            let passed = held_by(&found.passed, terms.len());
+            let undecided = held_by(&found.undecided, terms.len());
+            for (code, term) in terms.iter().enumerate() {
+                let why = format!("{predicate} on {term:?}");
+                assert!(!(passed[code] && undecided[code]), "{why}");
+                let verdict = predicate.eval(term);
+                if passed[code] {
+                    assert_eq!(verdict, Verdict::True, "{why}: passed");
+                } else if !undecided[code] {
+                    assert_eq!(verdict, Verdict::False, "{why}: failed");
+                }
+                let key = TermKey::of(term);
+                let section = sections.section_of_code(code as TermCode).unwrap();
+                let by_range = match predicate.part_verdict(key.class(), key.label(), key.valued())
+                {
+                    PartVerdict::All(_) => true,
+                    PartVerdict::ByValue => !sections.section(section).has_long_fractions(),
+                    PartVerdict::ByText => false,
+                };
+                if by_range {
+                    assert_eq!(undecided[code], verdict == Verdict::Unknown, "{why}");
+                    ranged_codes += 1;
+                }
+            }
+        }
+    }
+    assert!(ranged_codes > 300_000, "{ranged_codes}");
+}
+
+/// A numeric comparison passes one code range in each numeric section it
+/// reaches, found by a few searches of the section's column whatever the
+/// section's size, and leaves the section's tail undecided. Ranges that
+/// meet where two sections do are one.
+#[test]
+fn a_numeric_comparison_passes_one_range_a_section() {
+    let mut terms = integers(30_000);
+    terms.extend((0..3_000).map(|i| format!("\"{i}.5E0\"^^<{XSD}double>")));
+    terms.push(format!("\"x\"^^<{XSD}integer>"));
+    terms.extend((0..100).map(|i| format!("\"w{i}\"")));
+    let (dict, terms) = dictionary(terms);
+    let sections = dict.sections();
+    let section_of = |local: &str| {
+        let at = sections
+            .find(TermClass::Numeric, &format!("{XSD}{local}"))
+            .unwrap();
+        sections.section(at)
+    };
+    // The strings, then the doubles, then the integers and the one that
+    // does not decode.
+    let (doubles, integers) = (section_of("double"), section_of("integer"));
+    let (dbls, ints) = (doubles.valued().start, integers.valued().start);
+    assert_eq!((dbls, ints), (100, 3_100));
+    assert_eq!(integers.valued().end, 13_100);
+    assert_eq!(integers.tail(), 13_100..13_101);
+    let counted = Counted {
+        dict: &dict,
+        read: AtomicUsize::new(0),
+    };
+    // 334 integers and 1,000 doubles are below 1,000.
+    let found = ranged(&counted, sections, &p("num_lt", "1000"));
+    assert_eq!(found.passed, vec![dbls..dbls + 1_000, ints..ints + 334]);
+    assert_eq!(found.undecided, vec![integers.tail()]);
+    assert!(
+        counted.read.load(Relaxed) <= 2 * 7 * 16,
+        "{} values read of {} terms",
+        counted.read.load(Relaxed),
+        terms.len()
+    );
+    // Both ends of a conjunction's range are searched for.
+    let between = all_of([p("num_ge", "300"), p("num_lt", "1000")]);
+    let found = ranged(&counted, sections, &between);
+    assert_eq!(
+        found.passed,
+        vec![dbls + 300..dbls + 1_000, ints + 100..ints + 334]
+    );
+    assert_eq!(found.undecided, vec![integers.tail()]);
+    // Inequality passes both sides of the constant: every double, and the
+    // integers but one. A string's is left to the engine.
+    let found = ranged(&dict, sections, &p("num_ne", "300"));
+    assert_eq!(found.passed, vec![dbls..ints + 100, ints + 101..13_100]);
+    assert_eq!(found.undecided, vec![0..100, integers.tail()]);
+}
+
+/// A `STR()` prefix passes the one code range of its IRIs and fails the
+/// others, where every IRI closes; a conjunction with it fails where a
+/// member fails and reads only what is left.
+#[test]
+fn an_iri_prefix_passes_the_code_range_of_its_iris() {
+    let (dict, terms) = dictionary(bracketed_terms());
+    let sections = dict.sections();
+    let prefix = || text("str_prefix", "http://example.org/resource/", true, None);
+    let iris = dict.kind_ranges().iris.clone();
+    let under = dict.prefix_range("<http://example.org/resource/").unwrap();
+    // The default graph's name is no term a predicate speaks of.
+    assert_eq!(terms[0], "");
+    let only_iris = ranged(&dict, sections, &all_of([p("is_iri", ""), prefix()]));
+    assert_eq!(only_iris.passed, vec![under.clone()]);
+    assert_eq!(only_iris.undecided, vec![0..1]);
+
+    let alone = ranged(&dict, sections, &prefix());
+    let passed = held_by(&alone.passed, terms.len());
+    let undecided = held_by(&alone.undecided, terms.len());
+    for code in iris.clone() {
+        assert_eq!(passed[code as usize], under.contains(&code));
+        assert!(!undecided[code as usize]);
+    }
+
+    let read = all_of([prefix(), text("contains", "\"x1\"", true, None)]);
+    let found = ranged(&dict, sections, &read);
+    let undecided = held_by(&found.undecided, terms.len());
+    assert!(found.passed.is_empty());
+    for code in iris {
+        assert_eq!(undecided[code as usize], under.contains(&code));
+    }
+}
+
+/// Over IRIs that may not close, a prefix's IRIs are left undecided.
+#[test]
+fn a_prefix_over_unclosed_iris_leaves_them_undecided() {
+    let (dict, terms) = dictionary(every_kind_of_term());
+    assert!(!dict.bracketed_iris());
+    let prefix = text("str_prefix", "http://example.org/", true, None);
+    let found = ranged(&dict, dict.sections(), &prefix);
+    let undecided = held_by(&found.undecided, terms.len());
+    let iris = dict.kind_ranges().iris.clone();
+    assert!(iris.start < iris.end);
+    assert!(iris.into_iter().all(|code| undecided[code as usize]));
+}
+
+/// A decimal section of long fractions is one undecided range against a
+/// float or a double, whose comparison rounds each value, and code ranges
+/// against an exact constant.
+#[test]
+fn long_fractions_are_one_undecided_range() {
+    let mut terms: Vec<String> = (0..2_000)
+        .map(|i| format!("\"{i}.5\"^^<{XSD}decimal>"))
+        .collect();
+    terms.push(format!("\"1.0000000000000001\"^^<{XSD}decimal>"));
+    let (dict, terms) = dictionary(terms);
+    let all = 0..terms.len() as TermCode;
+    let found = ranged(&dict, dict.sections(), &p("num_lt", "1e3"));
+    assert!(found.passed.is_empty());
+    assert_eq!(found.undecided, vec![all.clone()]);
+    let found = ranged(&dict, dict.sections(), &p("num_lt", "1000"));
+    assert_eq!(found.passed, vec![0..1_001]);
+    assert!(found.undecided.is_empty());
 }

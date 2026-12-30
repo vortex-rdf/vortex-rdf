@@ -61,3 +61,4 @@ pub use self::predicates::{
 };
 pub use self::sharing::distinct_codes;
 pub(crate) use self::term_dict::TermDictionary;
+pub use self::verdicts::FilterRanges;

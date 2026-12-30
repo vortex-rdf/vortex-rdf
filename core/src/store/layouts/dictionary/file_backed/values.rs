@@ -24,7 +24,7 @@ use crate::store::schema::TermCode;
 
 use super::super::order::{TermKey, TermValue, TypeSection, ValueColumn};
 use super::super::values::{ColumnValues, Piece, pieces};
-use super::super::verdicts::{ValueReads, column_of};
+use super::super::verdicts::{VerdictReads, column_of};
 use super::super::window_search::{Bounded, WindowBounds as _, search_bounds};
 use super::cache::ByteLru;
 use super::{FileBackedDict, Windows};
@@ -319,7 +319,7 @@ impl Windows {
     }
 }
 
-impl ValueReads for FileBackedDict {
+impl VerdictReads for FileBackedDict {
     async fn value_of(&self, section: &TypeSection<'_>, code: TermCode) -> Result<TermValue> {
         let column = column_of(section, &(code..code + 1))?;
         let ranks = self.0.code_space.ranks_of(code..code + 1);
@@ -340,5 +340,13 @@ impl ValueReads for FileBackedDict {
         let ranks = code_space.ranks_of(codes);
         let first = self.0.first_value_not(column, ranks, &below).await?;
         Ok(code_space.code_at(first))
+    }
+
+    async fn iri_prefix_codes(&self, prefix: &str) -> Result<Option<Range<TermCode>>> {
+        if !self.bracketed_iris() {
+            return Ok(None);
+        }
+        // The prefix holds no `>`, so it names one run of the IRIs.
+        self.prefix_range(&format!("<{prefix}")).await.map(Some)
     }
 }

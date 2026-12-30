@@ -9,9 +9,7 @@
 mod candidates;
 mod search;
 
-pub(super) use self::candidates::{
-    check_candidates, decide_iris, iri_prefix_to_decide, split_verdicts,
-};
+pub(super) use self::candidates::{check_candidates, split_verdicts};
 pub(super) use self::search::{
     Needle, PrefixRange, TextPrefix, closed_iri_range, gallop_lower_bound_by, gallops,
     lower_bound_by, search_by, tolerant_fallback, underscore_range,
@@ -30,7 +28,7 @@ use super::order::{TermValue, TypeSection, TypeSectionMap, ValueColumn};
 use super::predicates::{KindRanges, TermPredicate};
 use super::storage::{DictCursor, ResidentChunks};
 use super::values::ValueColumns;
-use super::verdicts::{ValueReads, column_of, decide};
+use super::verdicts::{FilterRanges, VerdictReads, column_of, decide, ranges};
 use super::window_search::{
     Bounded, WindowBounds as _, find_many_inside, group_by_window, search_bounds, search_inside,
 };
@@ -476,29 +474,28 @@ impl TermDictionary {
         terms
     }
 
+    /// The code ranges `predicate` passes and those it leaves undecided
+    /// over the whole dictionary ([`ranges`]): what
+    /// [`filter_codes`](Self::filter_codes) decides for a candidate before
+    /// it reads a term, as ranges of codes.
+    pub(crate) fn filter_ranges(&self, predicate: &TermPredicate) -> Result<FilterRanges> {
+        unwaited(ranges(self, &self.sections, predicate))
+    }
+
     /// `predicate` over the candidate `codes`, which must ascend strictly
     /// inside the dictionary ([`check_candidates`]): `(passed, undecided)`,
     /// both ascending subsets of `codes`; a candidate in neither failed. A
     /// candidate its part of its section, a code range of its section's
-    /// value column or its own value decides is not read
-    /// ([`decide`](super::verdicts::decide)): only the others are, less the
-    /// IRIs a `STR()` prefix decides by its code range ([`decide_iris`]).
-    /// Nothing is memoized.
+    /// value column, the code range of a `STR()` prefix's IRIs or its own
+    /// value decides is not read ([`decide`](super::verdicts::decide)):
+    /// only the others are. Nothing is memoized.
     pub(crate) fn filter_codes(
         &self,
         predicate: &TermPredicate,
         codes: &[TermCode],
     ) -> Result<(Buffer<TermCode>, Buffer<TermCode>)> {
         check_candidates(codes, self.code_space)?;
-        let kinds = self.kind_ranges();
-        let (mut verdicts, mut read) = unwaited(decide(self, &self.sections, predicate, codes))?;
-        if let Some(prefix) =
-            iri_prefix_to_decide(predicate, self.bracketed_iris, kinds, codes, &read)
-        {
-            // The prefix holds no `>`, so it names one run of the IRIs.
-            let passing = self.prefix_range(&format!("<{prefix}"))?;
-            decide_iris(&mut verdicts, &mut read, codes, &kinds.iris, &passing);
-        }
+        let (mut verdicts, read) = unwaited(decide(self, &self.sections, predicate, codes))?;
         let mut cursor = self.cursor();
         let mut scratch = String::new();
         for at in read {
@@ -520,7 +517,7 @@ fn unwaited<T>(reads: impl Future<Output = T>) -> T {
         .unwrap_or_else(|| unreachable!("a resident dictionary's values are read without waiting"))
 }
 
-impl ValueReads for TermDictionary {
+impl VerdictReads for TermDictionary {
     async fn value_of(&self, section: &TypeSection<'_>, code: TermCode) -> Result<TermValue> {
         let (column, held) = self.values_of(section, code..code + 1)?;
         // In the column: every section's valued terms are counted in it.
@@ -541,6 +538,14 @@ impl ValueReads for TermDictionary {
         let (column, held) = self.values_of(section, codes.clone())?;
         let first = self.values.values.first_not(column, held.clone(), below);
         Ok(codes.start + (first - held.start) as TermCode)
+    }
+
+    async fn iri_prefix_codes(&self, prefix: &str) -> Result<Option<Range<TermCode>>> {
+        if !self.bracketed_iris {
+            return Ok(None);
+        }
+        // The prefix holds no `>`, so it names one run of the IRIs.
+        self.prefix_range(&format!("<{prefix}")).map(Some)
     }
 }
 

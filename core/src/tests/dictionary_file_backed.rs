@@ -17,6 +17,7 @@ fn dictionary_reads_are_send() {
     fn assert_send<T: Send>(_: &T) {}
     fn check(reader: &crate::store::DictReader, predicate: &TermPredicate) {
         assert_send(&reader.filter_codes(predicate, &[]));
+        assert_send(&reader.filter_ranges(predicate));
         assert_send(&reader.encode(""));
         assert_send(&reader.encode_many(&[]));
         assert_send(&reader.lower_bound(""));

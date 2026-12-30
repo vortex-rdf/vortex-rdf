@@ -54,10 +54,9 @@ use super::predicates::{KindRanges, TermPredicate};
 use super::storage::{ChunkStarts, TermChunk};
 use super::term_dict::{
     CodeSpace, Needle, PrefixRange, TermDictionary, TextPrefix, check_candidates, check_code,
-    closed_iri_range, decide_iris, iri_prefix_to_decide, split_verdicts, tolerant_fallback,
-    underscore_range,
+    closed_iri_range, split_verdicts, tolerant_fallback, underscore_range,
 };
-use super::verdicts::decide;
+use super::verdicts::{FilterRanges, decide, ranges};
 use super::window_search::{
     Bounded, WindowBounds, find_many_inside, group_by_window, search_bounds, search_inside,
 };
@@ -610,12 +609,20 @@ impl FileBackedDict {
         &self.0.kinds
     }
 
+    /// `TermDictionary::filter_ranges` over the file: of a value column
+    /// only the leaves where a comparison's code ranges end are read
+    /// ([`values`]), and of the terms only the two windows the bounds of a
+    /// prefix's IRIs are searched in.
+    pub(crate) async fn filter_ranges(&self, predicate: &TermPredicate) -> Result<FilterRanges> {
+        ranges(self, &self.0.sections, predicate).await
+    }
+
     /// `TermDictionary::filter_codes` over the file, under its precondition:
     /// a candidate its part of its section, a code range of its section's
-    /// value column or its own value decides has no term read
-    /// ([`decide`]), the values read a leaf at a time ([`values`]). The
-    /// others, less the IRIs a `STR()` prefix decides by its code range
-    /// (whose two bounds read a window each at most), are read through
+    /// value column, the code range of a `STR()` prefix's IRIs (whose two
+    /// bounds read a window each at most) or its own value decides has no
+    /// term read ([`decide`]), the values read a leaf at a time
+    /// ([`values`]). The others are read through
     /// [`visit_terms`](Self::visit_terms), so only the windows holding them
     /// are read.
     pub(crate) async fn filter_codes(
@@ -624,15 +631,7 @@ impl FileBackedDict {
         codes: &[TermCode],
     ) -> Result<(Buffer<TermCode>, Buffer<TermCode>)> {
         check_candidates(codes, self.0.code_space)?;
-        let kinds = self.kind_ranges();
-        let (mut verdicts, mut read_at) = decide(self, &self.0.sections, predicate, codes).await?;
-        if let Some(prefix) =
-            iri_prefix_to_decide(predicate, self.bracketed_iris(), kinds, codes, &read_at)
-        {
-            // The prefix holds no `>`, so it names one run of the IRIs.
-            let passing = self.prefix_range(&format!("<{prefix}")).await?;
-            decide_iris(&mut verdicts, &mut read_at, codes, &kinds.iris, &passing);
-        }
+        let (mut verdicts, read_at) = decide(self, &self.0.sections, predicate, codes).await?;
         let read: Vec<TermCode> = read_at.iter().map(|&at| codes[at]).collect();
         let mut scratch = String::new();
         self.visit_terms(&read, |j, spelling| {

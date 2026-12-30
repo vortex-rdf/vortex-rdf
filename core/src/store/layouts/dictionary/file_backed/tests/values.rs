@@ -9,7 +9,7 @@ use crate::store::layouts::dictionary::order::TermKey;
 use crate::store::layouts::dictionary::order::testing::in_order;
 use crate::store::layouts::dictionary::predicates::PartVerdict;
 use crate::store::layouts::dictionary::predicates::testing::{all, p, predicates};
-use crate::store::layouts::dictionary::verdicts::tests::every_kind_of_term;
+use crate::store::layouts::dictionary::verdicts::tests::{bracketed_terms, every_kind_of_term};
 
 use super::super::values::VALUE_ENTRY_OVERHEAD;
 
@@ -74,6 +74,70 @@ async fn filter_codes_reads_only_the_terms_their_text_decides() {
         }
     }
     assert!(read > 0 && unread > 5 * read, "{read} read, {unread} not");
+}
+
+/// Whether a term's text decides for `predicate` or a member of it.
+fn tests_a_text(predicate: &TermPredicate) -> bool {
+    match predicate {
+        TermPredicate::Text(_) => true,
+        TermPredicate::All(members) => members.iter().any(tests_a_text),
+        _ => false,
+    }
+}
+
+/// Over the file as resident: `filter_ranges` gives the code ranges a
+/// resident dictionary gives for every predicate. It decompresses no term
+/// and asks for no term window unless a member tests a text, and then only
+/// the two windows the bounds of a prefix's IRIs are searched in.
+#[tokio::test]
+async fn filter_ranges_are_those_of_the_resident_dictionary() {
+    for (terms, bracketed) in [(every_kind_of_term(), false), (bracketed_terms(), true)] {
+        let terms = in_order(terms);
+        let (native, resident) = native_over(&terms, 256).await;
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        assert_eq!(fbd.bracketed_iris(), bracketed);
+        let (mut passed, mut searched) = (0, 0);
+        for predicate in predicates() {
+            let want = resident.filter_ranges(&predicate).unwrap();
+            let asked = fbd.debug_windows_requested();
+            let mut rec = Recorder::start();
+            let got = fbd.filter_ranges(&predicate).await.unwrap();
+            assert_eq!(got, want, "{predicate}");
+            let windows = fbd.debug_windows_requested() - asked;
+            if tests_a_text(&predicate) && bracketed {
+                assert!(windows <= 2, "{predicate}: {windows} term windows");
+                searched += windows;
+            } else {
+                assert_eq!(windows, 0, "{predicate}: a term window asked for");
+                assert_eq!(rec.take_count(&Event::TermDecompressed), 0, "{predicate}");
+            }
+            passed += got.passed.len();
+        }
+        assert!(passed > 100, "{passed} ranges passed");
+        assert_eq!(searched > 0, bracketed);
+    }
+}
+
+/// The code ranges a numeric comparison passes over a section in many
+/// windows read what its candidates' verdicts do: a leaf of the section's
+/// value column where a range ends, and no term.
+#[tokio::test]
+async fn a_numeric_comparisons_ranges_read_a_value_leaf_where_one_ends() {
+    let terms = integers_in_windows();
+    let (native, _) = native_over(&terms, 1_000).await;
+    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+    let mut rec = Recorder::start();
+    // 500 strings, then the integers, then 500 IRIs.
+    let found = fbd.filter_ranges(&p("num_lt", "5000")).await.unwrap();
+    assert_eq!(found.passed, vec![500..500 + 1_667]);
+    assert!(found.undecided.is_empty());
+    assert_eq!(fbd.debug_value_leaves_read(), 3);
+    let found = fbd.filter_ranges(&p("num_ne", "4998")).await.unwrap();
+    assert_eq!(found.passed, vec![500..2_166, 2_167..11_000]);
+    assert_eq!(found.undecided, vec![0..500]);
+    assert_eq!(fbd.debug_value_leaves_read(), 3);
+    assert_eq!(rec.take_count(&Event::TermDecompressed), 0);
+    assert_eq!(fbd.debug_windows_requested(), 0, "a term window asked for");
 }
 
 /// A numeric comparison over a section in many windows reads no term: the

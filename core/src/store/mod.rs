@@ -26,9 +26,9 @@ pub use indexes::{IndexType, Indexes};
 pub use layouts::LayoutStrategy;
 pub use layouts::dictionary::DictionaryQuadSink;
 pub use layouts::dictionary::{
-    CaseMap, DictReader, DictSnapshot, KindRanges, LangRangeSections, NumOp, Number, TermClass,
-    TermPredicate, TermValue, TextOptions, TextPredicate, TypeSection, TypeSectionMap, ValueColumn,
-    Verdict, distinct_codes,
+    CaseMap, DictReader, DictSnapshot, FilterRanges, KindRanges, LangRangeSections, NumOp, Number,
+    TermClass, TermPredicate, TermValue, TextOptions, TextPredicate, TypeSection, TypeSectionMap,
+    ValueColumn, Verdict, distinct_codes,
 };
 pub use persist::export::export_rdf;
 pub use query::batch::{Probe, QuadRows, QuadRowsStream, default_lookahead};

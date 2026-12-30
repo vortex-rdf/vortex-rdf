@@ -3,22 +3,25 @@
 //! decides it where every term of the part gets one verdict
 //! ([`TermPredicate::part_verdict`]); a numeric comparison cuts a numeric
 //! section's valued part in runs of codes, one verdict each, found by
-//! searches of the section's value column ([`value_runs`]); where the
-//! column's values stand in no such runs, a candidate's own value decides
-//! it ([`TermPredicate::value_verdict`]). Only a candidate none of these
-//! decides is left for its term to be read.
+//! searches of the section's value column ([`value_runs`]), and a `STR()`
+//! prefix cuts the IRIs in three, found by a search of their terms
+//! ([`prefix_runs`]); where a column's values stand in no such runs, a
+//! candidate's own value decides it ([`TermPredicate::value_verdict`]).
+//! Only a candidate none of these decides is left for its term to be read.
 
 use std::ops::Range;
 
 use crate::error::{Result, VortexRdfError};
 use crate::store::schema::TermCode;
 
-use super::order::{TermValue, TypeSection, TypeSectionMap, ValueColumn};
+use super::order::{TermClass, TermValue, TypeSection, TypeSectionMap, ValueColumn};
 use super::predicates::{PartVerdict, TermPredicate, Verdict};
 
-/// The values of a dictionary's valued terms, read under either residency.
-/// The reads are `Send`, so a caller's future over them is.
-pub(super) trait ValueReads: Sync {
+/// What a verdict reads of a dictionary before any candidate's term, under
+/// either residency: the values of its valued terms, and where a prefix's
+/// IRIs stand among its codes. The reads are `Send`, so a caller's future
+/// over them is.
+pub(super) trait VerdictReads: Sync {
     /// The value of the term `code`, a valued term of `section`.
     fn value_of(
         &self,
@@ -35,6 +38,16 @@ pub(super) trait ValueReads: Sync {
         codes: Range<TermCode>,
         below: impl Fn(TermValue) -> bool + Send + Sync,
     ) -> impl Future<Output = Result<TermCode>> + Send;
+
+    /// The codes of the IRIs whose text starts with `prefix`, which holds
+    /// no `>`: one run of them, found by a search of their terms. `None`
+    /// where an IRI of the dictionary may not be spelled `<`, its text and
+    /// `>`, so that its place among the codes does not tell how its `STR()`
+    /// starts.
+    fn iri_prefix_codes(
+        &self,
+        prefix: &str,
+    ) -> impl Future<Output = Result<Option<Range<TermCode>>>> + Send;
 }
 
 /// The column holding the values of `codes`, a run of `section`'s valued
@@ -158,9 +171,11 @@ fn members<'p>(predicate: &'p TermPredicate, out: &mut Vec<&'p TermPredicate>) {
 
 /// The runs of one part of `section`, its valued part (`valued`) or its
 /// tail, under `predicate`. A part the values decide is cut where a
-/// comparison's verdict changes ([`value_runs`]); any other is one run.
+/// comparison's verdict changes ([`value_runs`]), and the IRIs where a
+/// prefix's begin and end ([`prefix_runs`]), member by member of a
+/// conjunction, which fails where one fails; any other part is one run.
 pub(super) async fn part_runs(
-    values: &impl ValueReads,
+    values: &impl VerdictReads,
     predicate: &TermPredicate,
     section: &TypeSection<'_>,
     valued: bool,
@@ -177,7 +192,12 @@ pub(super) async fn part_runs(
         runs
     };
     let part = predicate.part_verdict(class, label, valued);
-    if part != PartVerdict::ByValue || codes.is_empty() {
+    let cut = match part {
+        PartVerdict::All(_) => false,
+        PartVerdict::ByValue => true,
+        PartVerdict::ByText => class == TermClass::Iri,
+    };
+    if !cut || codes.is_empty() {
         return Ok(whole(part.into()));
     }
     let mut leaves = Vec::new();
@@ -188,10 +208,41 @@ pub(super) async fn part_runs(
             (TermPredicate::Num(..), PartVerdict::ByValue) => {
                 value_runs(values, member, section).await?
             }
+            (_, PartVerdict::ByText) if class == TermClass::Iri => {
+                prefix_runs(values, member, codes.clone()).await?
+            }
             (_, part) => whole(part.into()),
         };
         runs = runs.and(&of_member);
     }
+    Ok(runs)
+}
+
+/// The runs a member on the text of the IRIs cuts their `codes` in: a
+/// `STR()` prefix ([`TermPredicate::iri_prefix`]) passes the IRIs whose
+/// text starts with it, one run of them, and fails those before and after,
+/// where every IRI is spelled `<`, its text and `>`
+/// ([`VerdictReads::iri_prefix_codes`]). Any other member, and a prefix
+/// over IRIs that may not close, reads each IRI.
+async fn prefix_runs(
+    values: &impl VerdictReads,
+    member: &TermPredicate,
+    codes: Range<TermCode>,
+) -> Result<Runs> {
+    let mut runs = Runs::default();
+    let passing = match member.iri_prefix() {
+        Some(prefix) => values.iri_prefix_codes(prefix).await?,
+        None => None,
+    };
+    let Some(passing) = passing else {
+        runs.push(codes, Decision::Text);
+        return Ok(runs);
+    };
+    let start = passing.start.clamp(codes.start, codes.end);
+    let end = passing.end.clamp(start, codes.end);
+    runs.push(codes.start..start, Decision::Verdict(Verdict::False));
+    runs.push(start..end, Decision::Verdict(Verdict::True));
+    runs.push(end..codes.end, Decision::Verdict(Verdict::False));
     Ok(runs)
 }
 
@@ -203,7 +254,7 @@ pub(super) async fn part_runs(
 /// decimal column's long fractions against a float or a double), each
 /// code's own value decides it.
 async fn value_runs(
-    values: &impl ValueReads,
+    values: &impl VerdictReads,
     comparison: &TermPredicate,
     section: &TypeSection<'_>,
 ) -> Result<Runs> {
@@ -252,7 +303,7 @@ async fn value_runs(
 /// `codes` ascend strictly inside the dictionary. Only the sections the
 /// candidates are in are looked at.
 pub(super) async fn decide(
-    values: &impl ValueReads,
+    values: &impl VerdictReads,
     sections: &TypeSectionMap,
     predicate: &TermPredicate,
     codes: &[TermCode],
@@ -299,6 +350,61 @@ pub(super) async fn decide(
         }
     }
     Ok((verdicts, read))
+}
+
+/// The codes a term predicate decides by the dictionary's order: the code
+/// ranges whose terms pass it and the ranges it leaves undecided, each list
+/// ascending with a code between any two of its ranges, and no code in
+/// both. Every other code of the dictionary fails. A range is undecided
+/// where a term's text or its own value decides, or where no predicate
+/// speaks of its terms: `filter_codes` answers for the codes of it a
+/// caller's rows hold.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilterRanges {
+    /// The codes whose terms pass.
+    pub passed: Vec<Range<TermCode>>,
+    /// The codes the dictionary's order does not decide.
+    pub undecided: Vec<Range<TermCode>>,
+}
+
+impl FilterRanges {
+    /// Add `codes`, which follow every range of `ranges`, as one range
+    /// with the last where they start at its end.
+    fn push(ranges: &mut Vec<Range<TermCode>>, codes: Range<TermCode>) {
+        match ranges.last_mut() {
+            Some(last) if last.end == codes.start => last.end = codes.end,
+            _ => ranges.push(codes),
+        }
+    }
+}
+
+/// The code ranges `predicate` passes and those it leaves undecided over
+/// the whole dictionary ([`FilterRanges`]): the runs of each part of each
+/// section ([`part_runs`]) pass where their verdict is true, fail where it
+/// is false, and are undecided where a term's value or text decides or
+/// nothing here does. No term is read but those the bounds of a prefix's
+/// IRIs are searched among.
+pub(super) async fn ranges(
+    values: &impl VerdictReads,
+    sections: &TypeSectionMap,
+    predicate: &TermPredicate,
+) -> Result<FilterRanges> {
+    let mut found = FilterRanges::default();
+    for section in sections.iter() {
+        for valued in [true, false] {
+            for run in part_runs(values, predicate, &section, valued).await?.iter() {
+                let ranges = match run.decision {
+                    Decision::Verdict(Verdict::True) => &mut found.passed,
+                    Decision::Verdict(Verdict::False) => continue,
+                    Decision::Verdict(Verdict::Unknown) | Decision::Value | Decision::Text => {
+                        &mut found.undecided
+                    }
+                };
+                FilterRanges::push(ranges, run.codes.clone());
+            }
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]

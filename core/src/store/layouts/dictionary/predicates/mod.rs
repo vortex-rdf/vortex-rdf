@@ -395,7 +395,7 @@ impl TermPredicate {
     /// The prefix an IRI's `STR()` text must start with to pass, when that
     /// is the whole test ([`TextPredicate::iri_prefix`]); `None` for any
     /// other predicate, a conjunction included, whose other members may
-    /// fail an IRI the prefix passes.
+    /// fail an IRI the prefix passes: its members are asked one by one.
     pub(super) fn iri_prefix(&self) -> Option<&str> {
         match self {
             TermPredicate::Text(text) => text.iri_prefix(),

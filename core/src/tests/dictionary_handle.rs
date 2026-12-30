@@ -512,6 +512,102 @@ async fn assert_reader_matches_snapshot(reader: &DictReader, oracle: &DictSnapsh
     assert!(passed.is_empty() && undecided.is_empty(), "{tag}");
 }
 
+/// The predicates a caller asks for the code ranges of: by kind, datatype
+/// and language, by value, by an IRI's prefix, by a term's text, and
+/// conjunctions of them.
+fn ranged_predicates() -> Vec<TermPredicate> {
+    let parsed = |kind, arg| TermPredicate::parse(kind, arg).unwrap();
+    let as_str = TextOptions {
+        as_str: true,
+        ..TextOptions::default()
+    };
+    let text = |kind, arg| TermPredicate::parse_with(kind, arg, &as_str).unwrap();
+    vec![
+        parsed("is_literal", ""),
+        parsed("is_iri", ""),
+        parsed("is_blank", ""),
+        parsed("datatype", "http://www.w3.org/2001/XMLSchema#string"),
+        parsed("datatype", "http://www.w3.org/2001/XMLSchema#integer"),
+        parsed("lang", "de"),
+        parsed("lang_matches", "*"),
+        parsed("num_lt", "10"),
+        parsed("num_ge", "3.5"),
+        parsed("num_ne", "42"),
+        TermPredicate::All(vec![parsed("num_ge", "2"), parsed("num_lt", "1e2")]),
+        text("str_prefix", "http://example.org/s0"),
+        TermPredicate::All(vec![
+            parsed("is_iri", ""),
+            text("str_prefix", "http://example.org/s0"),
+        ]),
+        text("contains", "\"object\""),
+        parsed("contains", "\"o\""),
+        TermPredicate::All(vec![
+            text("str_prefix", "http://example.org/"),
+            text("regex", "1$"),
+        ]),
+    ]
+}
+
+/// The codes of `ranges`, which ascend apart from one another inside a
+/// dictionary of `len` terms.
+fn codes_of(ranges: &[std::ops::Range<TermCode>], len: TermCode, tag: &str) -> Vec<TermCode> {
+    let mut past = None;
+    for range in ranges {
+        assert!(range.start < range.end, "{tag}: an empty range");
+        assert!(
+            past.is_none_or(|past| past < range.start),
+            "{tag}: {ranges:?} overlap, abut or descend"
+        );
+        past = Some(range.end);
+    }
+    assert!(past.is_none_or(|past| past <= len), "{tag}: {ranges:?}");
+    ranges.iter().cloned().flatten().collect()
+}
+
+/// A caller that keeps the code ranges a predicate passes, and asks
+/// `filter_codes` about the codes of the ranges it leaves undecided alone,
+/// gets what `filter_codes` answers over every code: under either
+/// residency and through the snapshot, whose ranges are the same.
+#[tokio::test]
+async fn test_filter_ranges_decide_as_filter_codes_does() {
+    let (_dir, path) = write_store_file(
+        mixed_kind_quads(),
+        LayoutStrategy::Dictionary,
+        vec![IndexType::SecondaryByCopy],
+    )
+    .await;
+    let resident = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
+    let file_backed = VortexRdfStore::from_file(&path).await.unwrap();
+    let oracle = resident.dict_reader().unwrap().snapshot().unwrap();
+    let len = oracle.len() as TermCode;
+    let all: Vec<TermCode> = (0..len).collect();
+    let (mut by_range, mut by_text) = (0, 0);
+    for (tag, store) in [("resident", &resident), ("file-backed", &file_backed)] {
+        let reader = store.dict_reader().unwrap();
+        assert_eq!(reader.is_file_backed(), tag == "file-backed");
+        for predicate in ranged_predicates() {
+            let tag = format!("{tag}: {predicate}");
+            let ranges = reader.filter_ranges(&predicate).await.unwrap();
+            assert_eq!(ranges, oracle.filter_ranges(&predicate).unwrap(), "{tag}");
+            let kept = codes_of(&ranges.passed, len, &tag);
+            let asked = codes_of(&ranges.undecided, len, &tag);
+            assert!(kept.iter().all(|code| !asked.contains(code)), "{tag}");
+            let (also_passed, undecided) = reader.filter_codes(&predicate, &asked).await.unwrap();
+            let mut passed = kept.clone();
+            passed.extend(also_passed.iter().copied());
+            passed.sort_unstable();
+            let (want_passed, want_undecided) = oracle.filter_codes(&predicate, &all).unwrap();
+            assert_eq!(passed, want_passed.as_slice(), "{tag}: passed");
+            assert_eq!(undecided, want_undecided, "{tag}: undecided");
+            by_range += kept.len();
+            by_text += asked.len();
+        }
+    }
+    // The fixture's predicates pass codes by their ranges, and leave some
+    // to their terms.
+    assert!(by_range > 100 && by_text > 100, "{by_range} {by_text}");
+}
+
 /// A resident reader is the snapshot behind an async surface: every method
 /// agrees with the snapshot's, and the snapshot is reachable from it.
 #[tokio::test]
