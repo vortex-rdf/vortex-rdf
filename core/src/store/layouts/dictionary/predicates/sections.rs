@@ -2,7 +2,13 @@
 //! it is read: a section holds the terms of one class and one language tag
 //! or datatype, and its valued part those whose lexical form decodes into a
 //! value, so its class, its label and the part often give the verdict
-//! [`eval`](TermPredicate::eval) gives each of its terms.
+//! [`eval`](TermPredicate::eval) gives each of its terms. A comparison is
+//! decided by value in the valued part of a numeric section, or of the
+//! section of the constant's datatype whose dates or dateTimes have a
+//! timezone where the constant has one and none where it has none. The
+//! values of the other section of that datatype are undecided whole, and so
+//! is the tail of the literals with a timezone; the tail of the others is
+//! read.
 
 use crate::common::vocab::{RDF_LANG_STRING, XSD_STRING};
 
@@ -102,7 +108,9 @@ impl TermPredicate {
                 _ => All(number.without_value(*op, datatype_of(class, label))),
             },
             TermPredicate::Temporal(op, constant) => match class {
-                TermClass::Temporal | TermClass::TemporalZoned if constant.is_of(label) => ByText,
+                TermClass::Temporal | TermClass::TemporalZoned if constant.is_of(label) => {
+                    constant.part_verdict(class, valued)
+                }
                 _ => All(constant.without_value(*op, datatype_of(class, label))),
             },
         }
@@ -122,7 +130,6 @@ impl TermPredicate {
             PartVerdict::All(verdict) => Some(verdict),
             PartVerdict::ByText => None,
             PartVerdict::ByValue => match self {
-                TermPredicate::Num(op, number) => number.compare_value(*op, value),
                 TermPredicate::All(members) => {
                     let mut whole = Verdict::True;
                     for member in members {
@@ -134,7 +141,10 @@ impl TermPredicate {
                     }
                     Some(whole)
                 }
-                _ => None,
+                _ => {
+                    let comparison = self.comparison()?;
+                    Some(comparison.standing(value)?.verdict(comparison.op()))
+                }
             },
         }
     }

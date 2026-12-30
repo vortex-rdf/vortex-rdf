@@ -450,9 +450,10 @@ fn an_unheld_datetime_is_in_its_tail() {
     use crate::store::layouts::dictionary::predicates::testing::temporal_edges;
 
     // Beside each datatype, the fewest zoned forms with no value the terms
-    // must hold: of dates there is one, `5881580-07-12Z`.
+    // must hold: of dates, one before the column's first day and two past its
+    // last.
     for (ty, local, fewest_zoned) in [
-        (TemporalType::Date, "date", 1),
+        (TemporalType::Date, "date", 3),
         (TemporalType::Datetime, "dateTime", 4),
     ] {
         let (mut held, mut zoned_tail, mut other_tail) = (0, 0, 0);

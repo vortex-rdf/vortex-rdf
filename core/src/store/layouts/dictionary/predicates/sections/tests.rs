@@ -37,10 +37,10 @@ fn part_and_value_verdicts_agree_with_eval() {
     assert!(by_value > 10_000, "{by_value} verdicts by value");
 }
 
-/// No predicate but a string kind reads a term outside a numeric section's
-/// tail and the sections of dates and dateTimes: there only a numeric
-/// comparison does, and here only a comparison with a constant of the
-/// section's datatype.
+/// No predicate but a string kind reads a term outside two tails: a numeric
+/// section's, which only a numeric comparison reads, and that of the dates
+/// or the dateTimes without a timezone, which only a comparison with a
+/// constant of the section's datatype does.
 #[test]
 fn only_a_tail_and_a_text_predicate_read_terms() {
     fn reads_text(predicate: &TermPredicate) -> bool {
@@ -83,8 +83,8 @@ fn only_a_tail_and_a_text_predicate_read_terms() {
             if part == PartVerdict::ByText {
                 let reads = match key.class() {
                     TermClass::Numeric => !key.valued() && compares_numbers(&predicate),
-                    TermClass::Temporal | TermClass::TemporalZoned => {
-                        compares_moments(&predicate, key.label())
+                    TermClass::Temporal => {
+                        !key.valued() && compares_moments(&predicate, key.label())
                     }
                     _ => false,
                 };
@@ -224,20 +224,26 @@ fn parts_are_decided_as_their_class_and_label_say() {
             true,
             All(False),
         ),
-        (p("datetime_eq", instant), Temporal, &datetime, true, ByText),
+        (
+            p("datetime_eq", instant),
+            Temporal,
+            &datetime,
+            true,
+            All(Unknown),
+        ),
         (
             p("datetime_eq", instant),
             TemporalZoned,
             &datetime,
             true,
-            ByText,
+            ByValue,
         ),
         (
             p("datetime_eq", instant),
             TemporalZoned,
             &datetime,
             false,
-            ByText,
+            All(Unknown),
         ),
         (
             p("datetime_eq", instant),
@@ -482,5 +488,52 @@ fn parts_are_decided_as_their_class_and_label_say() {
             want,
             "{predicate} over {class:?} {label:?}, valued: {valued}"
         );
+    }
+}
+
+/// Of the sections of a constant's own datatype, the values zoned as the
+/// constant is decide by their value, and any other by none; the tail of the
+/// terms with no timezone is read, since it holds the forms the datatype does
+/// not allow too, and every term of the other tail is undecided. A section of
+/// the other datatype is decided whole.
+#[test]
+fn parts_of_a_temporal_section_are_decided_as_stated() {
+    use PartVerdict::{All, ByText, ByValue};
+    use Verdict::{False, Unknown};
+    let unzoned = [ByValue, ByText, All(Unknown), All(Unknown)];
+    let zoned = [All(Unknown), ByText, ByValue, All(Unknown)];
+    let out_of_range = [All(Unknown), ByText, All(Unknown), All(Unknown)];
+    for (ty, constant, want) in [
+        ("date", "2008-06-20", unzoned),
+        ("date", "2008-06-20Z", zoned),
+        ("date", "2008-06-20+14:00", zoned),
+        ("date", "5881580-07-12", out_of_range),
+        ("date", "5881580-07-12Z", out_of_range),
+        ("datetime", "2008-06-20T00:00:00", unzoned),
+        ("datetime", "2008-06-20T00:00:00Z", zoned),
+        ("datetime", "2008-06-20T00:00:00.1234567", unzoned),
+        ("datetime", "2008-06-20T00:00:00.1234567Z", zoned),
+        ("datetime", "294248-01-01T00:00:00", out_of_range),
+        ("datetime", "294248-01-01T00:00:00Z", out_of_range),
+    ] {
+        let (own, other) = match ty {
+            "date" => (xsd("date"), xsd("dateTime")),
+            _ => (xsd("dateTime"), xsd("date")),
+        };
+        for op in ["lt", "le", "gt", "ge", "eq", "ne"] {
+            let predicate = p(&format!("{ty}_{op}"), constant);
+            let parts = |label: &str| {
+                [
+                    (TermClass::Temporal, true),
+                    (TermClass::Temporal, false),
+                    (TermClass::TemporalZoned, true),
+                    (TermClass::TemporalZoned, false),
+                ]
+                .map(|(class, valued)| predicate.part_verdict(class, label, valued))
+            };
+            assert_eq!(parts(&own), want, "{predicate}");
+            let whole = All(if op == "ne" { Unknown } else { False });
+            assert_eq!(parts(&other), [whole; 4], "{predicate} on {other}");
+        }
     }
 }

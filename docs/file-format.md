@@ -640,9 +640,9 @@ Windows whose bounds are not in the dictionary's order fail the open.
   leaves listed at open with no read. A leaf is decoded where a lookup or
   a verdict needs the values of its rows, or a read by code asks for them:
   the leaf of the window a valued term's search lands in, the leaves where
-  the code ranges of a numeric comparison end, the leaf of a candidate its
-  own value decides, and the leaves that hold the values of the codes asked
-  for, a call reading each leaf it needs once
+  the code ranges of a comparison end, the leaf of a candidate its own
+  value decides, and the leaves that hold the values of the codes asked for,
+  a call reading each leaf it needs once
   ([matching.md §15.4](matching.md#154-predicates-and-the-dictionary-handle)).
   A search of a section's values asks the window bounds first, so it reads
   the leaves of one window's rows at most: one leaf, in a file this crate

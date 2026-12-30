@@ -79,6 +79,16 @@ pub(crate) fn temporal_constants() -> Vec<(&'static str, String)> {
     .into()
 }
 
+/// Every comparison with one of the [`temporal_constants`].
+pub(crate) fn temporal_comparisons() -> Vec<TermPredicate> {
+    temporal_constants()
+        .into_iter()
+        .flat_map(|(ty, constant)| {
+            ["lt", "le", "gt", "ge", "eq", "ne"].map(|op| p(&format!("{ty}_{op}"), &constant))
+        })
+        .collect()
+}
+
 /// Predicates of every kind, and conjunctions whose members a section, a
 /// value and a text decide.
 pub(crate) fn predicates() -> Vec<TermPredicate> {
@@ -110,11 +120,7 @@ pub(crate) fn predicates() -> Vec<TermPredicate> {
             predicates.push(p(op, &constant));
         }
     }
-    for (ty, constant) in temporal_constants() {
-        for op in ["lt", "le", "gt", "ge", "eq", "ne"] {
-            predicates.push(p(&format!("{ty}_{op}"), &constant));
-        }
-    }
+    predicates.extend(temporal_comparisons());
     for (kind, arg) in [
         ("str_prefix", "a"),
         ("str_prefix", ""),

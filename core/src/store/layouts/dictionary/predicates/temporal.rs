@@ -7,16 +7,17 @@
 //! timezone, or both have none, compare by [`Moment::order`]. One with a
 //! timezone against one without is left to the engine, whose implicit
 //! timezone decides it, and so is a value a moment cannot hold. The
-//! dictionary's order reads a dateTime by the same model. [`Temporal`] is a
-//! predicate's parsed constant.
+//! dictionary's order reads a date and a dateTime by the same model.
+//! [`Temporal`] is a predicate's parsed constant.
 
 use std::cmp::Ordering;
 
 use crate::common::vocab::XSD;
 
+use super::super::order::{TermClass, TermValue};
 use super::literal::LiteralView;
 use super::numeric::{Standing, no_value};
-use super::{NumOp, Verdict};
+use super::{NumOp, PartVerdict, Verdict};
 
 const MINUTES_PER_DAY: i64 = 24 * 60;
 const MICROS_PER_SECOND: i64 = 1_000_000;
@@ -409,41 +410,91 @@ impl Temporal {
             return Verdict::Unknown;
         };
         match read_temporal(self.ty, &lexical) {
-            Reading::Held(moment) if self.zoned_as(moment) => {
-                Standing::of(self.orderings(moment)).verdict(op)
-            }
+            Reading::Held(moment) if self.is_zoned(moment.tz_offset().is_some()) => self
+                .orderings(moment.order())
+                .map_or(Verdict::Unknown, |orderings| {
+                    Standing::of(orderings).verdict(op)
+                }),
             Reading::Held(_) | Reading::Finer(_) | Reading::Unheld { .. } => Verdict::Unknown,
             Reading::IllTyped => no_value(op),
         }
     }
 
     /// Whether the constant is in the columns' range and has a timezone
-    /// where `moment` has one and none where it has none.
-    fn zoned_as(&self, moment: Moment) -> bool {
+    /// (`zoned`) or has none: whether it is compared with the values that
+    /// have one, or with those that have none.
+    fn is_zoned(&self, zoned: bool) -> bool {
         self.moment
-            .is_some_and(|own| own.tz_offset().is_some() == moment.tz_offset().is_some())
+            .is_some_and(|own| own.tz_offset().is_some() == zoned)
     }
 
-    /// The orderings `moment`, a held value of the constant's type and
-    /// [zoned as it is](Self::zoned_as), may take against the constant: one,
-    /// twice, but beside a constant between two microseconds, which a reader
-    /// that keeps microseconds takes for either of the two.
-    fn orderings(&self, moment: Moment) -> [Ordering; 2] {
-        let below = self
-            .moment
-            .expect("a constant zoned as a moment has one")
-            .order();
-        let order = moment.order();
+    /// The orderings a held value of the constant's type, [zoned as it
+    /// is](Self::is_zoned) and in the order at `order` ([`Moment::order`]),
+    /// may take against the constant: one, twice, but beside a constant
+    /// between two microseconds, which a reader that keeps microseconds
+    /// takes for either of the two. `None` for a constant out of the
+    /// columns' range.
+    fn orderings(&self, order: i64) -> Option<[Ordering; 2]> {
+        let below = self.moment?.order();
         if !self.finer {
-            return [order.cmp(&below); 2];
+            return Some([order.cmp(&below); 2]);
         }
-        match order.cmp(&below) {
+        Some(match order.cmp(&below) {
             Ordering::Less => [Ordering::Less, Ordering::Less],
             Ordering::Equal => [Ordering::Less, Ordering::Equal],
             Ordering::Greater if below.checked_add(1) == Some(order) => {
                 [Ordering::Equal, Ordering::Greater]
             }
             Ordering::Greater => [Ordering::Greater, Ordering::Greater],
+        })
+    }
+
+    /// Where `value`, as the value columns hold it, stands against the
+    /// constant, for a value that has a timezone where the constant has one
+    /// and none where it has none
+    /// ([`part_verdict`](Self::part_verdict) is [`PartVerdict::ByValue`] for
+    /// no other). The standings do not descend as the values of a section
+    /// ascend. `None` for a value of another type than the constant's, and
+    /// for a constant out of the columns' range.
+    pub(crate) fn standing(&self, value: TermValue) -> Option<Standing> {
+        let order = match (self.ty, value) {
+            (TemporalType::Datetime, TermValue::Datetime(micros)) => micros,
+            (TemporalType::Date, TermValue::Date(day)) => first_moment(day, 0),
+            (TemporalType::Date, TermValue::ZonedDate { day, tz_offset }) => {
+                first_moment(day, tz_offset)
+            }
+            (TemporalType::Datetime, TermValue::Date(_) | TermValue::ZonedDate { .. })
+            | (TemporalType::Date, TermValue::Datetime(_))
+            | (
+                TemporalType::Date | TemporalType::Datetime,
+                TermValue::Boolean(_)
+                | TermValue::Int(_)
+                | TermValue::Decimal(_)
+                | TermValue::Float(_)
+                | TermValue::Double(_)
+                | TermValue::Number(_)
+                | TermValue::TzOffset(_),
+            ) => return None,
+        };
+        self.orderings(order).map(Standing::of)
+    }
+
+    /// What a comparison with the constant decides for the valued part
+    /// (`valued`) or the tail of a section of the constant's own datatype,
+    /// `class` being [`TermClass::Temporal`] or
+    /// [`TermClass::TemporalZoned`]: the verdict of every term of it, or
+    /// what decides a term there.
+    pub(super) fn part_verdict(&self, class: TermClass, valued: bool) -> PartVerdict {
+        let zoned = class == TermClass::TemporalZoned;
+        match (valued, zoned) {
+            (true, _) if self.is_zoned(zoned) => PartVerdict::ByValue,
+            // Only one of the two has a timezone, or the constant is out of
+            // range.
+            (true, _) => PartVerdict::All(Verdict::Unknown),
+            // Allowed forms, none of them held.
+            (false, true) => PartVerdict::All(Verdict::Unknown),
+            // Among such forms, ones the datatype does not allow.
+            (false, false) => PartVerdict::ByText,
         }
     }
 

@@ -239,9 +239,9 @@ impl DictSnapshot {
     /// is for a full SPARQL engine to decide; one in neither fails the
     /// predicate. A candidate is decided with no term read where its type
     /// section decides it (a kind, a datatype, a language tag), where its
-    /// code does (a numeric comparison passes one code range of a numeric
-    /// section, found by searching the section's value column, and a
-    /// `STR()` prefix the one code range of its IRIs) and where its value
+    /// code does (a comparison of numbers, dates or dateTimes passes one
+    /// code range of a section, found by searching the section's values, and
+    /// a `STR()` prefix the one code range of its IRIs) and where its value
     /// does (a decimal whose section holds long fractions, against a float
     /// or a double). The others are read, each once: a section's terms of
     /// no value, and the candidates of a predicate on a term's text. A
@@ -262,16 +262,20 @@ impl DictSnapshot {
     /// term, for every code at once. Every code of a passed range passes,
     /// and every code in neither list fails. A section's codes are decided
     /// whole (a kind, a datatype, a language tag); a numeric comparison
-    /// passes one range of each numeric section, found by searching the
-    /// section's value column; a `STR()` prefix passes the one range of its
-    /// IRIs. A conjunction ([`TermPredicate::All`]) passes where every
-    /// member passes and fails where one fails. Undecided are the codes
-    /// `filter_codes` reads a term or a value for, and those it leaves to a
-    /// full SPARQL engine: a section's terms of no value, a kind a
-    /// predicate on a term's text reads, a decimal section of long
-    /// fractions against a float or a double. An engine keeps its rows by
-    /// the passed ranges, and asks `filter_codes` only about the codes its
-    /// rows hold in the undecided ones.
+    /// passes one range of each numeric section, and one of dates or
+    /// dateTimes one range of the section of its constant's datatype whose
+    /// values have a timezone where the constant has one and none where it
+    /// has none, each found by searching the section's values; a `STR()`
+    /// prefix passes the one range of its IRIs. A conjunction
+    /// ([`TermPredicate::All`]) passes where every member passes and fails
+    /// where one fails. Undecided are the codes `filter_codes` reads a term
+    /// or a value for, and those it leaves to a full SPARQL engine: a
+    /// section's terms of no value, a kind a predicate on a term's text
+    /// reads, a decimal section of long fractions against a float or a
+    /// double, and the dates or dateTimes with a timezone against a constant
+    /// without one, or the reverse. An engine keeps its rows by the passed
+    /// ranges, and asks `filter_codes` only about the codes its rows hold in
+    /// the undecided ones.
     pub fn filter_ranges(&self, predicate: &TermPredicate) -> Result<FilterRanges> {
         self.0.filter_ranges(predicate)
     }

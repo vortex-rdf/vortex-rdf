@@ -21,6 +21,8 @@ use std::ops::Range;
 use crate::error::{Result, VortexRdfError};
 use crate::store::schema::TermCode;
 
+use super::order::TermValue;
+
 mod literal;
 mod numeric;
 mod regex_filter;
@@ -34,7 +36,7 @@ use self::literal::kind_of;
 pub(crate) use self::literal::{Kind, LiteralView, lang_matches};
 pub use self::numeric::Number;
 pub(crate) use self::numeric::{
-    NumericType, NumericValue, decimal_has_long_fraction, numeric_type, numeric_value,
+    NumericType, NumericValue, Standing, decimal_has_long_fraction, numeric_type, numeric_value,
     spelled_number,
 };
 use self::regex_filter::RegexTest;
@@ -262,6 +264,46 @@ pub enum TermPredicate {
 #[cfg(doctest)]
 struct TermPredicateIsNonExhaustive;
 
+/// A predicate that compares a term's value with a constant, for the
+/// searches of a value column that place its verdicts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Comparison<'p> {
+    /// [`TermPredicate::Num`].
+    Number(NumOp, &'p Number),
+    /// [`TermPredicate::Temporal`].
+    Temporal(NumOp, &'p Temporal),
+}
+
+impl Comparison<'_> {
+    /// The operator, which gives a [standing](Self::standing) its verdict.
+    pub(crate) fn op(self) -> NumOp {
+        match self {
+            Comparison::Number(op, _) | Comparison::Temporal(op, _) => op,
+        }
+    }
+
+    /// Where `value`, one of a section whose values decide the comparison,
+    /// stands against the constant; `None` for a value of a column the
+    /// constant is not compared with.
+    pub(crate) fn standing(self, value: TermValue) -> Option<Standing> {
+        match self {
+            Comparison::Number(_, number) => number.standing(value),
+            Comparison::Temporal(_, constant) => constant.standing(value),
+        }
+    }
+
+    /// Whether the standings of a section's values do not descend as the
+    /// values ascend: always for dates and dateTimes, and for numbers as
+    /// [`Number::standings_ascend`] says of a section that holds long
+    /// fractions (`long_fractions`) or none.
+    pub(crate) fn standings_ascend(self, long_fractions: bool) -> bool {
+        match self {
+            Comparison::Number(_, number) => number.standings_ascend(long_fractions),
+            Comparison::Temporal(..) => true,
+        }
+    }
+}
+
 /// `f` on the literal `spelling` parses to; `False` for a spelling of
 /// another kind (a type error), `Unknown` for a literal that does not parse.
 fn on_literal(kind: Kind, spelling: &str, f: impl FnOnce(&LiteralView<'_>) -> Verdict) -> Verdict {
@@ -428,6 +470,24 @@ impl TermPredicate {
                 }
                 verdict
             }
+        }
+    }
+
+    /// The comparison of a term's value the predicate is; `None` for any
+    /// other predicate, a conjunction included, whose members are asked one
+    /// by one.
+    pub(crate) fn comparison(&self) -> Option<Comparison<'_>> {
+        match self {
+            TermPredicate::Num(op, number) => Some(Comparison::Number(*op, number)),
+            TermPredicate::Temporal(op, constant) => Some(Comparison::Temporal(*op, constant)),
+            TermPredicate::IsLiteral
+            | TermPredicate::IsIri
+            | TermPredicate::IsBlank
+            | TermPredicate::Datatype(_)
+            | TermPredicate::Lang(_)
+            | TermPredicate::LangMatches(_)
+            | TermPredicate::Text(_)
+            | TermPredicate::All(_) => None,
         }
     }
 

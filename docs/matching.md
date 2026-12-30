@@ -2078,14 +2078,26 @@ is read, in the first way that applies
   gets the same one: a kind, a datatype, a language tag or a `langMatches`
   range for every term; a numeric comparison for every term that is no
   number (an IRI or a blank node fails it, and passes `!=`; a literal of
-  no numeric datatype fails it, and is undecided under `!=`); a string test
-  for every term it reads no text of (an IRI or a blank node outside
-  `STR()`, a literal that is no string and whose lexical form decodes).
-- **Its code, among a numeric section's valued terms.** A section's valued
-  part ascends by value, so the values a comparison passes are one run of
-  its codes, or two under `!=`, and those it leaves undecided (an integer
-  from 2^53 on against a double, say) are runs of their own. The runs'
-  ends are found by binary searches of the section's value column
+  no numeric datatype fails it, and is undecided under `!=`); a comparison
+  with a date or a dateTime in the same way for every term that is no
+  literal of the constant's datatype (an `xsd:dateTimeStamp` is undecided
+  against a dateTime), and, of the literals that are, for every value with a
+  timezone where the constant has none, or without one where it has one, for
+  every value where the constant is out of the columns' range, and for every
+  allowed form with a timezone that the columns do not hold (all undecided);
+  a string test for every term it reads no text of (an IRI or a blank node
+  outside `STR()`, a literal that is no string and whose lexical form
+  decodes).
+- **Its code, among the valued terms of a section a comparison's constant is
+  compared with.** These are the numeric sections for a number, and for a
+  date or a dateTime the section of its datatype whose values have a
+  timezone where the constant has one and none where it has none. A
+  section's valued part ascends by value (a date with a timezone by its
+  first moment), so the values a comparison passes are one run of its codes,
+  or two under `!=`, and those it leaves undecided (an integer from 2^53 on
+  against a double, say, or the microseconds either side of a dateTime
+  constant that is between two) are runs of their own. The runs' ends are
+  found by binary searches of the section's values in its columns
   ([file-format.md §5.3](file-format.md#53-the-value-columns)), a few
   values read however many candidates the section holds, and a candidate
   takes the verdict of the run its code is in. Where the verdicts do not
@@ -2099,32 +2111,34 @@ is read, in the first way that applies
   dictionary records its IRIs bracketed (`bracketed_iris`,
   [file-format.md §3](file-format.md#3-the-store-root-vortex-rdfstorev2)).
 
-Every other candidate's spelling is read and evaluated, each once: a
-numeric section's tail (a lexical form with no value in the column), the
-dates or the dateTimes under a comparison with a constant of their
-datatype, and the terms a string test reads the text of. No verdict is
-memoized. A conjunction (`TermPredicate::All`, built from predicates, never
-parsed) is one predicate: false when a member is, else undecided when a
-member is, else true. Its members cut a section's codes one by one, so a
-range such as `?x > 5 && ?x < 10` passes the one run of codes between its
-bounds, and a candidate a member fails by its section or its code is never
-read; any other is read once and evaluated member by member, stopping at the
-first that fails it.
+Every other candidate's spelling is read and evaluated, each once: a numeric
+section's tail (a lexical form with no value in the column) under a numeric
+comparison, the tail of the dates or of the dateTimes without a timezone
+(which holds the forms the datatype does not allow) under a comparison with a
+constant of their datatype, and the terms a string test reads the text of. No
+verdict is memoized. A conjunction (`TermPredicate::All`, built from
+predicates, never parsed) is one predicate: false when a member is, else
+undecided when a member is, else true. Its members cut a section's codes one
+by one, so a range such as `?x > 5 && ?x < 10` passes the one run of codes
+between its bounds, and a candidate a member fails by its section or its code
+is never read; any other is read once and evaluated member by member, stopping
+at the first that fails it.
 
-`filter_ranges(&TermPredicate)` answers the same question for every code
-of the dictionary at once, with no candidate and no term read but the few
-a prefix's bounds are searched among
-([`FilterRanges`](../core/src/store/layouts/dictionary/verdicts.rs#L364)): the
+`filter_ranges(&TermPredicate)` answers the same question for every code of
+the dictionary at once, with no candidate and no term read but the few a
+prefix's bounds are searched among
+([`FilterRanges`](../core/src/store/layouts/dictionary/verdicts.rs#L362)): the
 code ranges whose terms pass and the ranges left undecided, each list
 ascending with a code between any two of its ranges, and every other code
 failing. The passed ranges are the runs above with a true verdict: whole
-sections, a comparison's run in each numeric section, a prefix's IRIs. The
-undecided ones are the codes `filter_codes` reads a term or a value for,
-and those it leaves to the engine. An engine keeps its rows by the passed
-ranges (`Keep::ranges`,
-[§15.1](#151-keep--a-code-set-or-range-per-column)) and asks
-`filter_codes` only about the codes its rows hold in the undecided ranges.
-A file-backed dictionary reads, of a value column, only the leaves where a
+sections, a numeric comparison's run in each numeric section, a date
+comparison's in its one section (so a window of dates,
+`?x >= from && ?x < to`, is one code range), a prefix's IRIs. The undecided
+ones are the codes `filter_codes` reads a term or a value for, and those it
+leaves to the engine. An engine keeps its rows by the passed ranges
+(`Keep::ranges`, [§15.1](#151-keep--a-code-set-or-range-per-column)) and asks
+`filter_codes` only about the codes its rows hold in the undecided ranges. A
+file-backed dictionary reads, of a value column, only the leaves where a
 comparison's runs end, kept decoded in a cache of their own
 ([file-format.md §5.4](file-format.md#54-how-it-is-stored)).
 

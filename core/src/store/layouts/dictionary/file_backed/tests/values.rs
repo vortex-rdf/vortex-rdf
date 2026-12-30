@@ -11,17 +11,22 @@ use crate::common::vocab::XSD;
 use crate::io::read::available_parallelism;
 use crate::observe::{Event, Recorder};
 use crate::store::layouts::dictionary::order::testing::{
-    dates, datetimes, day, in_order, zoned_days,
+    DATE_CELLS, dates, datetimes, day, in_order, zoned_days,
 };
 use crate::store::layouts::dictionary::order::{OrderedBy, TermKey, TermValue, ValueColumn};
 use crate::store::layouts::dictionary::predicates::PartVerdict;
-use crate::store::layouts::dictionary::predicates::testing::{all, p, predicates};
+use crate::store::layouts::dictionary::predicates::testing::{
+    all, p, predicates, temporal_comparisons,
+};
 use crate::store::layouts::dictionary::values::ValueBuffer;
 use crate::store::layouts::dictionary::values::by_code::tests::{
     date_rows, datetime_rows, datetimes_after_integers, rows_of,
 };
 use crate::store::layouts::dictionary::verdicts::VerdictReads as _;
-use crate::store::layouts::dictionary::verdicts::tests::{bracketed_terms, every_kind_of_term};
+use crate::store::layouts::dictionary::verdicts::tests::{
+    assert_answers_as_spelled, bracketed_terms, date_windows, every_kind_of_term, ranges_by_hand,
+    temporal_terms,
+};
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::test_hooks::CodeBase;
 
@@ -213,6 +218,61 @@ async fn a_numeric_comparison_reads_a_value_leaf_where_a_range_ends() {
     }
     assert_eq!(rec.take_count(&Event::TermDecompressed), 0);
     assert_eq!(fbd.debug_windows_requested(), 0, "a term window asked for");
+}
+
+/// Over the file as in memory, a date comparison's code ranges hold the codes
+/// whose spellings answer so.
+#[tokio::test]
+async fn a_date_comparisons_ranges_are_those_of_its_spellings() {
+    let terms = in_order(temporal_terms());
+    let (native, _) = native_over(&terms, 64).await;
+    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+    let every: Vec<TermCode> = (0..terms.len() as TermCode).collect();
+    for predicate in temporal_comparisons() {
+        let found = fbd.filter_ranges(&predicate).await.unwrap();
+        let filtered = fbd.filter_codes(&predicate, &every).await.unwrap();
+        assert_answers_as_spelled(&predicate, &terms, &found, &filtered);
+    }
+    for (terms, cases) in ranges_by_hand() {
+        let (native, _) = native_over(&terms, 2).await;
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        for (predicate, want) in cases {
+            let found = fbd.filter_ranges(&predicate).await.unwrap();
+            assert_eq!(found, want, "{predicate}");
+        }
+    }
+}
+
+/// A window of dates is one code range, which reads the leaf of the
+/// section's first value, that of its last and one where the range ends, and
+/// no term. Over dates with a timezone a comparison reads the leaves of two
+/// columns.
+#[tokio::test]
+async fn a_date_window_is_one_code_range() {
+    let (terms, cases) = date_windows();
+    let (native, _) = native_over(&terms, 256).await;
+    for (predicate, want) in cases {
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        let mut rec = Recorder::start();
+        let found = fbd.filter_ranges(&predicate).await.unwrap();
+        assert_eq!(found, want, "{predicate}");
+        let read = fbd.debug_value_leaves_read();
+        assert!(read <= 4, "{predicate}: {read} value leaves read");
+        assert_eq!(rec.take_count(&Event::TermDecompressed), 0, "{predicate}");
+        assert_eq!(fbd.debug_windows_requested(), 0, "{predicate}");
+    }
+
+    let terms = zoned_days(3_000);
+    let (native, _) = native_over(&terms, 256).await;
+    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+    let constant = format!("{}Z", day(500));
+    let found = fbd.filter_ranges(&p("date_ge", &constant)).await.unwrap();
+    // Before it start the 500 days before it, each in three timezones, and
+    // its own at `+14:00`.
+    assert_eq!(found.passed, vec![1_501..3_000]);
+    assert!(found.undecided.is_empty());
+    let read = fbd.debug_value_leaves_read();
+    assert!(read <= 8, "{read} value leaves read");
 }
 
 /// A needle with a value is searched by it on the file as in memory: the
@@ -614,9 +674,9 @@ async fn zoned_dates_cut_in_other_leaves_are_searched_alike() {
     assert_eq!(fbd.encode_many(&present).await.unwrap(), codes);
 }
 
-/// The file of [`dates`] in one window, its `tz_offset` column null at the
-/// row of code 5, a valued date with a timezone.
-async fn dates_missing_an_offset() -> NativeStoreFile {
+/// The file of [`dates`] in one window, its column `missing`, `date` or
+/// `tz_offset`, null at the row of code 5, a valued date with a timezone.
+async fn dates_missing(missing: ValueColumn) -> NativeStoreFile {
     use crate::io::container::{
         BufferedComponentSource, NativeComponentWrite, dict_child_strategy,
     };
@@ -637,18 +697,20 @@ async fn dates_missing_an_offset() -> NativeStoreFile {
     let names: Vec<&str> = chunk.names().iter().map(|name| name.as_ref()).collect();
     assert_eq!(names, ["_dict_term", "date", "tz_offset"]);
     let mut fields: Vec<ArrayRef> = chunk.iter_unmasked_fields().cloned().collect();
-    let offsets = [
-        None,
-        None,
-        None,
-        None,
-        Some(-600i16),
-        None,
-        Some(-720),
-        Some(0),
-        None,
-    ];
-    fields[2] = PrimitiveArray::from_option_iter(offsets).into_array();
+    let mut cells = DATE_CELLS;
+    match missing {
+        ValueColumn::Date => {
+            cells[5].0 = None;
+            let days = cells.map(|(day, _)| day);
+            fields[1] = PrimitiveArray::from_option_iter(days).into_array();
+        }
+        ValueColumn::TzOffset => {
+            cells[5].1 = None;
+            let offsets = cells.map(|(_, tz_offset)| tz_offset);
+            fields[2] = PrimitiveArray::from_option_iter(offsets).into_array();
+        }
+        other => panic!("a date fills no {} column", other.name()),
+    }
     let chunk = StructArray::try_new(names.into(), fields, terms.len(), Validity::NonNullable);
     let write = NativeComponentWrite::new(
         resident.to_write().unwrap().descriptor.clone(),
@@ -660,48 +722,57 @@ async fn dates_missing_an_offset() -> NativeStoreFile {
     crate::tests::open_native_bytes(bytes)
 }
 
-/// A valued date with a timezone whose offset is null in the file is a
-/// `Deserialization` error where the offset is read: by code, by a lookup
-/// and by a search of the file, and as the file is loaded whole.
+/// A valued date with a timezone whose day or offset is null in the file is
+/// a `Deserialization` error where the cell is read: by code, by a lookup and
+/// by a search of the file, and as the file is loaded whole.
 #[tokio::test]
-async fn an_offset_missing_at_a_zoned_date_is_an_error() {
-    let native = dates_missing_an_offset().await;
-    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
-    let terms = dates();
-    let refused = |error: Option<VortexRdfError>| {
-        let error = error.expect("a null offset read as one");
-        assert!(
-            matches!(error, VortexRdfError::Deserialization(_)),
-            "{error}"
-        );
-        assert!(error.to_string().contains("tz_offset column"), "{error}");
-    };
-    refused(fbd.values_of_codes(ValueColumn::TzOffset, &[5]).await.err());
-    refused(fbd.values_of_range(ValueColumn::TzOffset, 0..9).await.err());
-    refused(fbd.encode(&terms[5]).await.err());
-    refused(fbd.lower_bound(&terms[6]).await.err());
-    let sections = fbd.sections();
-    let zoned = sections.section(1);
-    refused(fbd.value_of(&zoned, 5).await.err());
-    let search = fbd.first_not(&zoned, 4..8, |value| {
-        value.order_bits() < TermKey::of(&terms[6]).value().unwrap().order_bits()
-    });
-    refused(search.await.err());
-    // The days are whole, and so are the dates without a timezone.
-    let days = fbd.values_of_range(ValueColumn::Date, 0..9).await.unwrap();
-    assert_eq!(rows_of(&days), date_rows(ValueColumn::Date));
-    assert_eq!(fbd.encode(&terms[1]).await.unwrap(), Some(1));
+async fn a_cell_missing_at_a_zoned_date_is_an_error() {
+    for (missing, whole) in [
+        (ValueColumn::TzOffset, ValueColumn::Date),
+        (ValueColumn::Date, ValueColumn::TzOffset),
+    ] {
+        let native = dates_missing(missing).await;
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        let terms = dates();
+        let refused = |error: Option<VortexRdfError>| {
+            let error = error.expect("a null cell read as a value");
+            assert!(
+                matches!(error, VortexRdfError::Deserialization(_)),
+                "{error}"
+            );
+            let column = format!("{} column", missing.name());
+            assert!(error.to_string().contains(&column), "{error}");
+        };
+        refused(fbd.values_of_codes(missing, &[5]).await.err());
+        refused(fbd.values_of_range(missing, 0..9).await.err());
+        refused(fbd.encode(&terms[5]).await.err());
+        refused(fbd.lower_bound(&terms[6]).await.err());
+        let sections = fbd.sections();
+        let zoned = sections.section(1);
+        refused(fbd.value_of(&zoned, 5).await.err());
+        let search = fbd.first_not(&zoned, 4..8, |value| {
+            value.order_bits() < TermKey::of(&terms[6]).value().unwrap().order_bits()
+        });
+        refused(search.await.err());
+        // The other column is whole.
+        let cells = fbd.values_of_range(whole, 0..9).await.unwrap();
+        assert_eq!(rows_of(&cells), date_rows(whole));
 
-    let reader = native
-        .component_reader(crate::io::container::DICT_COMPONENT_NAME)
-        .unwrap()
-        .expect("a dictionary child");
-    let loaded = TermDictionary::from_child_reader(
-        reader,
-        native.dict_sections().clone(),
-        native.dict_bracketed_iris(),
-    );
-    refused(loaded.await.err());
+        let reader = native
+            .component_reader(crate::io::container::DICT_COMPONENT_NAME)
+            .unwrap()
+            .expect("a dictionary child");
+        let loaded = TermDictionary::from_child_reader(
+            reader,
+            native.dict_sections().clone(),
+            native.dict_bracketed_iris(),
+        );
+        refused(loaded.await.err());
+    }
+    // The dates without a timezone fill no offset.
+    let native = dates_missing(ValueColumn::TzOffset).await;
+    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+    assert_eq!(fbd.encode(&dates()[1]).await.unwrap(), Some(1));
 }
 
 /// The values of a list of codes, in any order and repeated, and of a range

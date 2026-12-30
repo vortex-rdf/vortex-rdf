@@ -125,6 +125,8 @@ const UNHELD: &[(TemporalType, &str, bool)] = &[
     (Date, "5881580-07-12", false),
     (Date, "-5877641-06-22", false),
     (Date, "100000000000000000000-02-29", false),
+    (Date, "-5877641-06-22Z", true),
+    (Date, "5881580-07-12+14:00", true),
 ];
 
 /// Forms the datatype does not allow.
@@ -400,5 +402,125 @@ fn a_term_with_no_moment_answers_as_stated() {
         assert_eq!(answers(ty, constant, &literal(ty, held)), "UUUUUU");
         assert_eq!(answers(ty, constant, &literal(ty, constant)), "UUUUUU");
         assert_eq!(answers(ty, constant, &literal(ty, "yesterday")), "FFFFFU");
+    }
+}
+
+/// A constant's typed literal is read with its escapes decoded: it is the
+/// predicate its bare lexical form gives, whose canonical argument parses
+/// back to it.
+#[test]
+fn an_escaped_constant_is_its_decoded_form() {
+    let escaped = p("date_ge", &literal(Date, "2008\\u002D06-20"));
+    assert_eq!(escaped, p("date_ge", "2008-06-20"));
+    let (kind, arg) = escaped.canonical();
+    assert_eq!(arg, literal(Date, "2008-06-20"));
+    assert_eq!(p(kind, &arg), escaped);
+}
+
+/// The constant `lexical` of `ty`.
+fn constant(ty: TemporalType, lexical: &str) -> Temporal {
+    Temporal::parse(ty, lexical).expect("an allowed form")
+}
+
+/// The values of a column stand against a constant in the order they ascend
+/// in, whether the constant is one of them or between two, and at either end
+/// of the column.
+#[test]
+fn standings_ascend_with_the_values() {
+    let micros = |f: i64| [f - 2, f - 1, f, f + 1, f + 2].map(TermValue::Datetime);
+    let f = 1_213_920_000_123_456;
+    let last = [i64::MAX - 1, i64::MAX].map(TermValue::Datetime);
+    // The first moments of one day, from the easternmost timezone on, and
+    // the days beside it.
+    let zoned = [(14_049, 0), (14_050, 840), (14_050, 0), (14_050, -720)]
+        .map(|(day, tz_offset)| TermValue::ZonedDate { day, tz_offset });
+    let days = [i32::MIN, 14_049, 14_050, i32::MAX].map(TermValue::Date);
+    // Beside each constant, the verdicts of `<` and of `=` on each value.
+    for (ty, lexical, values, less, equal) in [
+        (
+            Datetime,
+            "2008-06-20T00:00:00.123456Z",
+            &micros(f)[..],
+            "TTFFF",
+            "FFTFF",
+        ),
+        (
+            Datetime,
+            "2008-06-20T00:00:00.1234567Z",
+            &micros(f)[..],
+            "TTUFF",
+            "FFUUF",
+        ),
+        (
+            Datetime,
+            "294247-01-10T04:00:54.7758079Z",
+            &last[..],
+            "TU",
+            "FU",
+        ),
+        (Date, "2008-06-20Z", &zoned[..], "TTFF", "FFTF"),
+        (Date, "2008-06-20", &days[..], "TTFF", "FFTF"),
+    ] {
+        let constant = constant(ty, lexical);
+        let standings: Vec<Standing> = values
+            .iter()
+            .map(|&value| constant.standing(value).expect("a value of the type"))
+            .collect();
+        assert!(
+            standings.windows(2).all(|s| s[0].rank() <= s[1].rank()),
+            "{lexical}: {standings:?}"
+        );
+        for (op, want) in [(NumOp::Lt, less), (NumOp::Eq, equal)] {
+            let got: String = standings
+                .iter()
+                .map(|standing| match standing.verdict(op) {
+                    Verdict::True => 'T',
+                    Verdict::False => 'F',
+                    Verdict::Unknown => 'U',
+                })
+                .collect();
+            assert_eq!(got, want, "{op:?} {lexical}");
+        }
+    }
+}
+
+/// A value of another type than the constant's has no standing, and no value
+/// has one against a constant out of the columns' range.
+#[test]
+fn a_value_stands_only_against_a_held_constant_of_its_type() {
+    let datetime = TermValue::Datetime(0);
+    let dates = [
+        TermValue::Date(0),
+        TermValue::ZonedDate {
+            day: 0,
+            tz_offset: 0,
+        },
+    ];
+    let others = [
+        TermValue::Boolean(true),
+        TermValue::Int(0),
+        TermValue::Number(0.0),
+        TermValue::TzOffset(0),
+    ];
+    let held = [constant(Date, "2008-06-20"), constant(Date, "2008-06-20Z")];
+    for (own, value) in held.iter().zip(dates) {
+        assert!(own.standing(value).is_some(), "{own:?}");
+        assert!(own.standing(datetime).is_none(), "{own:?}");
+        assert!(others.iter().all(|&other| own.standing(other).is_none()));
+    }
+    let instant = constant(Datetime, "2008-06-20T00:00:00Z");
+    assert!(instant.standing(datetime).is_some());
+    for value in dates.into_iter().chain(others) {
+        assert!(instant.standing(value).is_none(), "{value:?}");
+    }
+    for (ty, lexical) in [
+        (Date, "5881580-07-12"),
+        (Date, "5881580-07-12Z"),
+        (Datetime, "294248-01-01T00:00:00Z"),
+    ] {
+        let unheld = constant(ty, lexical);
+        for value in dates.into_iter().chain([datetime]) {
+            assert!(unheld.standing(value).is_none(), "{lexical}: {value:?}");
+        }
     }
 }
