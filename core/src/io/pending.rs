@@ -59,7 +59,9 @@ use crate::error::{Result, path_error};
 /// The temp file is removed on every way out that does not rename it: an
 /// error from `write`, a failed rename, a panic, or this value being dropped
 /// (including by the future that holds it being dropped, at any step of
-/// `create`).
+/// `create` or `write`). The rename is synchronous, in the poll that completes
+/// `write`: a caller that drops the write sooner, to cancel it, never finds
+/// the old file replaced.
 pub(crate) struct PendingStore {
     /// The path the caller named, for error messages.
     path: std::path::PathBuf,
@@ -214,12 +216,11 @@ impl PendingStore {
         Fut: std::future::Future<Output = Result<()>>,
     {
         let Self { path, sink, file } = self;
+        write(file).await?;
         match sink {
-            Sink::InPlace => write(file).await,
+            Sink::InPlace => Ok(()),
             Sink::Replace { target, tmp } => {
-                write(file).await?;
-                tokio::fs::rename(tmp.path(), &target)
-                    .await
+                std::fs::rename(tmp.path(), &target)
                     .map_err(|e| path_error("replace", &path, e))?;
                 // Renamed into place: there is no temp file left to remove.
                 tmp.persist();

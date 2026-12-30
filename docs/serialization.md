@@ -57,9 +57,9 @@ A builder hands these back in one of two shapes
 | Surface | Call | Pipeline | Produces |
 |---|---|---|---|
 | CLI | `vortex-rdf-cli serialize -i in.ttl -o out.vortex [--layout <default\|typed-object\|dictionary>] [--indexes secondary-by-copy] [--indexes secondary-by-reference] [-f <format>]` (`--layout` defaults to `dictionary`; [`SerializeArgs`](../cli/src/main.rs#L33)) | out-of-core | file |
-| Rust | [`io::quads_stream_to_vortex_file`](../core/src/io/write/file.rs#L99) / [`quads_stream_to_vortex_writer`](../core/src/io/write/file.rs#L40) | out-of-core | file / any `VortexWrite` |
+| Rust | [`io::quads_stream_to_vortex_file`](../core/src/io/write/file.rs#L100) / [`quads_stream_to_vortex_writer`](../core/src/io/write/file.rs#L40) | out-of-core | file / any `VortexWrite` |
 | Rust | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L68), or [`SortedStreamBuilder::build_vortex_array`](../core/src/store/builders/sorted_stream.rs#L78) / [`SortedInMemoryBuilder::build_vortex_array`](../core/src/store/builders/sorted_in_memory.rs#L33) then [`VortexRdfStore::from_built`](../core/src/store/construct.rs#L114) to name the builder | either | in-memory store |
-| Rust | [`VortexRdfStore::to_bytes`](../core/src/store/persist/serialize.rs#L120) | — (re-serializes a store; one opened from a file and left untouched copies the file) | bytes |
+| Rust | [`VortexRdfStore::to_bytes`](../core/src/store/persist/serialize.rs#L122) | — (re-serializes a store; one opened from a file and left untouched copies the file) | bytes |
 | Rust | [`VortexRdfStore::from_file_in_memory`](../core/src/store/persist/open/file.rs#L84) | — (reads a `.vortex` file whole, then adopts it in memory) | in-memory store |
 | Python | `serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])` ([`serialize_rdf`](../python/src/serialize.rs#L33)) | out-of-core | file |
 | Python | `VortexRdfStore(path, in_memory=True)` | — (calls `from_file_in_memory`) | in-memory store |
@@ -187,7 +187,7 @@ flowchart TD
 
 **String layouts.** The stream is drained into a `Vec<RawQuad>`, sorted, stripped
 of its adjacent repeats, and built into one struct of primary columns through
-[`build_struct_array`](../core/src/store/builders/mod.rs#L342); the requested
+[`build_struct_array`](../core/src/store/builders/mod.rs#L347); the requested
 index families are sorted over that same vector ([§8](#8-secondary-indexes-at-build-time)).
 
 **Dictionary layout.** Terms are interned as they arrive
@@ -416,13 +416,13 @@ size) pays nothing; one of 128² runs (about 17 billion quads) passes over its
 quads once more.
 
 **Phase 3 — emission.** Without indexes the merge is lazy
-([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L330)):
+([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L331)):
 every poll pulls up to a chunk's worth of quads off the heap and builds one
 struct, their ranks spelled as dictionary codes
 ([`build_code_chunk`](../core/src/store/layouts/dictionary/codec/mod.rs#L125)) or,
 under the string layouts, as their terms again, from the sorted terms or the
 block store
-([`build_struct_array`](../core/src/store/builders/mod.rs#L342)). With indexes a
+([`build_struct_array`](../core/src/store/builders/mod.rs#L347)). With indexes a
 first merge runs to completion
 ([`merge_feeding_indexes`](../core/src/store/builders/stream_indexes.rs#L165)):
 row ids are only known as the merge assigns them, and an index child is a
@@ -511,11 +511,15 @@ the store, so a directory a crash left behind says which output it belonged
 to; a build with no output path (an in-memory store, or
 [`quads_stream_to_vortex_writer`](../core/src/io/write/file.rs#L40) into a caller's
 writer), or one whose file name would make the directory's name longer than
-255 bytes, uses `.vortex-rdf.spill-<uuid>`. The parent directory is resolved in
-this order ([`TempRunsGuard::create`](../core/src/store/builders/spill.rs#L115)):
+255 bytes, uses `.vortex-rdf.spill-<uuid>`. The directory goes when the build
+ends, however it ends ([`RunsRemoval`](../core/src/store/builders/spill.rs#L155)):
+Vortex's file writer reads the runs on a task of its own, which a write that
+fails or is dropped can leave running for a moment, and the removal does not
+wait for it. The parent directory is resolved in
+this order ([`TempRunsGuard::create`](../core/src/store/builders/spill.rs#L116)):
 the `VORTEX_RDF_SPILL_DIR` environment variable, a caller-supplied base (a
 serialization to a file,
-[`quads_stream_to_vortex_file`](../core/src/io/write/file.rs#L99) and so the CLI
+[`quads_stream_to_vortex_file`](../core/src/io/write/file.rs#L100) and so the CLI
 and Python's `serialize_rdf`, passes the directory of its temp file: beside
 the file it writes or replaces, links followed, on the volume that takes the
 store), then the OS temp dir (a build with no output
@@ -524,7 +528,7 @@ fails reports the directory it failed in and suggests setting
 `VORTEX_RDF_SPILL_DIR` to a directory with more room (the volume or a quota is
 full) or to a writable directory (any other failure). A run a merge cannot
 open for want of file descriptors
-([`spill_open_error`](../core/src/store/builders/spill.rs#L57)) says that a
+([`spill_open_error`](../core/src/store/builders/spill.rs#L58)) says that a
 merge opens up to 128 runs at once and suggests raising the open-file limit
 (`ulimit -n`).
 
@@ -747,7 +751,7 @@ Opening a file whose index children record row ids of another width is
 refused with a deserialization error that says to rebuild the store
 ([file-format.md §6](file-format.md#6-the-index-children)).
 
-**In memory** ([`build_components`](../core/src/store/builders/mod.rs#L369)) each
+**In memory** ([`build_components`](../core/src/store/builders/mod.rs#L374)) each
 family is a permutation of the complete sorted dataset: sort the row ids by the
 family's comparator ([`CopyFamily::cmp_quads`](../core/src/store/indexes/copy.rs#L145),
 or the code tuple under Dictionary), then gather the columns through that
@@ -871,20 +875,22 @@ flowchart TD
 
 One driver feeds this, [`built_stream_to_vortex_writer`](../core/src/io/write.rs#L31):
 a builder's chunk stream (files; a file is written through a
-[`PendingStore`](../core/src/io/pending.rs#L63) beside its path and renamed
+[`PendingStore`](../core/src/io/pending.rs#L65) beside its path and renamed
 into place, so a failed write leaves no partial file and the previous store
 untouched, and on Unix a store that has the old file mapped keeps reading
 it), or a store's split parts as one chunk
 ([`into_stream`](../core/src/store/persist/serialize.rs#L27): `to_bytes`, the
 bindings' exchange bytes). On the wire the two are the same container.
 
-**Replacing a file.** [`PendingStore`](../core/src/io/pending.rs#L63) is the one
+**Replacing a file.** [`PendingStore`](../core/src/io/pending.rs#L65) is the one
 way a store reaches a path. `create` makes `<store>.write-<uuid>.tmp` beside
 the file it replaces *before* any input is read or any row gathered, so a
 path that cannot take a store (a missing directory, no permission to write
 there, a directory at the path, a store the process cannot write) is
-reported at once; then the build fills the temp file and `write` renames it over the old one. What the
-old file was set up as is kept:
+reported at once; then the build fills the temp file and `write` renames it
+over the old one, in the poll that completes it, so a write dropped before that,
+a cancelled build's say, leaves the old file as it was. What the old file was
+set up as is kept:
 a symbolic link at the path (or a chain of them) is followed and the file it
 ends at is replaced, so a `current -> versions/v3.vortex` setup keeps its
 link; the temp file for an existing store is created private (`0600` on Unix,
@@ -910,7 +916,8 @@ durable against power loss: nothing is `fsync`ed before the rename, so a power
 failure right after it can leave a short file on a filesystem that does not
 order a file's data before the rename. A process killed while it builds or
 writes (`SIGKILL`, a power failure) leaves its `<store>.write-<uuid>.tmp`
-beside the store, and nothing removes it later. And on
+beside the store, and its spill directory ([§6](#6-pipeline-b--sorted-out-of-core))
+if it had one, and nothing removes them later. And on
 Windows the rename is refused while a store has the old file mapped, so a
 write over a mapped path fails until that store is closed; on Unix the old
 inode stays alive for the mapping.
@@ -998,7 +1005,7 @@ copies the mapped bytes as they are: no row is read, no part built, no
 compression run, and the copy reads back as the file does, unknown children
 included. Any other store is written from its parts.
 
-[`to_serializable_parts`](../core/src/store/persist/serialize.rs#L86) decides what a view's
+[`to_serializable_parts`](../core/src/store/persist/serialize.rs#L88) decides what a view's
 parts are:
 
 | The view is… | Rows | Components | Dictionary | Predicate counts |

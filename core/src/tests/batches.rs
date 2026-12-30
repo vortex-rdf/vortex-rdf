@@ -555,10 +555,7 @@ async fn two_builds_at_once_write_what_one_writes() {
     assert!(batches >= 20, "{batches} batches");
     assert!(a == want, "the first build");
     assert!(b == want, "the second build");
-    let dirs = rec.picked(|e| match e {
-        Event::Spilled(dir) => Some(dir.clone()),
-        _ => None,
-    });
+    let dirs = spill_dirs(&rec);
     assert_eq!(dirs.len(), 2);
     assert_ne!(dirs[0], dirs[1]);
 }
@@ -593,11 +590,7 @@ fn two_builds_on_two_threads_write_what_one_writes() {
                         indexes.clone(),
                         sizes(2),
                     ));
-                    let dirs = rec.picked(|e| match e {
-                        Event::Spilled(dir) => Some(dir.clone()),
-                        _ => None,
-                    });
-                    (bytes, closed(&rec).len(), dirs)
+                    (bytes, closed(&rec).len(), spill_dirs(&rec))
                 })
             })
             .collect();

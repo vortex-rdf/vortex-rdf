@@ -396,16 +396,40 @@ async fn test_temp_file_is_a_sibling_and_gone_after_success() {
     assert_eq!(std::fs::read(&path).unwrap(), b"a store");
 }
 
+/// Polls `future` up to `steps` times and then drops it; whether it completed.
+/// Each poll starts one filesystem call and the sleep lets it finish, so every
+/// drop lands on a call that has been made and not yet seen by the future.
+async fn completes_within<T>(steps: usize, future: impl Future<Output = T>) -> bool {
+    let mut future = std::pin::pin!(future);
+    for _ in 0..steps {
+        if futures::poll!(future.as_mut()).is_ready() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    false
+}
+
+/// What `dir` holds besides `path`, once that is nothing or a second has
+/// passed: a filesystem call a dropped future had made may still be running.
+/// The wait does not await, so no task a dropped future spawned runs meanwhile.
+fn leftovers(dir: &Path, path: &Path) -> Vec<PathBuf> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        let mut left = entries(dir);
+        left.retain(|entry| entry != path);
+        if left.is_empty() || std::time::Instant::now() >= deadline {
+            return left;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// Dropping the creation of a pending store at any of its steps, up to the
-/// one that completes it, leaves no temp file behind. Each poll starts one
-/// filesystem call and the sleep lets it finish, so every drop lands on a
-/// call that has been made and not yet seen by the future; the check then
-/// waits up to a second for the directory to hold only the store.
+/// one that completes it, leaves no temp file behind.
 #[tokio::test]
 async fn test_dropping_the_creation_at_any_step_leaves_no_temp_file() {
     use crate::io::pending::PendingStore;
-    use std::task::Poll;
-    use std::time::{Duration, Instant};
 
     for existing in [false, true] {
         for steps in 1..=12 {
@@ -414,33 +438,12 @@ async fn test_dropping_the_creation_at_any_step_leaves_no_temp_file() {
             if existing {
                 std::fs::write(&path, b"the previous store").unwrap();
             }
-            let mut create = Box::pin(PendingStore::create(&path));
-            let mut completed = false;
-            for _ in 0..steps {
-                match futures::poll!(create.as_mut()) {
-                    Poll::Ready(_) => {
-                        completed = true;
-                        break;
-                    }
-                    Poll::Pending => std::thread::sleep(Duration::from_millis(10)),
-                }
-            }
-            drop(create);
+            let completed = completes_within(steps, PendingStore::create(&path)).await;
 
-            let deadline = Instant::now() + Duration::from_secs(1);
-            let leftovers = loop {
-                let leftovers: Vec<PathBuf> = entries(dir.path())
-                    .into_iter()
-                    .filter(|entry| entry != &path)
-                    .collect();
-                if leftovers.is_empty() || Instant::now() >= deadline {
-                    break leftovers;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            };
+            let left = leftovers(dir.path(), &path);
             assert!(
-                leftovers.is_empty(),
-                "existing={existing}, dropped after {steps} steps: {leftovers:?}"
+                left.is_empty(),
+                "existing={existing}, dropped after {steps} steps: {left:?}"
             );
             // Every larger step count replays the completed creation.
             if completed {
@@ -448,6 +451,74 @@ async fn test_dropping_the_creation_at_any_step_leaves_no_temp_file() {
             }
         }
     }
+}
+
+/// Dropping the write at any of its steps, up to the one that completes it,
+/// keeps the previous store: a caller that gave the write up never finds the
+/// new one in its place.
+#[tokio::test]
+async fn test_dropping_the_write_at_any_step_keeps_the_previous_store() {
+    use vortex_io::VortexWrite as _;
+
+    for steps in 1.. {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.vortex");
+        std::fs::write(&path, b"the previous store").unwrap();
+        let write = write_store_atomically(&path, |mut writer| async move {
+            writer.write_all(b"a store".to_vec()).await?;
+            writer.flush().await?;
+            Ok(())
+        });
+        let completed = completes_within(steps, write).await;
+
+        let kept: &[u8] = match completed {
+            true => b"a store",
+            false => b"the previous store",
+        };
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            kept,
+            "dropped after {steps} steps"
+        );
+        if completed {
+            break;
+        }
+    }
+}
+
+/// Dropping a build, however far it got, leaves nothing beside the previous
+/// store: its spill directory goes at once, though the task that reads the
+/// runs, which Vortex's writer spawns, has not ended. Each build gets twice
+/// the time of the one before, so the last one dropped was past half way,
+/// writing its store.
+#[tokio::test]
+async fn test_dropping_a_build_leaves_only_the_previous_store() {
+    let mut spilled = false;
+    for wait in (0..).map(|doublings| std::time::Duration::from_millis(1 << doublings)) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.vortex");
+        std::fs::write(&path, b"the previous store").unwrap();
+        let build = crate::io::quads_stream_to_vortex_file(
+            quad_stream(modular_quads(60, 3, 5)),
+            &path,
+            LayoutStrategy::Dictionary,
+            vec![IndexType::SecondaryByCopy, IndexType::SecondaryByReference],
+        );
+        let rec = Recorder::start();
+        if tokio::time::timeout(wait, build).await.is_ok() {
+            break;
+        }
+
+        spilled |= !spill_dirs(&rec).is_empty();
+        let left = leftovers(dir.path(), &path);
+        assert!(left.is_empty(), "dropped after {wait:?}: {left:?}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"the previous store",
+            "dropped after {wait:?}"
+        );
+    }
+    assert!(spilled, "no build was dropped with its runs on disk");
 }
 
 // ─── Links and permissions (Unix) ──────────────────────────────────────

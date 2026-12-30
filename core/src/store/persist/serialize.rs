@@ -59,6 +59,8 @@ impl BuiltArray {
             dict: dict.map(crate::store::builders::BuiltDict::Resident),
             predicate_counts: predicate_stats.map(crate::store::builders::BuiltCounts::Resident),
             write_concurrency: None,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            runs: None,
         })
     }
 }

@@ -71,11 +71,12 @@ where
 /// renamed into place.
 ///
 /// The file is all-or-nothing. An input that fails partway (a parse error
-/// halfway through the stream) leaves no file at a fresh `path` and the
-/// previous store untouched at an existing one, and a store that has `path`
-/// memory-mapped keeps reading the file it mapped (the old file is replaced,
-/// never rewritten in place; on Windows the rename is refused while a store
-/// has the file mapped, so the write fails until that store is closed).
+/// halfway through the stream), or this future dropped before it completes,
+/// leaves no file at a fresh `path` and the previous store untouched at an
+/// existing one, and a store that has `path` memory-mapped keeps reading the
+/// file it mapped (the old file is replaced, never rewritten in place; on
+/// Windows the rename is refused while a store has the file mapped, so the
+/// write fails until that store is closed).
 ///
 /// A path that cannot take a store (a missing directory, no permission to
 /// write there, a directory at `path`) is reported before any input is read.

@@ -35,6 +35,10 @@ pub(crate) async fn built_stream_to_vortex_writer<W>(
 where
     W: VortexWrite + Unpin + Send,
 {
+    // Declared first, so dropped after all that reads the runs, however the
+    // write ends.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _runs = built.runs;
     let concurrency = built.write_concurrency;
     let mut components = (built.components.into_iter())
         .map(|child| child.into_write(concurrency))

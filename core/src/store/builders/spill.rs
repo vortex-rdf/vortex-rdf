@@ -1,11 +1,12 @@
 //! Temp-file spill machinery behind the out-of-core builder: the per-build
-//! run directory ([`TempRunsGuard`]), where it is placed, and the error a
-//! failed spill reports. The runs written into it, term-id quad runs and
-//! index-entry runs, are [`runs`](super::runs).
+//! run directory ([`TempRunsGuard`]), where it is placed, when it is removed
+//! ([`RunsRemoval`]), and the error a failed spill reports. The runs written
+//! into it, term-id quad runs and index-entry runs, are [`runs`](super::runs).
 
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::DEFAULT_FAN_IN;
 use crate::error::{Result, VortexRdfError};
@@ -132,11 +133,36 @@ impl TempRunsGuard {
     pub(crate) fn path(&self) -> &Path {
         &self.dir
     }
+
+    /// Delete the directory and the runs in it, as far as they can be.
+    fn remove(&self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 impl Drop for TempRunsGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.remove();
+    }
+}
+
+/// Deletes a build's run directory when dropped, whoever still holds the
+/// directory's guard. Vortex's file writer reads the runs on a task it spawns,
+/// which a write that fails or is dropped stops only at the task's next
+/// await: the directory would outlive the write, and stay for good if the
+/// process ended first. A run the task writes or keeps open meanwhile goes
+/// with the guard, once the task lets go of it.
+pub(crate) struct RunsRemoval(Arc<TempRunsGuard>);
+
+impl RunsRemoval {
+    pub(crate) fn of(runs: &Arc<TempRunsGuard>) -> Self {
+        Self(Arc::clone(runs))
+    }
+}
+
+impl Drop for RunsRemoval {
+    fn drop(&mut self) {
+        self.0.remove();
     }
 }
 
