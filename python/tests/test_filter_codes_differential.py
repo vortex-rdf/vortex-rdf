@@ -345,6 +345,9 @@ HELD = {
         "2008-06-20T00:00:00.123456Z", "2008-06-20T00:00:00.123457Z",
     ],
 }
+#: Held values that `DATATYPED` puts in the corpus, listed apart from `HELD`
+#: so the corpus holds each once.
+HELD_IN_DATATYPED = {("dateTime", False): ["2008-05-03T00:00:00"]}
 #: A form each datatype does not allow.
 ILL_FORMED = {"date": "2008-06-31", "dateTime": "yesterday"}
 #: A dateTime finer than a microsecond, which the columns do not hold.
@@ -630,17 +633,18 @@ def test_date_kinds_agree_with_oxigraph(corpus, kind, arg, zoned):
     have a timezone or neither has one (bar the microseconds either side of a
     constant between two), and undecided where only one has. A form the
     datatype does not allow and a string fail, but are undecided under `!=`.
-    A `dateTimeStamp` is undecided against a dateTime."""
+    A `dateTimeStamp` and a dateTime finer than a microsecond are undecided
+    against a dateTime."""
     passed, undecided = compare(corpus, kind, arg)
     datatype = "date" if kind in DATE_OPS else "dateTime"
 
     def code_of(lexical: str) -> int:
         return corpus.spellings.index(literal(lexical, datatype=XSD + datatype))
 
-    for lexical in HELD[datatype, zoned]:
+    for lexical in HELD[datatype, zoned] + HELD_IN_DATATYPED.get((datatype, zoned), []):
         beside = arg == UNHELD and kind in BESIDE_UNHELD.get(lexical, ())
         assert (code_of(lexical) in undecided) == beside, f"{kind} {arg!r}: on {lexical}"
-    for lexical in HELD[datatype, not zoned]:
+    for lexical in HELD[datatype, not zoned] + HELD_IN_DATATYPED.get((datatype, not zoned), []):
         assert code_of(lexical) in undecided, f"{kind} {arg!r}: decided {lexical}"
     for code in (code_of(ILL_FORMED[datatype]), corpus.spellings.index('"abc"')):
         spelling = corpus.spellings[code]
@@ -648,6 +652,7 @@ def test_date_kinds_agree_with_oxigraph(corpus, kind, arg, zoned):
         assert (code in undecided) == kind.endswith("_ne"), f"{kind} {arg!r}: on {spelling}"
     if datatype == "dateTime":
         assert corpus.spellings.index(STAMP) in undecided, f"{kind} {arg!r}: decided {STAMP}"
+        assert code_of(UNHELD) in undecided, f"{kind} {arg!r}: decided {UNHELD}"
 
 
 # --- Regex over the corpus ----------------------------------------------------------
@@ -1016,5 +1021,8 @@ def test_bsbm_10k_literals_agree_with_the_engines():
     for kind, datatype in [("date_ge", "date"), ("datetime_gt", "dateTime")]:
         own = [spelling for spelling in spellings if spelling.endswith(f"^^<{XSD}{datatype}>")]
         assert own, f"the sample holds no xsd:{datatype}"
-        passed, _ = compare(sample, kind, own[len(own) // 2])
-        assert passed, f"{kind} {own[len(own) // 2]} passes nothing"
+        constant = own[len(own) // 2]
+        itself = codes[spellings.index(constant)]
+        passed, undecided = compare(sample, kind, constant)
+        assert (itself in passed) == (kind == "date_ge"), f"{kind} {constant}: on itself"
+        assert itself not in undecided, f"{kind} {constant}: undecided on itself"

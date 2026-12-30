@@ -446,7 +446,7 @@ async fn equal_instants_keep_separate_codes() {
 /// literals with a timezone for an allowed form that has one, and the other
 /// for any other term.
 #[test]
-fn an_unheld_datetime_is_in_its_tail() {
+fn an_unheld_form_is_in_its_tail() {
     use crate::store::layouts::dictionary::predicates::testing::temporal_edges;
 
     // Beside each datatype, the fewest zoned forms with no value the terms

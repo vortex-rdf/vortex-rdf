@@ -272,7 +272,10 @@ async fn a_date_window_is_one_code_range() {
     assert_eq!(found.passed, vec![1_501..3_000]);
     assert!(found.undecided.is_empty());
     let read = fbd.debug_value_leaves_read();
-    assert!(read <= 8, "{read} value leaves read");
+    assert_eq!(
+        read, 6,
+        "{read} value leaves read, not three of each column"
+    );
 }
 
 /// A needle with a value is searched by it on the file as in memory: the
