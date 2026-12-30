@@ -391,7 +391,7 @@ the dtype alone decides the layout ([§4](#4-the-quad-table)).
 ### 5.1 The order
 
 A term's place is a key read off its spelling alone
-([`TermKey`](../core/src/store/layouts/dictionary/order/key.rs#L172)): its
+([`TermKey`](../core/src/store/layouts/dictionary/order/key.rs#L173)): its
 class, its section, whether it has a value, the value, and the spelling.
 Both builds and every lookup compute the same key, so the terms and the type
 section map are all a reader needs to find a term again.
@@ -410,7 +410,7 @@ section map are all a reader needs to find a term again.
 | `blank` | blank nodes (`_:`) | one | its label |
 | `foreign` | any other spelling, which no build of this crate writes | one | nothing |
 
-The classes come in this order ([`TermClass`](../core/src/store/layouts/dictionary/order/key.rs#L24)),
+The classes come in this order ([`TermClass`](../core/src/store/layouts/dictionary/order/key.rs#L25)),
 and the sections of one class in the byte order of their labels: the language
 tag, or the datatype's IRI. A section is its **valued part**, then its
 **tail**:
@@ -582,7 +582,7 @@ Windows whose bounds are not in the dictionary's order fail the open.
   and comparing it by its key: first its search samples, every 512th term,
   each held decoded once a search has decompressed it while the window's room
   of 128 bytes a sample lasts
-  ([`SearchSamples`](../core/src/store/layouts/dictionary/window_search.rs#L160)),
+  ([`SearchSamples`](../core/src/store/layouts/dictionary/window_search.rs#L231)),
   then the run of at most 511 terms between two. With the samples held, a
   lookup decompresses nine terms at most, where a bisection of a whole
   65,536-term window takes sixteen, and a cold one no more than that

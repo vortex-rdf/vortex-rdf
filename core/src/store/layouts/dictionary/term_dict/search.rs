@@ -1,7 +1,7 @@
 //! The searches both dictionary forms make: a lookup's needle in the
 //! dictionary's order ([`Needle`]), what the terms spelled with a prefix
 //! are in it ([`PrefixRange`]), the bisections and gallops over sorted
-//! positions ([`lower_bound_by`], [`gallop_lower_bound_by`], [`search_by`]),
+//! positions ([`lower_bound_by`], [`lower_bound_from`], [`search_by`]),
 //! and the spelling a failed exact lookup retries with
 //! ([`tolerant_fallback`]).
 
@@ -10,9 +10,9 @@ use std::ops::Range;
 
 use crate::common::terms::canonical_spelling;
 use crate::error::{Result, VortexRdfError};
-use crate::store::array::trusted_str;
 use crate::store::schema::TermCode;
 
+use super::super::order::key::{PartOrder, spelled_text};
 use super::super::order::{TermClass, TermKey, TypeSectionMap};
 
 /// A lookup's needle: a spelling's place in the dictionary's order. The
@@ -43,16 +43,107 @@ impl<'a> Needle<'a> {
         sections.part_of(&self.key)
     }
 
-    /// `term`, a term among the needle's [`codes`](Self::codes), against
-    /// the needle. Terms are read as UTF-8 unchecked, as every read of a
-    /// dictionary's terms.
-    pub(in super::super) fn cmp(&self, term: &[u8]) -> Ordering {
-        if self.key.valued() {
-            TermKey::of(trusted_str(term)).cmp(&self.key)
-        } else {
-            // A tail is in spelling order.
-            term.cmp(self.key.spelling().as_bytes())
+    /// How a term among the needle's [`codes`](Self::codes) compares with
+    /// the needle: what its searches hold, read once.
+    #[inline]
+    pub(in super::super) fn order(&self) -> PartOrder<'_> {
+        self.key.part_order()
+    }
+}
+
+/// What a batch's order reads of one needle, side by side so that a
+/// comparison of two reads nothing else.
+struct Placed<'n> {
+    /// The first code of the needle's part of its section.
+    part: TermCode,
+    /// The needle's part text ([`TermKey::part_text`]).
+    text: &'n [u8],
+    /// The needle's position in the batch.
+    at: usize,
+}
+
+/// The needles at `a` and `b` by their keys: what a batch's order falls to
+/// for two needles their part and their part text do not tell apart, kept
+/// out of its sort's line.
+#[cold]
+#[inline(never)]
+fn key_cmp(needles: &[Needle<'_>], a: usize, b: usize) -> Ordering {
+    needles[a].key.cmp(&needles[b].key)
+}
+
+/// The exact lookups of a batch, readied to run in the dictionary's order:
+/// each term's needle, the codes it is searched among
+/// ([`Needle::codes`]), and the batch's positions in the order the lookups
+/// run in.
+///
+/// The parts of the sections stand in the order by their first codes, and
+/// a part's needles by key, so the needles a dictionary has codes for run
+/// in the order of their keys. Two of one part are told apart by their
+/// part text ([`TermKey::part_text`]) wherever it differs, a comparison of
+/// bytes, and by their keys only when it ties. A needle with no code to be
+/// searched among stands where its part would start.
+pub(in super::super) struct Batch<'a> {
+    needles: Vec<Needle<'a>>,
+    codes: Vec<Range<TermCode>>,
+    order: Vec<usize>,
+}
+
+impl<'a> Batch<'a> {
+    /// The lookups of `terms` in a dictionary of `sections`. Terms of one
+    /// kind often come together, so `sections` is asked once for a run of
+    /// terms of one part of one section.
+    pub(in super::super) fn of(terms: &[&'a str], sections: &TypeSectionMap) -> Self {
+        let needles: Vec<Needle<'a>> = terms.iter().map(|term| Needle::of(term)).collect();
+        let mut codes: Vec<Range<TermCode>> = Vec::with_capacity(needles.len());
+        for (at, needle) in needles.iter().enumerate() {
+            let part = match at.checked_sub(1) {
+                Some(before) if needle.key.same_part(&needles[before].key) => codes[before].clone(),
+                _ => needle.codes(sections),
+            };
+            codes.push(part);
         }
+        let placed: Vec<Placed<'_>> = needles
+            .iter()
+            .zip(&codes)
+            .enumerate()
+            .map(|(at, (needle, codes))| Placed {
+                part: codes.start,
+                text: needle.key.part_text(),
+                at,
+            })
+            .collect();
+        // Sorted by reference: a comparison reads its two needles with no
+        // index to check, and a move is of one word.
+        let mut sorted: Vec<&Placed<'_>> = placed.iter().collect();
+        sorted.sort_unstable_by(|a, b| {
+            match a.part.cmp(&b.part).then_with(|| a.text.cmp(b.text)) {
+                Ordering::Equal => key_cmp(&needles, a.at, b.at),
+                unequal => unequal,
+            }
+        });
+        let order = sorted.iter().map(|placed| placed.at).collect();
+        Self {
+            needles,
+            codes,
+            order,
+        }
+    }
+
+    /// The needle of the term at `at` of the batch.
+    #[inline]
+    pub(in super::super) fn needle(&self, at: usize) -> &Needle<'a> {
+        &self.needles[at]
+    }
+
+    /// The codes the term at `at` is searched among.
+    #[inline]
+    pub(in super::super) fn codes(&self, at: usize) -> Range<TermCode> {
+        self.codes[at].clone()
+    }
+
+    /// The batch's positions, in the order their lookups run in.
+    pub(in super::super) fn order(&self) -> &[usize] {
+        &self.order
     }
 }
 
@@ -70,15 +161,7 @@ impl TextPrefix<'_> {
     /// The text `term`, of the prefix's section, sorts by: an IRI's between
     /// its brackets, a blank node's past its underscore, else the spelling.
     fn text_of<'t>(&self, term: &'t [u8]) -> &'t [u8] {
-        let inside = |term: &'t [u8]| term.get(1..).unwrap_or_default();
-        match self.class {
-            TermClass::Iri => {
-                let inside = inside(term);
-                inside.strip_suffix(b">").unwrap_or(inside)
-            }
-            TermClass::Blank => inside(term),
-            _ => term,
-        }
+        spelled_text(self.class, term).unwrap_or(term)
     }
 
     /// `term` against the first text with the prefix: `Less` for a text
@@ -237,7 +320,7 @@ pub(in super::super) fn lower_bound_by(
 
 /// Whether the lower bound of the next of `left` sorted needles, among the
 /// `len` positions past where the one before landed, is found in fewer
-/// probes galloped out from there ([`gallop_lower_bound_by`]) than by a
+/// probes galloped out from there ([`lower_bound_from`]) than by a
 /// bisection of `bisected` positions ([`lower_bound_by`]). Spread over the
 /// positions, the needles put the next about `len / left` in; a bound `d`
 /// positions in costs about `2 log2(d)` probes galloped, and a bisection
@@ -250,26 +333,37 @@ pub(in super::super) fn gallops(left: usize, len: usize, bisected: usize) -> boo
     len * len < left * left * bisected
 }
 
-/// [`lower_bound_by`] for a bound expected near `range.start`: the probes
-/// step out from there, doubling each time, until one fails, then bisect the
-/// last step, so a bound `d` positions in costs about `2 log2(d)` probes
-/// however long the range.
-pub(in super::super) fn gallop_lower_bound_by(
+/// [`lower_bound_by`], galloped when `gallop`, for a bound expected near
+/// `range.start`: the probes step out from there, doubling each time, until
+/// one fails, then bisect the last step, so a bound `d` positions in costs
+/// about `2 log2(d)` probes however long the range. One loop makes every
+/// probe of either search, so a comparison that is compiled in line is
+/// there once.
+#[inline]
+pub(in super::super) fn lower_bound_from(
     range: Range<usize>,
+    gallop: bool,
     mut is_below: impl FnMut(usize) -> bool,
 ) -> usize {
-    // Every position from `range.start` up to `lo` is below.
-    let (mut lo, end) = (range.start, range.end);
-    let mut step = 1;
-    while lo < end {
-        let probe = lo.saturating_add(step - 1).min(end - 1);
-        if !is_below(probe) {
-            return lower_bound_by(lo..probe, is_below);
+    // Every position before `lo` is below, and none from `hi` on.
+    let (mut lo, mut hi) = (range.start, range.end);
+    // How far the next probe steps out: nowhere once a probe has failed,
+    // when what is left is bisected.
+    let mut step = usize::from(gallop);
+    while lo < hi {
+        let probe = match step {
+            0 => lo + (hi - lo) / 2,
+            step => lo.saturating_add(step - 1).min(hi - 1),
+        };
+        if is_below(probe) {
+            lo = probe + 1;
+            step = step.saturating_mul(2);
+        } else {
+            hi = probe;
+            step = 0;
         }
-        lo = probe + 1;
-        step = step.saturating_mul(2);
     }
-    end
+    lo
 }
 
 /// The position of `range` where `cmp` is `Equal` (`Ok`), `cmp` being

@@ -11,8 +11,8 @@ mod search;
 
 pub(super) use self::candidates::{check_candidates, split_verdicts};
 pub(super) use self::search::{
-    Needle, PrefixRange, TextPrefix, closed_iri_range, gallop_lower_bound_by, gallops,
-    lower_bound_by, search_by, tolerant_fallback, underscore_range,
+    Batch, Needle, PrefixRange, TextPrefix, closed_iri_range, gallops, lower_bound_by,
+    lower_bound_from, search_by, tolerant_fallback, underscore_range,
 };
 
 use std::cmp::Ordering;
@@ -319,7 +319,12 @@ impl TermDictionary {
     /// ([`ColumnValues::equal_run`](super::values::ColumnValues::equal_run));
     /// no rank, where the needle would stand, when no term has the value.
     fn ranks_of(&self, needle: &Needle<'_>) -> Range<usize> {
-        let codes = needle.codes(&self.sections);
+        self.ranks_among(needle, needle.codes(&self.sections))
+    }
+
+    /// [`ranks_of`](Self::ranks_of) a needle whose part of its section is
+    /// `codes` ([`Needle::codes`]).
+    fn ranks_among(&self, needle: &Needle<'_>, codes: Range<TermCode>) -> Range<usize> {
         let ranks = self.code_space.ranks_of(codes.clone());
         let (Some(value), false) = (needle.key().value(), ranks.is_empty()) else {
             return ranks;
@@ -342,8 +347,8 @@ impl TermDictionary {
     /// ([`ranks_of`](Self::ranks_of)): its code (`Ok`), or that of the
     /// first term above it in the order (`Err`).
     fn search_needle(&self, needle: &Needle<'_>) -> std::result::Result<TermCode, TermCode> {
-        let ranks = self.ranks_of(needle);
-        self.search(ranks, |term| needle.cmp(term))
+        let (ranks, order) = (self.ranks_of(needle), needle.order());
+        self.search(ranks, |term| order.cmp(term))
             .map(|rank| self.code_at(rank))
             .map_err(|rank| self.code_at(rank))
     }
@@ -421,13 +426,11 @@ impl TermDictionary {
     /// the first malformed miss is the error, as the lookups one at a time
     /// report it.
     pub(crate) fn encode_many(&self, terms: &[&str]) -> Result<Vec<Option<TermCode>>> {
-        let needles: Vec<Needle<'_>> = terms.iter().map(|term| Needle::of(term)).collect();
-        let mut order: Vec<usize> = (0..terms.len()).collect();
-        order.sort_unstable_by(|&a, &b| needles[a].key().cmp(needles[b].key()));
+        let batch = Batch::of(terms, &self.sections);
         let mut codes = vec![None; terms.len()];
-        let ranks = |at: usize| self.ranks_of(&needles[at]);
-        let cmp = |at: usize, term: &[u8]| needles[at].cmp(term);
-        let inside = group_by_window(&self.terms, &order, ranks, cmp, |at, rank| {
+        let ranks = |at: usize| self.ranks_among(batch.needle(at), batch.codes(at));
+        let needle = |at: usize| batch.needle(at).order();
+        let inside = group_by_window(&self.terms, batch.order(), ranks, needle, |at, rank| {
             codes[at] = Some(self.code_at(rank));
         });
         let mut scratch = Vec::new();
@@ -437,7 +440,7 @@ impl TermDictionary {
                 .terms
                 .chunk(w)
                 .cursor_with(std::mem::take(&mut scratch));
-            find_many_inside(&mut cursor, &ats, cmp, |at, local| {
+            find_many_inside(&mut cursor, &ats, needle, |at, local| {
                 codes[at] = Some(self.code_at(start + local));
             });
             scratch = cursor.take_scratch();
