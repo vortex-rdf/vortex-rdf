@@ -18,12 +18,13 @@ import java.util.Objects;
  * {@code datetime_lt}, {@code datetime_le}, {@code datetime_gt}, {@code datetime_ge}, {@code datetime_eq},
  * {@code datetime_ne}, of an {@code xsd:date} or {@code xsd:dateTime} constant, an N-Triples literal of that datatype
  * or its bare lexical form. Two values that both have a timezone compare as instants, a date by its first moment, and
- * two that both have none in local time; where only one has a timezone, every operator is undecided. A dateTime
- * constant between two microseconds, as an engine's {@code NOW()} can be, leaves a term at either decided only where
- * both give one verdict. Ordering a literal of another datatype (a date against a dateTime included) or one whose
- * form its datatype does not allow fails, and so does {@code =}, while {@code !=} leaves both undecided; an
- * {@code xsd:dateTimeStamp} is undecided against a dateTime, and an IRI or a blank node passes {@code !=} and fails
- * the rest;
+ * two that both have none in local time; where only one has a timezone, every operator is undecided. A value the
+ * dictionary does not hold (a dateTime finer than a microsecond, a date or dateTime out of the stored range) is
+ * undecided, and a constant out of that range leaves every value undecided. A dateTime constant between two
+ * microseconds, as an engine's {@code NOW()} can be, leaves a term at either decided only where both give one verdict.
+ * Ordering a literal of another datatype (a date against a dateTime included) or one whose form its datatype does not
+ * allow fails, and so does {@code =}, while {@code !=} leaves both undecided; an {@code xsd:dateTimeStamp} is undecided
+ * against a dateTime, and an IRI or a blank node passes {@code !=} and fails the rest;
  * <li>the string kinds: {@code str_prefix}, of the prefix as it is; {@code contains}, {@code strstarts} and
  * {@code strends}, of the constant's strict N-Triples spelling; {@code regex}, of the pattern as written, with its
  * {@link #flags}. A pattern outside the subset a dictionary evaluates (Python's {@code filter_codes} lists it), and

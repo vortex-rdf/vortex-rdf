@@ -591,21 +591,19 @@ window, its leaf and its first and last term, beside the type section map.
 Windows whose bounds are not in the dictionary's order fail the open.
 
 - **term → code** (`encode_exact`, `lower_bound`, `prefix_range`): the type
-  section map gives the codes the term can be at: its section's valued part
-  or its tail, or no code where the dictionary has no such section, and then
-  no term is read. A term that has a value is first sought by it: the
-  windows' first and last terms give their values with no read, so the
-  terms of that value are read off them or lie in one window, where the
-  section's value column (a zoned date's two) is searched in the leaves of
-  that window's rows
+  section map gives the codes the term can be at: its section's valued part or
+  its tail, or no code where the dictionary has no such section, and then no
+  term is read. A term that has a value is first sought by it: the windows'
+  first and last terms give their values with no read, so the terms of that
+  value are read off them or lie in one window, where the section's value
+  column (a zoned date's two) is searched in the leaves of that window's rows
   (the value leaves, below), and only the terms of that value are
   decompressed, to tell their spellings apart. For any other term a binary
-  search over the window bounds picks
-  one window, which comes from the window cache (below) and is searched in
-  two steps, decompressing one term per step (FSST is not order-preserving)
-  and comparing it by its key: first its search samples, every 512th term,
-  each held decoded once a search has decompressed it while the window's room
-  of 128 bytes a sample lasts
+  search over the window bounds picks one window, which comes from the window
+  cache (below) and is searched in two steps, decompressing one term per step
+  (FSST is not order-preserving) and comparing it by its key: first its search
+  samples, every 512th term, each held decoded once a search has decompressed
+  it while the window's room of 128 bytes a sample lasts
   ([`SearchSamples`](../core/src/store/layouts/dictionary/window_search.rs#L231)),
   then the run of at most 511 terms between two. With the samples held, a
   lookup decompresses nine terms at most, where a bisection of a whole

@@ -1,15 +1,15 @@
-//! What a predicate decides over a dictionary's codes before a term is
-//! read, under either residency. A candidate's part of its type section
-//! decides it where every term of the part gets one verdict
+//! What a predicate decides over a dictionary's codes before a term is read,
+//! under either residency. A candidate's part of its type section decides it
+//! where every term of the part gets one verdict
 //! ([`TermPredicate::part_verdict`]); a comparison cuts a section's valued
 //! part in runs of codes, one verdict each, found by searches of the
 //! section's values ([`value_runs`]): a numeric one each numeric section, and
 //! one of dates or dateTimes the section of its constant's datatype whose
-//! values have a timezone as the constant does. A `STR()` prefix cuts the
-//! IRIs in three, found by a search of their terms ([`prefix_runs`]). Where a
-//! column's values stand in no such runs, a candidate's own value decides it
-//! ([`TermPredicate::value_verdict`]). Only a candidate none of these decides
-//! is left for its term to be read.
+//! values have a timezone where the constant has one and none where it has
+//! none. A `STR()` prefix cuts the IRIs in three, found by a search of their
+//! terms ([`prefix_runs`]). Where a column's values stand in no such runs, a
+//! candidate's own value decides it ([`TermPredicate::value_verdict`]). Only
+//! a candidate none of these decides is left for its term to be read.
 
 use std::ops::Range;
 

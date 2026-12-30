@@ -234,20 +234,24 @@ impl DictSnapshot {
     }
 
     /// `predicate` over the candidate `codes`, which must ascend strictly
-    /// inside the dictionary (else an `InvalidInput` error): `(passed,
-    /// undecided)`, both ascending subsets of `codes`. An undecided candidate
-    /// is for a full SPARQL engine to decide; one in neither fails the
-    /// predicate. A candidate is decided with no term read where its type
-    /// section decides it (a kind, a datatype, a language tag), where its
-    /// code does (a comparison of numbers, dates or dateTimes passes one
-    /// code range of a section, found by searching the section's values, and
-    /// a `STR()` prefix the one code range of its IRIs) and where its value
-    /// does (a decimal whose section holds long fractions, against a float
-    /// or a double). The others are read, each once: a section's terms of
-    /// no value, and the candidates of a predicate on a term's text. A
-    /// conjunction ([`TermPredicate::All`]) fails a candidate one member
-    /// fails by its section or its code, and evaluates all its members on
-    /// the one read of any other. Nothing is memoized.
+    /// inside the dictionary (else an `InvalidInput` error):
+    /// `(passed, undecided)`, both ascending subsets of `codes`. An undecided
+    /// candidate is for a full SPARQL engine to decide; one in neither fails
+    /// the predicate. A candidate is decided with no term read where its type
+    /// section, or its part of one, decides it (a kind, a datatype, a
+    /// language tag; as undecided, under a comparison with a date or a
+    /// dateTime, the values of the constant's datatype that have a timezone
+    /// where the constant has none or none where it has one, and the tail of
+    /// those with a timezone), where its code does (a comparison of numbers,
+    /// dates or dateTimes passes one code range of a section, found by
+    /// searching the section's values, and a `STR()` prefix the one code
+    /// range of its IRIs) and where its value does (a decimal whose section
+    /// holds long fractions, against a float or a double). The others are
+    /// read, each once: the tail of a numeric section, that of the dates and
+    /// of the dateTimes without a timezone, and the candidates of a predicate
+    /// on a term's text. A conjunction ([`TermPredicate::All`]) fails a
+    /// candidate one member fails by its section or its code, and evaluates
+    /// all its members on the one read of any other. Nothing is memoized.
     pub fn filter_codes(
         &self,
         predicate: &TermPredicate,
@@ -296,18 +300,17 @@ impl DictSnapshot {
     }
 
     /// The values `column` holds for a range of codes, which is what
-    /// [`values_of_codes`](Self::values_of_codes) gives for the range's
-    /// codes in ascending order: a row for every code of the range, null
-    /// or not. Inside one section's
-    /// [`valued`](crate::TypeSection::valued) codes every row of the
-    /// section's column is set and none descends, so a caller can search
-    /// them; terms of equal values are adjacent rows. The dates with a
-    /// timezone are the exception: their days are as written and may
-    /// descend, and what ascends is their first moments, `date * 1440 -
-    /// tz_offset` in minutes. A range that is
-    /// reversed, or that starts or ends outside the dictionary's codes, is
-    /// an [`InvalidInput`](crate::VortexRdfError::InvalidInput) error; an
-    /// empty range inside them, or at their end, has no row.
+    /// [`values_of_codes`](Self::values_of_codes) gives for the range's codes
+    /// in ascending order: a row for every code of the range, null or not.
+    /// Inside one section's [`valued`](crate::TypeSection::valued) codes
+    /// every row of the section's column is set and none descends, so a
+    /// caller can search them; terms of equal values are adjacent rows. The
+    /// dates with a timezone are the exception: their days are as written and
+    /// may descend, and what ascends is their first moments,
+    /// `date * 1440 - tz_offset` in minutes. A range that is reversed, or
+    /// that starts or ends outside the dictionary's codes, is an
+    /// [`InvalidInput`](crate::VortexRdfError::InvalidInput) error; an empty
+    /// range inside them, or at their end, has no row.
     pub fn values_of_range(
         &self,
         column: ValueColumn,
