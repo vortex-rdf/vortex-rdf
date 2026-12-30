@@ -130,7 +130,7 @@ class IteratorTest {
 			assertEquals(0, Native.openHandles());
 			List<String> all = store.iterateQuads(null, null, null, null).stream().map(VortexRdfStoreTest::key)
 					.collect(Collectors.toList());
-			assertEquals(VortexRdfStoreTest.inOracleOrder(new String[4]), all);
+			assertEquals(VortexRdfStoreTest.inBaseOrder(store, new String[4]), all);
 			assertEquals(0, Native.openHandles(), "a drained iterator frees its stream");
 		}
 	}
