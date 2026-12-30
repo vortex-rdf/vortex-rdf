@@ -1,7 +1,9 @@
 # Vortex-RDF for JavaScript
 [![npm](https://img.shields.io/npm/v/@vortex-rdf/vortex-rdf-store.svg)](https://www.npmjs.com/package/@vortex-rdf/vortex-rdf-store)
 
-JavaScript bindings for [Vortex-RDF](https://github.com/vortex-rdf/vortex-rdf), a columnar RDF store format built on Vortex: [`vortex-rdf-core`](https://crates.io/crates/vortex-rdf-core) compiled to WebAssembly, exposed through an RDF/JS-shaped API that builds stores from RDF text or quads, queries them with lazy zero-copy quads, and round-trips them through `.vortex` bytes. A store never changes once built.
+Build an immutable [Vortex-RDF](../README.md) store from RDF text,
+RDF/JS quads or `.vortex` bytes. Query it in Node.js or a browser using
+the same WebAssembly module.
 
 ## Install
 
@@ -9,7 +11,8 @@ JavaScript bindings for [Vortex-RDF](https://github.com/vortex-rdf/vortex-rdf), 
 npm install @vortex-rdf/vortex-rdf-store
 ```
 
-The package is ESM-only (no CommonJS `require`) and works identically in Node.js and browsers: the same `import` resolves to a Node entry point (reads the `.wasm` file off disk with `node:fs`) or a browser one (`fetch` via `import.meta.url`), and both await the wasm module's initialization.
+Use ES modules (`import`, not `require`). Node.js reads the `.wasm`
+file from disk. Browsers fetch it relative to the module URL.
 
 > **Bundler note:** both entry points use top-level `await`. Vite and Rollup
 > support this by default; webpack 5 needs
@@ -34,29 +37,28 @@ for await (const quad of store.match(null, 'http://ex/p', null, null)) {
 ```typescript
 import { VortexRdfStore } from '@vortex-rdf/vortex-rdf-store';
 import { Readable } from 'node:stream';
-import type { Quad, Stream } from '@rdfjs/types';
 
-// From RDF text. Formats: `ntriples`, `nquads`, `turtle`, `trig`, `n3`, `rdfxml`, `jsonld`
-// (plus the short aliases `nt`, `nq`, `ttl`, `rdf`, `xml`).
-const store = await VortexRdfStore.fromString(ttlData, 'turtle');
-
-// From RDF/JS quads: an array ...
-const quads: Quad[] = [...];
-const store = await VortexRdfStore.fromQuads(quads);
-
-// ... or any RDF/JS Stream<Quad>
-const quadStream: Stream<Quad> = Readable.from(quads, { objectMode: true });
-const store = await VortexRdfStore.fromQuads(quadStream);
-
-// From Vortex bytes (e.g., fetched from a server)
-const store = await VortexRdfStore.fromBytes(vortexBytes);
+const text = '<http://ex/s> <http://ex/p> "o" .';
+const store = await VortexRdfStore.fromString(text, 'turtle');
+const quads = store.getQuads(null, null, null, null);
+const fromArray = await VortexRdfStore.fromQuads(quads);
+const fromStream = await VortexRdfStore.fromQuads(Readable.from(quads));
+const fromBytes = await VortexRdfStore.fromBytes(await store.toBytes());
 ```
+
+`fromString` accepts `ntriples`, `nquads`, `turtle`, `trig`, `n3`, `rdfxml`
+and `jsonld`, plus `nt`, `nq`, `ttl`, `rdf` and `xml`.
+`fromQuads` accepts arrays or RDF/JS streams. A stream error rejects the promise.
 
 `layout()` and `indexes()` report what a store was built with, as the same kebab-case names `BuildOptions` takes (`store.layout()` is `'dictionary'`; `store.indexes()` is an array such as `['secondary-by-reference']`).
 
 ### Querying
 
-`match` implements the RDF/JS [`Source.match`](https://rdf.js.org/stream-spec/#source-interface) contract. It takes a `(subject, predicate, object, graph)` pattern — `null`/`undefined` or an RDF/JS `Variable` for a wildcard position, a bare string for a NamedNode IRI (in a pattern only, never inside a quad), a number for a term's code (see [Term codes](#term-codes-low-level)) — and returns **synchronously** an RDF/JS `Stream<Quad>`:
+`match(subject, predicate, object, graph)` immediately returns an RDF/JS
+[`Stream<Quad>`](https://rdf.js.org/stream-spec/#source-interface). Pass
+an RDF/JS term, a bare IRI string or a [term code](#term-codes-low-level)
+to match a value. Use `null`, `undefined` or an RDF/JS `Variable` as a
+wildcard. Bare IRIs work in patterns, not inside quads.
 
 ```javascript
 store.match(null, myPredicate, null, null)
@@ -72,9 +74,17 @@ for await (const quad of store.match(null, myPredicate, null, null)) {
 }
 ```
 
-The stream is incremental: it reads the match 8,192 rows at a time, in `getQuads`' order, and reads the next chunk only once the last one's quads are taken (by `data` events, `read()` or `for await`). It reads the store as it was when `match` was called, so a `free()` while the stream is consumed does not change the quads it yields. A read that fails later is the stream's `error` event; leaving a `for await` early releases the stream. `end` arrives once the quads are consumed, through `data` events, `read()` or `for await`, so a stream nobody reads never ends. A stream holds its match, the store as it was when `match` was called, until it is consumed, `destroy()`ed or garbage-collected; `destroy()` is a method of the returned stream object, though `@rdfjs/types`' `Stream` type does not declare it.
+The stream reads up to 8,192 rows at a time in `getQuads` order. It waits
+until you consume the current chunk before reading the next one. A failed
+read emits `error`. To receive `end`, consume the stream using `data`
+events, `read()` or `for await`.
 
-`getQuads` is the array-returning counterpart (synchronous — no read path performs I/O, so there is nothing to await), and `countQuads` answers from the match's row selection without materializing a quad:
+The stream retains its view even if you call `store.free()`. To release it
+early, leave the `for await` loop or call `destroy()` on the stream. The
+runtime supports `destroy()` but `@rdfjs/types` does not declare it.
+
+`getQuads` returns an array. `countQuads` counts matches without creating
+quad objects. Both calls are synchronous:
 
 ```javascript
 const quads = store.getQuads(null, myPredicate, null, null);
@@ -83,9 +93,11 @@ const n = store.countQuads(null, myPredicate, null, null);
 
 `match`, `getQuads` and `countQuads` take an optional fifth argument, `{ keep, offset, limit }`, that narrows the match inside the store before any quad is read: `store.getQuads(null, myPredicate, null, null, { limit: 10 })` reads the match's first ten quads. A window works on every layout; a `keep` selects rows by term code ([Term codes](#term-codes-low-level)).
 
-**Quads are lazy and zero-copy.** `match`/`getQuads` hand back quads backed by the store's columnar data. A term's string is decoded only when you read `.value`/`.termType`, and then interned, so iterating, counting, filtering, and `.equals` never materialize strings you don't use. Under the default `dictionary` layout, `.equals` between terms of the same store is an integer code compare (no decoding at all).
-
-The quads implement the RDF/JS `Quad`/`Term` interface (`.subject.value`, `.equals`, …) and interoperate with foreign RDF/JS terms via `.equals` in both directions. They are lazy views into the producing store, so — unlike a plain data object — don't `structuredClone` them or rely on enumerating own properties.
+The returned quads implement the RDF/JS `Quad` and `Term` interfaces.
+Dictionary stores decode terms on demand and cache their strings. For two
+terms from the same dictionary, `.equals` compares codes directly. You can
+also compare with terms from other RDF/JS libraries. Quads are views, not
+plain objects: don't use `structuredClone` or rely on enumerating properties.
 
 Test membership of a single quad with `has` (an exact four-component lookup) and read the quad count with `size`; both are synchronous, like `getQuads` and `countQuads`:
 
@@ -108,7 +120,10 @@ const turtle = await store.toRdf('turtle');   // any supported format name
 
 ## Term codes (low-level)
 
-Under the default `dictionary` layout, terms are stored as `u64` codes into a sorted term dictionary. Codes cross into JS as plain numbers, exact up to `Number.MAX_SAFE_INTEGER` (2^53 − 1): `decode` throws a `TypeError` for a value that is not a number and a `RangeError` for one that is no such integer, and a code past it throws rather than rounding. `termDict()` is the one door to code↔term translation: it returns an immutable `TermDict` handle, or `undefined` when the store's rows aren't code-addressable (a non-dictionary layout):
+In the default `dictionary` layout, each term has a `u64` code in a sorted
+dictionary. JavaScript represents codes as numbers and rejects values above
+`Number.MAX_SAFE_INTEGER` rather than rounding them. `termDict()` returns
+an immutable `TermDict` handle, or `undefined` for other layouts:
 
 ```javascript
 const dict = store.termDict();   // TermDict | undefined

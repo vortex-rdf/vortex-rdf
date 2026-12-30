@@ -49,7 +49,8 @@ impl Keep {
         }
     }
 
-    /// Whether `code` is admitted.
+    /// Test membership by binary search. Use [`Keep::set`] for unordered
+    /// inputs: unlike a store query, this lookup does not normalize the set.
     pub fn admits(&self, code: TermCode) -> bool {
         match self {
             Keep::Set(codes) => codes.as_slice().binary_search(&code).is_ok(),

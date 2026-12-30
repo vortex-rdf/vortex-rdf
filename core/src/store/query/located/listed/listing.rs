@@ -516,9 +516,7 @@ impl Listing {
         // order (a tree's), set as the bits of a bitmap over their span when
         // it holds under 64 rows per id, merged as the runs they come in
         // when they spread wider in two, or in up to four from 2,048 ids
-        // (two to four codes' ascending rows), and compared otherwise. A
-        // heap's k-way merge was slower on every shape measured, and a
-        // stable sort faster only on a few long runs.
+        // (two to four codes' ascending rows), and compared otherwise.
         sort_unique_ids(&mut ids);
         debug_assert!(ids.is_sorted_by(|a, b| a < b), "a row listed twice");
         Ok(ids)

@@ -426,10 +426,8 @@ impl ColumnZones {
 /// rows' bounds are) settle nothing. The store's one rule for `x = c` on exact bounds,
 /// a file's footer and zones and an in-memory column's statistics alike: it
 /// refutes where Vortex's own falsifier of `x = c` does, and proves where
-/// its satisfier does on a column without nulls. Read off the bounds
-/// directly, for a read asks it of a column and of every zone it touches on
-/// every call, where building and evaluating Vortex's proofs cost tens of
-/// µs a column, more than many reads' whole compare.
+/// its satisfier does on a column without nulls. Use the bounds directly
+/// to avoid building a proof for every zone touched by the read.
 pub(crate) fn eq_on_bounds(min: u64, max: u64, code: u64) -> Option<bool> {
     if min > max {
         None

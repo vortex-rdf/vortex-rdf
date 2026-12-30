@@ -96,17 +96,18 @@ impl NQuadLines {
 
 /// A quad holding its terms as owned N-Triples strings: the builders' input.
 ///
-/// The strings are the canonical spelling of their terms, as
-/// [`from_quad`](Self::from_quad), the parsers
-/// ([`parse_quads_from_reader`](crate::common::terms::parse_quads_from_reader))
-/// and [`canonical`](Self::canonical) render them: `xsd:string` typing
-/// dropped, escapes resolved, language tags lower-cased.
+/// **Build inputs must be in canonical form**: `xsd:string` typing dropped,
+/// escapes resolved, language tags lower-cased. Builders compare terms by
+/// their spelling without parsing them again, so another spelling of the same
+/// terms is a different quad. Which function gives that form depends on what
+/// you have:
 ///
-/// **Build inputs must come from one of those three.** Builders intern the
-/// spelling they are given and drop repeated quads by comparing it, without
-/// parsing a term again, so another spelling of the same terms is a different
-/// quad with its own dictionary entry. The fields are public for reading; to
-/// write a quad from strings, use [`canonical`](Self::canonical).
+/// - an RDF document:
+///   [`parse_quads_from_reader`](crate::common::terms::parse_quads_from_reader)
+/// - an oxrdf [`Quad`]: [`from_quad`](Self::from_quad)
+/// - four strings: [`canonical`](Self::canonical), which validates them
+///
+/// The fields are public for reading; filling them by hand skips this.
 ///
 /// The derived order compares `s`, `p`, `o` and `g` in turn, the store's
 /// `(s, p, o, g)` sort order, so the fields keep that declaration order.

@@ -1,15 +1,14 @@
 # Vortex-RDF for Java
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.vortex-rdf/vortex-rdf.svg)](https://central.sonatype.com/artifact/io.github.vortex-rdf/vortex-rdf)
 
-Java bindings for [Vortex-RDF](https://github.com/vortex-rdf/vortex-rdf), a columnar RDF store format built on Vortex. A store is opened memory-mapped from a `.vortex` file and queried in place, without loading the dataset into memory. The bindings are read-only: build `.vortex` files with the [CLI](../README.md) (`vortex-rdf-cli serialize`) or the Python and JavaScript bindings, then open and query them from Java.
-
-They are a thin layer over the Rust core, for any JVM program that wants to query a store: a JNI library (`libvortex_rdf_jni`, this crate) and the small `org.vortexrdf` API on top of it. They are not tied to a query engine; `vortex-qendpoint`, a separate repository, is one integration built on them: it serves a store through qEndpoint (RDF4J) in place of an HDT file.
-
-Requires Java 17 or later. The API is `org.vortexrdf.VortexRdfStore`, read by `Probe`s, with `TermDictionary` for term codes and `QuadIterator` and `CodeChunks` for streaming a match; every class is documented in its Javadoc.
+Query [Vortex-RDF](../README.md) files from Java 17 or later.
+The read-only `org.vortexrdf` API calls the Rust core through JNI.
+Build the file with the CLI, Python or JavaScript, then open it with
+`VortexRdfStore`. The default reader memory-maps the file.
 
 ## Install
 
-From 0.14.0 the bindings are on Maven Central as `io.github.vortex-rdf:vortex-rdf` (the Java package stays `org.vortexrdf`). With Maven:
+Add `io.github.vortex-rdf:vortex-rdf` from Maven Central. With Maven:
 
 ```xml
 <dependency>
@@ -25,7 +24,9 @@ With Gradle:
 implementation("io.github.vortex-rdf:vortex-rdf:0.16.0")
 ```
 
-The jar carries the native library for Linux on x86_64 and arm64 (glibc 2.28 or later), macOS on Intel and Apple Silicon, and Windows on x64, and loads the one for its platform with nothing to set. [Build](#build) says how the JVM finds the library, how to point it at another, and the flag Java 24 and later want.
+The published jar loads a bundled native library on Linux (x86_64 or arm64,
+glibc 2.28 or later), macOS (Intel or Apple Silicon) and Windows (x64).
+See [Build](#build) for library overrides and the Java 24+ native access flag.
 
 ## Build
 
@@ -38,13 +39,23 @@ cd java && mvn package -DskipTests              # target/vortex-rdf-X.Y.Z.jar, X
 
 The tests are skipped here because they read fixture stores built separately (see [Development](#development)).
 
-The JVM finds the native library, in this order: at the path in the system property `vortexrdf.library`; at the path in the environment variable `VORTEX_RDF_JNI_LIB`; as the copy the jar carries for its platform; or under the name `vortex_rdf_jni` on `java.library.path`. A blank property or variable counts as unset. A jar built from a checkout as above carries no library, so it takes one of the other three:
+The JVM looks for the native library in this order, skipping blank settings:
+
+1. The `vortexrdf.library` system property.
+2. The `VORTEX_RDF_JNI_LIB` environment variable.
+3. The bundled library for this platform.
+4. `vortex_rdf_jni` on `java.library.path`.
+
+The local build above does not bundle the library. To specify its path:
 
 ```bash
 java -Dvortexrdf.library=/path/to/libvortex_rdf_jni.so -cp vortex-rdf-X.Y.Z.jar:. MyApp
 ```
 
-The jar's copy is unpacked into a private directory under `java.io.tmpdir`, which must allow executing files: where it is mounted `noexec`, set `-Djava.io.tmpdir` to a directory that does, or point `vortexrdf.library` at the library. The directory is removed when the JVM exits; on Windows the DLL stays until the next JVM to start removes it, and a JVM killed before it exits leaves its directory behind.
+The bundled library runs from a private directory under `java.io.tmpdir`.
+If that location is mounted `noexec`, set `-Djava.io.tmpdir` to a directory
+that allows execution or specify `vortexrdf.library` directly. Normal JVM
+shutdown removes the directory. On Windows, the next JVM removes the DLL.
 
 On Java 24 and later, loading a native library is a restricted operation. Add `--enable-native-access=ALL-UNNAMED` on the class path, or `--enable-native-access=org.vortexrdf` (the jar's module name) on the module path, so the JVM does not print a warning.
 
@@ -65,7 +76,9 @@ try (VortexRdfStore store = VortexRdfStore.open(Paths.get("data.vortex"))) {   /
 
 ## Reading quads
 
-A pattern has four positions, `(s, p, o, g)`; a `null` position is free. Terms are N-Triples spellings (`<iri>`, `_:b0`, `"lit"@en`, `"3"^^<http://www.w3.org/2001/XMLSchema#integer>`); the graph of a quad in the default graph is the empty string `""`, which is also how a pattern selects it.
+Patterns use `(subject, predicate, object, graph)` order. Pass `null` to
+match any value or `""` to select the default graph. Use N-Triples strings
+such as `<iri>`, `_:b0`, `"lit"@en` or `"3"^^<http://www.w3.org/2001/XMLSchema#integer>`.
 
 ```java
 store.layout();                      // "dictionary" | "default" | "typed-object"
@@ -75,17 +88,24 @@ store.quads(s, p, o, g);             // List<String[]>, rows {s, p, o, g}
 store.iterateQuads(s, p, o, g);      // QuadIterator: the same rows, read a chunk at a time; close it when done
 ```
 
-They work on every layout, with identical results. `quads` is served from the term-code columns where the store has them and from the matched quads otherwise. Each row is its own `String[4]`, which the caller may change; terms cross from the native library in chunks of up to 65,536 rows, and the rows of a chunk that hold the same term share one `String`.
+All layouts return the same results. Each row is a separate `String[4]`
+that you can modify. The native library transfers up to 65,536 rows per
+chunk. Repeated terms in a chunk share a `String`.
 
 Failures are unchecked and typed by their cause:
 
-- A malformed argument raises `IllegalArgumentException`: a malformed term among them, whose message names its position (`pattern subject: …`). A term with an unpaired surrogate, which UTF-8 cannot spell, is in no store: it matches nothing, and `encode` answers `ABSENT` for it.
-- A file that cannot be opened or read raises `UncheckedIOException`, its cause the `IOException`.
-- A call the store cannot serve, such as a term code or a keep on a store without a term dictionary, raises `VortexException`, as does a file that is not a valid store.
+- `IllegalArgumentException`: invalid argument. For a malformed term, the
+  message names the position. Strings with unpaired surrogates cannot occur
+  in UTF-8 data: they match nothing and `encode` returns `ABSENT`.
+- `UncheckedIOException`: file open or read failure. The cause is an `IOException`.
+- `VortexException`: invalid store or unsupported operation, such as using
+  term codes or a keep without a dictionary.
 
 ## Probes
 
-Every read takes a `Probe`: the pattern, each position free, a term or a term code ([below](#term-codes-low-level)), and what to keep of its match. The pattern forms above are a probe of four terms. A probe is a value: each method answers a new one, so one probe can be shared and reused.
+A `Probe` combines a pattern with restrictions on the matching rows. Each
+position can be unbound, a term or a [term code](#term-codes-low-level).
+Probes are immutable, so you can share and reuse them.
 
 ```java
 import org.vortexrdf.Probe;
@@ -222,9 +242,13 @@ cancel.cancel();                                         // from any thread: the
 
 A store is safe to query from any number of threads. `close()` waits for the calls in progress, and later calls raise `IllegalStateException`. A file store is memory-mapped: what stays in RAM is the operating system's page cache plus a few MiB of rebuilt dictionary windows, and the file must not be modified while open (replace it by renaming a new file over it). `VortexRdfStore.open(path, true)` loads the whole store instead. Besides its result, a read holds one chunk of terms in transit: at most 16 MiB of them, or one row when that row's terms are larger.
 
-An iterator (`QuadIterator` or `CodeChunks`) holds a native stream of its match until it ends: drain it or close it, best with try-with-resources. An open iterator holds one chunk of the match, at most `batchRows` rows, besides the rows it has handed out. Closing the store ends its iterators: one that has not ended then raises `IllegalStateException`, and one that has ended answers no more rows. An iterator left unreachable without being closed is freed by a cleaner, when the garbage collector finds it. An iterator is not thread-safe; give each thread its own.
+Use a separate `QuadIterator` or `CodeChunks` per thread. Each holds up to
+`batchRows` rows. Drain it or use try-with-resources to release its native
+stream. Closing the store releases all its streams. Reading an unfinished
+iterator after that raises `IllegalStateException`.
 
-On Linux with glibc, the buffers a large read frees go back to the kernel and the next read faults them in again. To keep them, start the JVM with glibc's thresholds raised as the Python bindings raise them on import, all three: `GLIBC_TUNABLES=glibc.malloc.trim_threshold=67108864:glibc.malloc.top_pad=16777216:glibc.malloc.mmap_threshold=33554432`. Preloading jemalloc or mimalloc (`LD_PRELOAD`) also works. Either applies to the whole process, the JVM's own native memory included; [the main README](../README.md#memory-on-linux-with-glibc) gives what it gains and costs.
+On Linux, [glibc settings](../README.md#memory-on-linux-with-glibc)
+affect the entire JVM, not just the store.
 
 ## Development
 

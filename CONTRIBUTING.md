@@ -30,9 +30,9 @@ clone to match CI.
 
 The documents under `docs/` (and the READMEs) link into the source with
 `path#Lnn` anchors. `scripts/check-doc-anchors.sh` verifies every relative
-markdown link in `README.md`, `CONTRIBUTING.md`, `docs/*.md`, `js/README.md`,
-`python/README.md`, `js/bench/README.md`, `python/bench/README.md` and
-`encoded-search/README.md`: the
+markdown link in `README.md`, `CONTRIBUTING.md`, `docs/*.md`,
+`encoded-search/README.md` and the Java, JavaScript and Python READMEs
+(including their benchmark guides): the
 target file exists, an anchored line is within the file, and every line anchor
 names what it points at, which has to appear on the anchored lines: the link's
 label when it is a single backticked identifier, else the link's title, else the
@@ -66,9 +66,7 @@ GLIBC_TUNABLES=glibc.malloc.trim_threshold=67108864:glibc.malloc.top_pad=1677721
   cargo test --release -p vortex-rdf-core --lib calibration -- --ignored --nocapture
 ```
 
-On glibc's defaults, large reads fault their buffers in again and can run
-twice as slow, so times taken under two settings do not compare. The report
-states the setting it ran under.
+Use the same allocator settings for both runs. The report records them.
 
 `VORTEX_CALIBRATION_PRODUCTS` replaces the two sizes with its own, separated by
 commas (`VORTEX_CALIBRATION_PRODUCTS=2000` runs in seconds once built). For

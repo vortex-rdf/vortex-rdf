@@ -1,7 +1,9 @@
 # Vortex-RDF for Python
 [![PyPI](https://img.shields.io/pypi/v/vortex-rdf.svg)](https://pypi.org/project/vortex-rdf/)
 
-Python bindings for [Vortex-RDF](https://github.com/vortex-rdf/vortex-rdf), a columnar RDF store format built on Vortex. Stores are opened memory-mapped from `.vortex` files and queried in place, without loading the dataset into memory. The bindings are read-only, with no in-memory build: build `.vortex` files with `serialize_rdf` (file → file), then open and query them.
+Use `serialize_rdf` to convert RDF text to a [Vortex-RDF](../README.md)
+file. Open it with `VortexRdfStore` to query it without loading the whole
+dataset into memory. Open stores are read-only.
 
 A separate [`vortex-rdflib`](https://pypi.org/project/vortex-rdflib/) package builds an rdflib integration on these bindings; see its own documentation.
 
@@ -24,7 +26,20 @@ store.get_quads(p="<http://xmlns.com/foaf/0.1/name>")            # [(s, p, o, g)
 
 ## Reading quads
 
-Every read takes a pattern as the keyword arguments `s`, `p`, `o`, `g`; an omitted position is a wildcard. Terms cross the boundary as N-Triples strings (`<iri>`, `_:b0`, `"lit"@en`, `"3"^^<http://www.w3.org/2001/XMLSchema#integer>`); the graph of a quad in the default graph is the empty string, which is also how a pattern selects it. A position may instead be an int, the code of a term in the store's dictionary (`store.term_dict().encode(term)`), read as that term would be: a code past the dictionary matches nothing, as does `VortexRdfStore.ABSENT`, the code `encode` answers for a term the dictionary lacks, so its answer can be bound to a position as it is; an int outside 0 to 2\*\*64 - 1 raises `ValueError`, and a position of any other type (a `bool` included) raises `TypeError`. A malformed term or an invalid argument (an unknown format, layout or index name, an unknown predicate kind, a bad option, candidate codes out of order) raises `ValueError`, and a malformed pattern term's message names the position that held it (`Invalid input: pattern subject: invalid IRI "…": …`); an I/O failure raises the `OSError` subclass its kind names; anything else raises `VortexRdfError`: a store that does not read, or an operation the store refuses, such as `keep` or a code position on a non-Dictionary store.
+Pass `s`, `p`, `o` and `g` as keyword arguments for subject, predicate,
+object and graph. Omit a position or pass `None` to match any value.
+Use N-Triples strings such as `<http://ex/s>`, `_:b0`, `"lit"@en` or
+`"3"^^<http://www.w3.org/2001/XMLSchema#integer>`. Use `g=""` for the
+default graph.
+
+With the Dictionary layout, you can also pass a term code from
+`store.term_dict().encode(term)`. Unknown codes and `VortexRdfStore.ABSENT`
+match nothing.
+
+- `ValueError`: invalid term, out-of-range code or invalid option.
+- `TypeError`: invalid pattern type, including `bool`.
+- `OSError`: file or device error.
+- `VortexRdfError`: store errors, including code operations on a layout without a dictionary.
 
 ```python
 len(store)                                                   # number of quads
@@ -37,15 +52,30 @@ store.match_columns(p="<http://xmlns.com/foaf/0.1/name>")    # (subjects, predic
 store.match_column_chunks(p="<http://xmlns.com/foaf/0.1/name>", columns=("s", "o"))  # iterator of ([s, ...], [o, ...])
 ```
 
-`get_quads` returns whole quads; `match_columns` returns the same rows transposed into four parallel columns, for callers that work a position at a time. Both, like `iter_quads` and `match_column_chunks`, take the narrowing of `match_codes` (`keep`, `limit` and `offset`, below). Both are served from the term-code columns whenever the store can (Dictionary layout) and from the matched quads otherwise; results are identical. On the code path a term that repeats down a column is usually one shared Python string: a small cache of recently decoded codes serves the repeats, and a code it has dropped is decoded again as an equal, separate string.
+`get_quads` returns rows. `match_columns` returns the same data as four
+parallel columns. Both methods and their iterators accept `keep`, `limit`
+and `offset` (see `match_codes` below). Dictionary stores cache recently
+decoded strings. Compare terms by value, not object identity.
 
-`iter_quads` yields `get_quads`' rows, in its order and spelling, from an iterator (`QuadIterator`) that reads the match `batch_rows` rows at a time (8,192 by default), holding about one chunk's terms: a Dictionary store's chunks are code columns decoded through its dictionary, any other store's rows decoded to terms. The call matches the pattern; a `__next__` that has used up its chunk reads the next with the GIL released, racing a `cancel=` token (below). Several threads may pull one iterator: they take turns, and each quad goes to one of them.
+`iter_quads` yields the same rows in the same order as `get_quads` without
+holding the entire result. Its `QuadIterator` reads up to `batch_rows`
+rows at a time (default 8,192). Each chunk read releases the GIL and
+supports `cancel=`. Threads sharing an iterator take turns, so each quad
+goes to just one thread.
 
-`match_column_chunks` is `match_columns` in chunks: an iterator (`ColumnChunks`) whose `__next__` reads the match's next chunk of at most `batch_rows` rows (8,192 by default) and returns them as a tuple of lists of N-Triples strings, one per name in `columns` (any of `"s"`, `"p"`, `"o"`, `"g"`, in the order given; all four by default), in `match_columns`' order and spelling. It reads the store as `iter_quads` does but builds no tuple per row, and a Dictionary store decodes only the named columns. A chunk's lists keep all of its strings until the chunk is let go, and a loop over the chunks holds one while it reads the next, where `iter_quads` lets each row's strings go as it yields the row: at the same `batch_rows` a read peaks up to about twice as high. A pull runs with the GIL released, racing a `cancel=` token (below); several threads may pull one iterator, and each chunk goes to one of them.
+`match_column_chunks` yields up to `batch_rows` rows at a time (default
+8,192). Each chunk is a tuple of lists of N-Triples strings, in the order
+requested by `columns` (default: `s`, `p`, `o`, `g`). Dictionary stores
+decode only those columns. A chunk retains its strings until released.
+Reads release the GIL and accept `cancel=`. Threads sharing an iterator
+receive separate chunks.
 
 ## Term codes (low-level)
 
-For Dictionary-layout stores, `match_codes` returns the matched rows as four **zero-copy** `u64` term-code columns (`U64Column`) — `memoryview(col).cast("Q")` views the Rust memory directly — decodable through a `term_dict()` handle. A dictionary holds at most 2**31 - 1 terms; a code is a Python int from 0 to 2**64 - 1, and anything else is refused (`OverflowError` or `ValueError`), never narrowed:
+For Dictionary stores, `match_codes` returns four `U64Column` objects.
+`memoryview(col).cast("Q")` views the Rust buffer without copying it.
+Use `term_dict()` to decode the codes. Codes are integers from `0` to
+`2**64 - 1`.
 
 ```python
 cols = store.match_codes(p="<http://xmlns.com/foaf/0.1/name>")  # (s, p, o, g) or None
@@ -56,7 +86,24 @@ dictionary.decode_many(cols[0])                      # bulk-decode a whole colum
 dictionary.encode("<http://xmlns.com/foaf/0.1/name>")  # its code, or VortexRdfStore.ABSENT
 ```
 
-`decode_many` decodes a batch in one GIL-released call. A column straight from `match_codes` is shared, not copied. Other buffer-protocol inputs — `memoryview(col).cast("Q")`, an `array("Q", ...)`, a `uint64` or non-negative `int64` NumPy array — are read in a single bulk copy with no per-element int conversion; a raw-byte buffer whose length is a multiple of 8 (`memoryview(col)` itself, before the `cast`) is read as native-endian `u64`s; a buffer of any other items (a `cast("I")` view, a `uint32` array) raises `ValueError` rather than being read element by element. Any sequence of ints works too. `encode` is the inverse of `decode` and tolerant of spelling: an IRI with or without angle brackets, a literal with an explicit `xsd:string` type or an upper-case language tag, and the default graph as `""`, `default` or `[]` all resolve to the stored form's code (a malformed term raises `ValueError`). `encode_many` encodes a batch, in order: a resident dictionary answers up to 64 terms in place, with the GIL held, as `encode` answers one; a longer batch, and any batch on a file-backed dictionary, is encoded in one GIL-released call. Both `term_dict()` and `match_codes` return `None` when the code path does not apply (a non-Dictionary layout). A file store's dictionary is read from the mapped file on demand — `TermDict.file_backed` says so — with the same calls.
+`term_dict()` and `match_codes` return `None` for non-Dictionary layouts.
+`TermDict.file_backed` tells you whether the dictionary reads the mapped
+file on demand. The API is the same in either case.
+
+`decode_many` releases the GIL while decoding a batch. It accepts:
+
+- A column from `match_codes`, without copying.
+- A 64-bit integer buffer such as `array("Q", ...)` or a NumPy `uint64`
+  or non-negative `int64` array, copied in bulk.
+- Raw bytes in multiples of eight, read as native-endian `u64` values.
+- A sequence of integers. Buffers with other item types, such as `uint32`,
+  raise `ValueError` rather than falling back to element-by-element conversion.
+
+`encode` accepts IRIs with or without angle brackets, explicit `xsd:string`
+types, upper-case language tags and `""`, `default` or `[]` for the default
+graph. Malformed terms raise `ValueError`. `encode_many` preserves input
+order and releases the GIL for file-backed dictionaries or batches of
+more than 64 terms.
 
 Consumers can join, count, and de-duplicate entirely in code space and decode each distinct term once, never materializing a term string for a row they discard. The handle and the columns carry the pieces a query layer pushes below a pattern:
 
@@ -159,7 +206,15 @@ serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", inde
 
 ## Bytes & files
 
-A file store is **memory-mapped**: opening reads only the footer (and, under the Dictionary layout, the dictionary's window bounds), and every query reads the pages it touches straight from the file. What stays in RAM is the operating system's page cache, which shows up as file-backed RSS (`RssFile`) and is reclaimable, plus at most 4 MiB of rebuilt dictionary windows per memory-mapped store, which every `VortexRdfStore(path)` is — the process's own (anonymous) memory stays small whatever the store's size. The mapping lives as long as the store, or any `TermDict` or `U64Column` taken from it, does. Never truncate or rewrite a store file in place while it is open (`serialize_rdf` replaces it by rename instead); network filesystems are not supported. `VortexRdfStore(path, in_memory=True)` loads the whole store into memory instead, so each subsequent match skips the file. On Linux with glibc, importing the module raises the allocator's trim threshold, top pad and mmap threshold (64 MiB, 16 MiB, 32 MiB), so the buffers one large read frees are kept for the next instead of being returned to the kernel and faulted in again; set `GLIBC_TUNABLES` or any `MALLOC_*_` variable and your own settings stand.
+`VortexRdfStore(path)` memory-maps a local file. The operating system can
+reclaim cached file pages. A `TermDict` or `U64Column` can keep the mapping
+alive after you release the store. Never truncate or rewrite a mapped file
+in place. `serialize_rdf` replaces files by rename. Network filesystems
+are not supported. Use `in_memory=True` to load the whole store instead.
+
+On Linux the module sets [glibc allocator defaults](../README.md#memory-on-linux-with-glibc)
+on import. It leaves your settings alone if you set `GLIBC_TUNABLES` or a
+`MALLOC_*_` variable.
 
 Stores also round-trip through bytes: `store.to_bytes()` serializes to the native container (the same exchange format as the `.vortex` file, the CLI and the JS bindings), and `VortexRdfStore.from_bytes(data)` opens such a buffer — `bytes` or `bytearray` — as a fully in-memory store. `from_bytes` trusts its input as any `.vortex` reader does: it takes stored terms as UTF-8 and their offsets as written, unchecked, so open only bytes a trusted writer produced ([file format §10](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/file-format.md#10-what-a-file-must-satisfy)).
 

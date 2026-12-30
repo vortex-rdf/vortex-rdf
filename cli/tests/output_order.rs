@@ -13,6 +13,36 @@ use std::process::Output;
 
 const KEPT: &str = "the previous output\n";
 
+#[test]
+fn mapped_input_cannot_be_used_as_output() {
+    let scratch = Scratch::new("mapped-output");
+    let rdf = scratch.file("data.nt", TRIPLE);
+    let store = scratch.path("data.vortex");
+    assert!(run("serialize", &rdf, &store).status.success());
+    let original = fs::read(&store).unwrap();
+    let alias = scratch.path("alias.nq");
+    fs::hard_link(&store, &alias).unwrap();
+    for result in [
+        run("deserialize", &store, &store),
+        run("match", &store, &alias),
+        cli(
+            &[
+                &flag("match"),
+                &flag("-i"),
+                &store,
+                &flag("--count"),
+                &flag("-o"),
+                &alias,
+            ],
+            &[],
+        ),
+    ] {
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("must not overwrite"));
+        assert_eq!(fs::read(&store).unwrap(), original);
+    }
+}
+
 /// `--version` names the tool and its version, `--help` lists the three
 /// subcommands, and both exit 0.
 #[test]

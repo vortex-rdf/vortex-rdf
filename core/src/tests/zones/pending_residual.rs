@@ -163,7 +163,10 @@ async fn limit_zero_windows_read_nothing_on_every_route() {
         for (label, store) in &stores {
             for offset in [0, 5, ROWS, ROWS + 1] {
                 let window = probe(Some("p0"), None).window(offset, Some(0));
+                // An object-only count cannot use the predicate counts.
+                let count = probe(None, Some("o7")).window(offset, Some(0));
                 let rec = Recorder::start();
+                assert_eq!(store.count_probe(&count).await.unwrap(), 0);
                 let page = store.run_probe(&window).await.unwrap();
                 let read = rec.count_where(|e| {
                     matches!(

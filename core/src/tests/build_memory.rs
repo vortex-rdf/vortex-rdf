@@ -135,9 +135,8 @@ fn child_peak(cores: Option<u64>, term_share: Option<u64>) -> (u64, u64) {
     (field("rss_start"), field("hwm"))
 }
 
-/// A build of about 4M distinct terms, on which main peaks near 530 MB,
-/// grows its process by no more than its 256 MiB budget and 15%: on this
-/// machine's cores, and with its writer sized as for 64.
+/// Check the budget plus slack with the host's writer concurrency and
+/// with the writer sized for 64 cores.
 #[test]
 fn a_build_stays_within_its_budget() {
     let bound = BUDGET_KB * (100 + SLACK_PERCENT) / 100;

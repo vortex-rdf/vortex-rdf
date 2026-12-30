@@ -145,10 +145,7 @@ impl<'a> Piece<'_, 'a> {
 /// chunk wholly before the next selected row is passed over unread, and a
 /// chunk's walk starts at the piece holding that row. `rows` are ascending.
 ///
-/// Always inlined, with its caller's `on_piece`: the walk and the tests a
-/// keep pass runs at each piece compile as one loop. Left out of line, as
-/// the optimizer may leave a generic walk in another codegen unit's
-/// company, an in-memory keep pass costs about 4% more.
+/// Inline `on_piece` so a keep can walk and test each piece in one loop.
 #[inline(always)]
 pub(crate) fn for_each_piece<'a>(
     column: &ArrayRef,
@@ -219,11 +216,7 @@ pub(crate) fn for_each_piece<'a>(
 /// own way, and for ids past the column's rows, which its caller's take
 /// reports.
 ///
-/// Never inlined: inlined into [`listed_codes_at`], as a change to the
-/// crate's other modules once had the compiler do, its gather ran 13,600
-/// more instructions a call (`narrow_keep_range`, resident).
-///
-/// [`listed_codes_at`]: crate::store::scan::gather::listed_codes_at
+/// Keep the gather loop separate from the caller's routing logic.
 #[inline(never)]
 pub(crate) fn listed_codes(
     column: &ArrayRef,

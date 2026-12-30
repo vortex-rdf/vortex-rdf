@@ -307,9 +307,8 @@ pub use sorted_stream::SortedStreamBuilder;
 /// implementation exists is decided by the target (see the module doc); the
 /// lazy chunk stream for the file writer is `SortedStreamBuilder`'s alone.
 ///
-/// The input quads must be canonical (from [`RawQuad::from_quad`], the parser
-/// or [`RawQuad::canonical`]): a builder interns and compares the spelling it
-/// is given and does not parse a term again.
+/// Terms are compared by their spelling, so the quads must be in canonical
+/// form (see [`RawQuad`]).
 pub trait VortexArrayBuilder {
     /// The complete dataset as one (possibly chunked) array, with its index
     /// components and the Dictionary layout's term dictionary.

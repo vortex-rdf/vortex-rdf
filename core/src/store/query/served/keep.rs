@@ -126,14 +126,8 @@ use crate::store::query::located::{PatternRows, RunMove};
 use crate::store::query::planner::{Question, decide, moves_to_some_base};
 use crate::store::schema::QuadColumn;
 
-/// The fewest codes of a set whose lookup waits for the view's read
-/// ([`served_lookup_waits`](VortexRdfStore::served_lookup_waits)). Waiting
-/// costs about half of one code's search (a view and its run, made and
-/// dropped), which a read that looks up every code pays on top of the
-/// lookups: at this many codes about 0.4% of them on BSBM-10K's served
-/// `?p??` views, a subject located costing about what a code searched
-/// does, while a window or capped count that stops early saves every
-/// lookup past its reach. A smaller set is looked up when called.
+/// Defer large sets until the view is read, so a window or capped count
+/// can stop before looking up every code.
 const WAITING_LOOKUP_MIN_CODES: usize = 128;
 
 /// [`WAITING_LOOKUP_MIN_CODES`], or what a test forced on this thread.

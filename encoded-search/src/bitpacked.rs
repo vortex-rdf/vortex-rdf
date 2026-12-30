@@ -391,8 +391,7 @@ impl PackedNode<'_> {
 
     /// The values at positions `part` of FastLanes chunk `c`, at most the
     /// crossover of them, handed to `f`: one by one or at their positions,
-    /// by the read rule. Out of line: inlined into every read, it made reads
-    /// of up to 128 values slower.
+    /// by the read rule. Keep this dispatch out of the caller's hot loop.
     #[inline(never)]
     fn read_short_part<T>(&self, packed: &[T], c: usize, part: Range<usize>, f: impl FnOnce(&[T]))
     where
@@ -517,10 +516,8 @@ fn chunk_parts(first: usize, last: usize) -> impl Iterator<Item = (usize, std::o
     })
 }
 
-/// The most values of one FastLanes chunk that a bulk read unpacks at their
-/// positions, per stored word width: past it, unpacking the whole chunk
-/// costs no more per value. Measured with the probe bench's `read_into_*`
-/// arms, on columns packed at 7, 13, 20 and 20 bits.
+/// Above this many positions, unpack the whole chunk. Wider words make
+/// whole-chunk unpacking more expensive, so the threshold rises with width.
 const fn unpack_crossover<T>() -> usize {
     match std::mem::size_of::<T>() {
         1 => 16,
@@ -530,12 +527,8 @@ const fn unpack_crossover<T>() -> usize {
     }
 }
 
-/// The most values of one chunk that a bulk read unpacks one by one: below
-/// about seven, fastlanes' batch unpack
-/// ([`PackedNode::unpack_positions`]) costs more to set up than its single
-/// bit-width dispatch saves. Measured with the probe bench's `read_into_*`
-/// arms at 2, 4 and 8 values. A dictionary over bit-packed values resolves
-/// this many of its codes in one chunk one by one too ([`crate::dict`]).
+/// Skip batch setup for this many values or fewer in a chunk. Dictionary
+/// reads use the same threshold when resolving codes.
 pub(crate) const UNPACK_ONE_BY_ONE: usize = 6;
 
 /// The largest [`unpack_crossover`]: the most positions a bulk read unpacks

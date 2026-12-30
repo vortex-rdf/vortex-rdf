@@ -4,8 +4,9 @@
 //! format rule and writer of `deserialize` and `match` ([`output_format`],
 //! [`export_to_output`]).
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use oxrdfio::RdfFormat;
+use same_file::Handle;
 use std::fs::File;
 use std::io::{BufWriter, Write, stdout};
 use std::path::Path;
@@ -36,13 +37,30 @@ fn output_format(explicit: Option<RdfFormat>, path: Option<&Path>) -> RdfFormat 
         .unwrap_or(RdfFormat::NQuads)
 }
 
-/// The file at `path`, created, or stdout when there is no `path`: where a
-/// command writes what it answers.
-fn create_output(path: Option<&Path>) -> Result<Box<dyn Write>> {
-    Ok(match path {
-        Some(p) => Box::new(File::create(p).context("Failed to create output file")?),
-        None => Box::new(stdout().lock()),
-    })
+/// The file at `path`, created or truncated, or stdout when there is no
+/// `path`. Refuses the store memory-mapped from `mapped`, through a symbolic
+/// or hard link too, and leaves it untouched.
+fn create_output(path: Option<&Path>, mapped: Option<&Path>) -> Result<Box<dyn Write>> {
+    let Some(path) = path else {
+        return Ok(Box::new(stdout().lock()));
+    };
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(mapped.is_none())
+        .open(path)
+        .context("Failed to create output file")?;
+    if let Some(input) = mapped
+        && file.metadata()?.is_file()
+    {
+        ensure!(
+            Handle::from_file(file.try_clone()?)? != Handle::from_path(input)?,
+            "Output must not overwrite the input store: {}",
+            input.display()
+        );
+        file.set_len(0).context("Failed to truncate output file")?;
+    }
+    Ok(Box::new(file))
 }
 
 /// Exports `store` as `format` to the file at `path`, creating it, or to stdout
@@ -56,10 +74,11 @@ fn create_output(path: Option<&Path>) -> Result<Box<dyn Write>> {
 async fn export_to_output(
     store: VortexRdfStore,
     path: Option<&Path>,
+    mapped: Option<&Path>,
     format: RdfFormat,
     failure: &'static str,
 ) -> Result<()> {
-    let mut writer = BufWriter::new(create_output(path)?);
+    let mut writer = BufWriter::new(create_output(path, mapped)?);
     export_rdf(store, &mut writer, format)
         .await
         .context(failure)?;
