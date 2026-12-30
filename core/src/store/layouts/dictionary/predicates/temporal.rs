@@ -429,11 +429,11 @@ impl Temporal {
     }
 
     /// The orderings a held value of the constant's type, [zoned as it
-    /// is](Self::compares_with) and in the order at `order` ([`Moment::order`]),
-    /// may take against the constant: one, twice, but beside a constant
-    /// between two microseconds, which a reader that keeps microseconds
-    /// takes for either of the two. `None` for a constant out of the
-    /// columns' range.
+    /// is](Self::compares_with) and in the order at `order`
+    /// ([`Moment::order`]), may take against the constant: one, twice, but
+    /// beside a constant between two microseconds, which a reader that keeps
+    /// microseconds takes for either of the two. `None` for a constant out of
+    /// the columns' range.
     fn orderings(&self, order: i64) -> Option<[Ordering; 2]> {
         let below = self.moment?.order();
         if !self.finer {

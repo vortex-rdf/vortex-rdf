@@ -17,9 +17,9 @@ tests pin each interface
 |---|---|
 | Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L78), [`code_chunks`](../core/src/store/read/chunks.rs#L125) |
 | Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L202), [`index_components`](../core/src/store/read/metadata.rs#L315), [`partitions`](../core/src/store/query/partitions.rs#L29) |
-| Term ↔ code, term predicates, the order of the codes (kind ranges, type sections), a value column's values by code, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L334) (from [`dict_reader`](../core/src/store/mod.rs#L182)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
+| Term ↔ code, term predicates, the order of the codes (kind ranges, type sections), a value column's values by code, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L336) (from [`dict_reader`](../core/src/store/mod.rs#L182)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
-| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L189), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L358) |
+| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L189), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L360) |
 | A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L83) ([§6](#6-a-store-file-through-vortexs-reader)) |
 | The Vortex types those calls take and return | core's re-export of Vortex, [`vortex`](../core/src/lib.rs#L99) |
 
@@ -343,10 +343,9 @@ term-level constraints into `keep`s (a `VALUES` block, the ranges a
 predicate's `filter_ranges` passes or the codes its `filter_codes` does, a
 namespace's `prefix_range`, a language tag's section off `sections`, a
 datatype's, or its two for `xsd:date` and `xsd:dateTime`, without and with a
-timezone), apply
-`window` for `LIMIT`/`OFFSET` (the keeps a pass answers wait for it, and run
-only as far as its last row), and read the resulting view's chunks
-([§1](#1-rows-as-columns-without-arrow)), filtering only what is left.
+timezone), apply `window` for `LIMIT`/`OFFSET` (the keeps a pass answers wait
+for it, and run only as far as its last row), and read the resulting view's
+chunks ([§1](#1-rows-as-columns-without-arrow)), filtering only what is left.
 
 An engine that already holds term codes, as a nested-loop join's
 per-binding probe does, asks `count_probe` and `probe_codes` of a probe of
@@ -619,7 +618,7 @@ count and scan to child 0
 ([file-format.md §3](./file-format.md#3-the-store-root-vortex-rdfstorev2)),
 so a scan reads `{s, p, o, g}` in base row order, `UInt64` codes under the
 Dictionary layout, which the
-[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L334) decodes.
+[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L336) decodes.
 That is the file's base alone: a view's narrowing lives in the store, and
 its rows come out through the streams of
 [§1](#1-rows-as-columns-without-arrow). An engine on vortex's DataFusion

@@ -241,17 +241,19 @@ impl DictSnapshot {
     /// section, or its part of one, decides it (a kind, a datatype, a
     /// language tag; as undecided, under a comparison with a date or a
     /// dateTime, the values of the constant's datatype that have a timezone
-    /// where the constant has none or none where it has one, and the tail of
-    /// those with a timezone), where its code does (a comparison of numbers,
-    /// dates or dateTimes passes one code range of a section, found by
-    /// searching the section's values, and a `STR()` prefix the one code
-    /// range of its IRIs) and where its value does (a decimal whose section
-    /// holds long fractions, against a float or a double). The others are
-    /// read, each once: the tail of a numeric section, that of the dates and
-    /// of the dateTimes without a timezone, and the candidates of a predicate
-    /// on a term's text. A conjunction ([`TermPredicate::All`]) fails a
-    /// candidate one member fails by its section or its code, and evaluates
-    /// all its members on the one read of any other. Nothing is memoized.
+    /// where the constant has none or none where it has one, all of that
+    /// datatype's values where the constant is out of the columns' range, and
+    /// the tail of those with a timezone), where its code does (a comparison
+    /// of numbers, dates or dateTimes passes one code range of a section,
+    /// found by searching the section's values, and a `STR()` prefix the one
+    /// code range of its IRIs) and where its value does (a decimal whose
+    /// section holds long fractions, against a float or a double). The others
+    /// are read, each once: the tail of a numeric section, that of the dates
+    /// and of the dateTimes without a timezone, and the candidates of a
+    /// predicate on a term's text. A conjunction ([`TermPredicate::All`])
+    /// fails a candidate one member fails by its section or its code, and
+    /// evaluates all its members on the one read of any other. Nothing is
+    /// memoized.
     pub fn filter_codes(
         &self,
         predicate: &TermPredicate,
