@@ -117,8 +117,8 @@ class ViewStatisticsTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void aFileWrittenBeforePredicateCountsHasNoDistinctCounts(boolean inMemory) {
-		try (VortexRdfStore store = VortexRdfStoreTest.open("before-counts", inMemory)) {
+	void aFileWithoutPredicateCountsHasNoDistinctCounts(boolean inMemory) {
+		try (VortexRdfStore store = VortexRdfStoreTest.open("without-counts", inMemory)) {
 			assertEquals("dictionary", store.layout());
 			String p = store.quads(Probe.of(null, null, null, null)).get(0)[1];
 			ViewStatistics v = store.viewStatistics(null, p, null, null);

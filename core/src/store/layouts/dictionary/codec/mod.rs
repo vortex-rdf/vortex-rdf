@@ -30,9 +30,10 @@ use super::term_dict::{CodeSpace, TermDictionary, check_code};
 pub(super) mod file;
 
 /// Dictionary-encoded quad columns: every term replaced by its code. Code
-/// order is the terms' byte order, so index children built over the codes
-/// sort as they would over the terms. The default is the encoding of no
-/// quads, whose chunk still carries the code dtypes.
+/// order is the dictionary's order of the terms, by type and then by value,
+/// and a Dictionary store's rows and index children sort by code. The
+/// default is the encoding of no quads, whose chunk still carries the code
+/// dtypes.
 #[derive(Default)]
 pub(crate) struct QuadCodes {
     pub(crate) s: Vec<TermCode>,
@@ -59,6 +60,23 @@ impl QuadCodes {
         self.p.push(p);
         self.o.push(o);
         self.g.push(g);
+    }
+
+    /// The quads in (s, p, o, g) order of their codes, each once: the row
+    /// order of a Dictionary store, which quads sorted by their terms'
+    /// spellings are not in.
+    pub(crate) fn sorted(self) -> Self {
+        let mut rows: Vec<[TermCode; 4]> = (0..self.s.len())
+            .map(|i| [self.s[i], self.p[i], self.o[i], self.g[i]])
+            .collect();
+        drop(self);
+        rows.sort_unstable();
+        rows.dedup();
+        let mut sorted = Self::with_capacity(rows.len());
+        for row in rows {
+            sorted.push(row);
+        }
+        sorted
     }
 }
 
@@ -103,7 +121,7 @@ pub(crate) fn encode_quads(
 /// else (the dictionary travels beside the array). `s_sorted` stamps
 /// `IsSorted` on the `s` column, which queries trust as global (s, p, o, g)
 /// order: it must be `true` only for rows sorted so, and it holds over
-/// codes because code order is term order.
+/// codes because a code is its term's rank in the dictionary's order.
 pub(crate) fn build_code_chunk(
     codes: &QuadCodes,
     range: Range<usize>,

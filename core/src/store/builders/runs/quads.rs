@@ -130,7 +130,7 @@ impl QuadSpiller {
             self.buf.dedup();
             return;
         }
-        distinct.sort_unstable_by(|&a, &b| terms.cmp_terms(a, b));
+        terms.sort_ids(&mut distinct);
         for (rank, &id) in distinct.iter().enumerate() {
             self.ranks[id as usize] = rank as u32;
         }

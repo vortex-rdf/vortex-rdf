@@ -28,7 +28,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * {@code iterateQuads} and {@code matchCodeChunks}: the rows of {@code quads()} in its order at every chunk size (the
- * oracle's rows, in the oracle's order but on a pattern the copy index serves), and the lifetime of their native
+ * oracle's rows, in the store's base order but on a pattern the copy index serves), and the lifetime of their native
  * streams, freed at the end, on close, with their store, and when forgotten, across threads.
  */
 class IteratorTest {
@@ -47,15 +47,16 @@ class IteratorTest {
 
 	/**
 	 * The rows a stream of pattern {@code p} must yield, in order: {@code quads()}'s, whose rows are the oracle's, in
-	 * the oracle's order on a store without the copy index (a pattern the copy index serves reads in its order).
+	 * the store's base order ({@link VortexRdfStoreTest#inBaseOrder}) on a store without the copy index (a pattern
+	 * the copy index serves reads in its order).
 	 */
 	private static List<String> readOrder(VortexRdfStore store, String name, String[] p, String tag) {
 		List<String> want = ChunkedTransferTest.joined(store.quads(p[0], p[1], p[2], p[3]));
-		List<String> oracle = VortexRdfStoreTest.inOracleOrder(p);
+		List<String> oracle = VortexRdfStoreTest.inBaseOrder(store, p);
 		assertEquals(new TreeSet<>(oracle), new TreeSet<>(want), tag + ": the oracle's rows");
 		assertEquals(oracle.size(), want.size(), tag + ": each row once");
 		if (!name.equals("copy")) {
-			assertEquals(oracle, want, tag + ": the oracle's order");
+			assertEquals(oracle, want, tag + ": the base order");
 		}
 		return want;
 	}
@@ -129,7 +130,7 @@ class IteratorTest {
 			assertEquals(0, Native.openHandles());
 			List<String> all = store.iterateQuads(null, null, null, null).stream().map(VortexRdfStoreTest::key)
 					.collect(Collectors.toList());
-			assertEquals(VortexRdfStoreTest.inOracleOrder(new String[4]), all);
+			assertEquals(VortexRdfStoreTest.inBaseOrder(store, new String[4]), all);
 			assertEquals(0, Native.openHandles(), "a drained iterator frees its stream");
 		}
 	}

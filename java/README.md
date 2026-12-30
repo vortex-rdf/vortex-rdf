@@ -122,7 +122,7 @@ store.viewStatistics(names.limit(10)).rows().upperBound();    // at most 10
 
 ## Term codes (low-level)
 
-A store of the `dictionary` layout keeps each term once in a sorted dictionary and its columns hold integer **term codes**. A query engine that holds codes (a join's per-binding lookup, say) can bind a probe's positions to codes and skip the term lookups altogether; a probe may mix terms and codes.
+A store of the `dictionary` layout keeps each term once in a dictionary sorted by type and then by value, and its columns hold integer **term codes**, each its term's rank there: codes compare as their terms' types and values do, not as their spellings. A query engine that holds codes (a join's per-binding lookup, say) can bind a probe's positions to codes and skip the term lookups altogether; a probe may mix terms and codes.
 
 - A code is a non-negative `long`; a negative one, such as `VortexRdfStore.NONE` (`-1`), is a free position.
 - `encode` answers `VortexRdfStore.ABSENT` for a term the store lacks: a code past every dictionary, which matches nothing, so it can go into a probe as it is.
@@ -201,7 +201,7 @@ try (Stream<String[]> rows = store.iterateQuads(s, p, o, g, 4096).stream()) {  /
 
 The probe is checked and matched when `iterateQuads` is called, so a malformed term raises there; the rows are read as the iterator is pulled, at most `batchRows` at a time: a smaller batch brings the first rows sooner, at the cost of more native calls over the whole match. `matchCodeChunks`, shown under [Term codes](#term-codes-low-level), does the same for the rows' codes: each `next(out, maxRows)` writes the next rows into the buffer as `matchCodes` writes them, and returns 0 once the match is spent.
 
-Both read a match in the order `quads` and `matchCodes` return it: base row order, `(s, p, o, g)`, except on a pattern a `secondary-by-copy` index serves, read in that index's order (a predicate's rows by object, then subject), but where a set of subjects kept of such a pattern is located in the base (a few subjects of a pattern that index sorts by object first), read in base order. The order is the same on every call of a probe, and its window applies to it.
+Both read a match in the order `quads` and `matchCodes` return it: base row order, `(s, p, o, g)` (of the codes in a `dictionary` store, of the spellings in the others), except on a pattern a `secondary-by-copy` index serves, read in that index's order (a predicate's rows by object, then subject), but where a set of subjects kept of such a pattern is located in the base (a few subjects of a pattern that index sorts by object first), read in base order. The order is the same on every call of a probe, and its window applies to it.
 
 ## Cancelling reads
 

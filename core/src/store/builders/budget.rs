@@ -74,7 +74,8 @@ const MERGE_BUFFER_SETS: u64 = 2;
 const SAMPLED_TERM_BYTES: u64 = 64;
 
 /// One dictionary window being built: up to `DICT_CHUNK_ROWS` terms end to
-/// end, their offsets, and their FSST compression.
+/// end, their offsets, their FSST compression, and its valued terms'
+/// values, sixteen bytes a term at most.
 const WINDOW_BYTES: u64 = 16 << 20;
 
 /// What training a dictionary window's FSST symbol table holds beside the

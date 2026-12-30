@@ -1,9 +1,10 @@
 //! The dictionary handle ([`DictReader`]) under both residencies, with the
-//! spelling-tolerant encoder, the byte-order range probes it carries and its
-//! decode to oxrdf terms.
+//! spelling-tolerant encoder, the range probes it carries, which answer in
+//! the dictionary's order, and its decode to oxrdf terms.
 
 use super::escaping::escaped_literal_cases;
 use super::*;
+use crate::store::layouts::dictionary::order::cmp_terms;
 use crate::store::{CaseMap, DictReader, TermPredicate, TextOptions};
 use oxrdf::{BlankNode, Literal};
 use std::collections::HashSet;
@@ -68,13 +69,37 @@ async fn all_terms(reader: &DictReader) -> Vec<String> {
         .collect()
 }
 
-/// `lower_bound` by brute force over the sorted terms.
+/// `lower_bound` by brute force over the terms, which are in the
+/// dictionary's order.
 fn brute_lower_bound(terms: &[String], probe: &str) -> TermCode {
-    terms.partition_point(|t| t.as_bytes() < probe.as_bytes()) as TermCode
+    terms.partition_point(|t| cmp_terms(t, probe).is_lt()) as TermCode
 }
 
-/// The spellings every term is probed with: itself, byte-order neighbours
-/// and the kind markers.
+/// `prefix_range` by brute force over the terms: the codes of the terms
+/// spelled with `probe`, one run of them, and where they would stand when
+/// there are none. `None` for a probe inside a literal, which names no code
+/// range.
+fn brute_prefix_range(terms: &[String], probe: &str) -> Option<(TermCode, TermCode)> {
+    if probe.starts_with('"') && probe.len() > 1 {
+        return None;
+    }
+    let spelled: Vec<usize> = (0..terms.len())
+        .filter(|&code| terms[code].starts_with(probe))
+        .collect();
+    Some(match (spelled.first(), spelled.last()) {
+        (Some(&first), Some(&last)) => {
+            assert_eq!(last - first + 1, spelled.len(), "one run of {probe:?}");
+            (first as TermCode, last as TermCode + 1)
+        }
+        _ => {
+            let at = brute_lower_bound(terms, probe);
+            (at, at)
+        }
+    })
+}
+
+/// The spellings every term is probed with: itself, its neighbours and the
+/// kind markers.
 fn probe_spellings(terms: &[String]) -> Vec<String> {
     let mut probes: Vec<String> = vec![
         String::new(),
@@ -258,8 +283,10 @@ async fn assert_reader_matches_snapshot(reader: &DictReader, oracle: &DictSnapsh
 
     assert_visitor_matches_decode_many(reader, oracle, tag).await;
 
-    // Byte-order probes: lower bounds and prefix ranges against brute force.
+    // Range probes: lower bounds and prefix ranges against brute force. A
+    // prefix inside a literal is refused.
     let probes = probe_spellings(&terms);
+    let mut refused = 0;
     for probe in &probes {
         let want = brute_lower_bound(&terms, probe);
         assert_eq!(
@@ -272,21 +299,31 @@ async fn assert_reader_matches_snapshot(reader: &DictReader, oracle: &DictSnapsh
             want,
             "{tag}: snapshot lower_bound {probe:?}"
         );
-        let lo = want;
-        let hi = terms.partition_point(|t| {
-            t.as_bytes() < probe.as_bytes() || t.as_bytes().starts_with(probe.as_bytes())
-        }) as TermCode;
+        let Some(range) = brute_prefix_range(&terms, probe) else {
+            for error in [
+                reader.prefix_range(probe).await.unwrap_err(),
+                oracle.prefix_range(probe).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, VortexRdfError::InvalidInput(_)),
+                    "{tag}: prefix_range {probe:?}: {error}"
+                );
+            }
+            refused += 1;
+            continue;
+        };
         assert_eq!(
             reader.prefix_range(probe).await.unwrap(),
-            (lo, hi),
+            range,
             "{tag}: prefix_range {probe:?}"
         );
         assert_eq!(
-            oracle.prefix_range(probe),
-            (lo, hi),
+            oracle.prefix_range(probe).unwrap(),
+            range,
             "{tag}: snapshot prefix_range {probe:?}"
         );
     }
+    assert!(refused > 0 && refused < probes.len(), "{tag}: {refused}");
     // A batch encode over every term, variants and absent terms mixed in,
     // in order.
     let mut batch: Vec<String> = terms.clone();
@@ -507,8 +544,9 @@ async fn test_dict_reader_gates_on_layout() {
     );
 }
 
-/// The kind ranges partition the codes in byte order — default graph,
-/// literals, IRIs, blank nodes — and every term lands in its kind's range.
+/// The kind ranges partition the codes in the dictionary's order — default
+/// graph, literals, IRIs, blank nodes — and every term lands in its kind's
+/// range.
 #[tokio::test]
 async fn test_kind_ranges_partition_codes() {
     let store = streamed_store(mixed_kind_quads(), LayoutStrategy::Dictionary, vec![]).await;
@@ -536,7 +574,7 @@ async fn test_kind_ranges_partition_codes() {
             None => None,
             Some(b'"') => Some(&kinds.literals),
             Some(b'<') => Some(&kinds.iris),
-            Some(b'_') => Some(&kinds.blanks),
+            Some(b'_') if term.starts_with("_:") => Some(&kinds.blanks),
             other => panic!("unexpected leading byte {other:?} in {term:?}"),
         };
         match expected {

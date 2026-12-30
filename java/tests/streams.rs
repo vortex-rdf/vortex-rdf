@@ -6,7 +6,7 @@
 mod common;
 
 use common::{
-    JAVA_LIMITS, Quad, as_refs, builds, drain, patterns, probe, quads as make_quads,
+    JAVA_LIMITS, Quad, as_refs, builds, drain, in_base_order, patterns, probe, quads as make_quads,
     reference_quads, scan, write,
 };
 use vortex_rdf_core::blocking::Token;
@@ -173,10 +173,10 @@ fn streams_refuse_what_their_store_cannot_serve() {
 #[test]
 fn streams_outlive_their_store_handle() {
     let quads = quads();
-    let want: Vec<Quad> = scan(&quads, &[None; 4]).into_iter().collect();
     let dir = tempfile::tempdir().unwrap();
     for built in builds() {
         let path = write(dir.path(), &built, &quads);
+        let want = in_base_order(&path, &built, scan(&quads, &[None; 4]));
         let store = Store::open(&path, false).unwrap();
         let terms = store
             .term_stream(Probe::default(), 64, JAVA_LIMITS, None)

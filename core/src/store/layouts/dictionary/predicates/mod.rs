@@ -24,18 +24,24 @@ mod numeric;
 mod regex_filter;
 mod text;
 
-use self::literal::{Kind, LiteralView, kind_of, lang_matches};
+use self::literal::kind_of;
+pub(crate) use self::literal::{Kind, LiteralView, lang_matches};
 pub use self::numeric::Number;
+pub(crate) use self::numeric::{
+    NumericType, NumericValue, decimal_has_long_fraction, numeric_type, numeric_value,
+    spelled_number,
+};
 use self::regex_filter::RegexTest;
 pub use self::text::{CaseMap, TextOptions, TextPredicate};
 use self::text::{TextConstant, TextTest};
 
-/// The code ranges of a sorted dictionary's term kinds. Codes are the ranks
-/// of the N-Triples spellings from the dictionary's first code, so each kind
-/// is one contiguous range, in byte order: the default graph's empty
-/// spelling (the first code, when any quad is in the default graph), then
-/// literals (`"`), IRIs (`<`) and blank nodes (`_:`). Spellings no dictionary
-/// of this crate holds fall in the gaps.
+/// The code ranges of a dictionary's term kinds. Codes rank the terms by
+/// type and then by value from the dictionary's first code, the classes of
+/// one kind adjacent, so each kind is one contiguous range: the default
+/// graph's empty spelling (the first code, when any quad is in the default
+/// graph), then literals (`"`), IRIs (`<`) and blank nodes (`_:`).
+/// Spellings no dictionary of this crate holds fall in the gap after the
+/// blank nodes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KindRanges {
     /// The dictionary's first code: every code is at or above it. 0 in every
@@ -58,7 +64,7 @@ impl KindRanges {
     /// The ranges of a dictionary whose codes run from `start` up to `len`,
     /// and whose first term is the default graph's `""` when
     /// `first_is_empty`.
-    pub(super) fn new(
+    pub(crate) fn new(
         start: TermCode,
         first_is_empty: bool,
         literals: Range<TermCode>,

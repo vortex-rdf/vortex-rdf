@@ -20,8 +20,8 @@ use vortex_io::VortexWrite;
 pub(super) mod file;
 
 /// Drive a built chunk stream into `writer`: the primary chunks as the
-/// transparent root child, each component and the dictionary as auxiliary
-/// children. Every store write ends here (`to_bytes` with a store's parts as
+/// transparent root child, each component, the dictionary and its windows'
+/// bounds as auxiliary children. Every store write ends here (`to_bytes` with a store's parts as
 /// one chunk, the two file writers with a builder's stream).
 /// The memory bound is `RdfStoreWriteStrategy::write_stream`'s. A build's
 /// stream carries its write concurrency: every column pipeline compresses
@@ -41,6 +41,7 @@ where
         .collect::<Result<Vec<_>>>()?;
     if let Some(dict) = &built.dict {
         components.push(dict.to_write()?);
+        components.push(dict.to_bounds_write()?);
     }
     if let Some(counts) = &built.predicate_counts {
         components.push(counts.to_write(concurrency)?);

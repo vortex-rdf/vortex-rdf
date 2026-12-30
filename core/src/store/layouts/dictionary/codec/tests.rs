@@ -9,6 +9,7 @@ use crate::common::quad::{RawQuad, SharedQuad};
 use crate::store::layouts::ResolvedLayout;
 use crate::store::layouts::dictionary::FileBackedDict;
 use crate::store::layouts::dictionary::handles::DictAccess;
+use crate::store::layouts::dictionary::order::cmp_terms;
 
 thread_local! {
     /// Executions of [`code_columns`] on this thread — what the tests
@@ -50,7 +51,7 @@ fn skewed_chunk(quads: &[RawQuad]) -> (TermDictionary, ArrayRef) {
         .iter()
         .flat_map(|q| [q.s.as_str(), q.p.as_str(), q.o.as_str(), q.g.as_str()])
         .collect();
-    terms.sort_unstable();
+    terms.sort_unstable_by(|a, b| cmp_terms(a, b));
     terms.dedup();
     let code_map: BorrowedTermCodeMap<'_> = terms
         .iter()

@@ -35,7 +35,7 @@ flowchart LR
 |---|---|---|
 | Primary quad rows | one `StructArray` in the store's compressed-resident form ([§10](#10-adopting-a-build-in-memory)) | the transparent `quad-source` child of the store root |
 | Index components | `IndexComponent`s held beside the base | one auxiliary child per family (`index:posg`, `index:ref-o`, …) |
-| Term dictionary | a `TermDictionary` inside the resolved layout | the required `dictionary` child |
+| Term dictionary | a `TermDictionary` inside the resolved layout: the terms, their type section map and the valued terms' values | the required `dictionary` child, its type section map in its descriptor, and its window bounds in `dictionary:windows` ([file-format.md §5](file-format.md#5-the-dictionary-child)) |
 | Predicate counts | `PredicateStats` beside the base, shared by every view | the optional `stats:predicates` child, last ([file-format.md §3.2](file-format.md#32-the-predicate-counts)) |
 
 A builder hands these back in one of two shapes
@@ -58,7 +58,7 @@ A builder hands these back in one of two shapes
 |---|---|---|---|
 | CLI | `vortex-rdf-cli serialize -i in.ttl -o out.vortex [--layout <default\|typed-object\|dictionary>] [--indexes secondary-by-copy] [--indexes secondary-by-reference] [-f <format>]` (`--layout` defaults to `dictionary`; [`SerializeArgs`](../cli/src/main.rs#L33)) | out-of-core | file |
 | Rust | [`io::quads_stream_to_vortex_file`](../core/src/io/write/file.rs#L99) / [`quads_stream_to_vortex_writer`](../core/src/io/write/file.rs#L40) | out-of-core | file / any `VortexWrite` |
-| Rust | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L68), or [`SortedStreamBuilder::build_vortex_array`](../core/src/store/builders/sorted_stream.rs#L75) / [`SortedInMemoryBuilder::build_vortex_array`](../core/src/store/builders/sorted_in_memory.rs#L33) then [`VortexRdfStore::from_built`](../core/src/store/construct.rs#L114) to name the builder | either | in-memory store |
+| Rust | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L68), or [`SortedStreamBuilder::build_vortex_array`](../core/src/store/builders/sorted_stream.rs#L78) / [`SortedInMemoryBuilder::build_vortex_array`](../core/src/store/builders/sorted_in_memory.rs#L33) then [`VortexRdfStore::from_built`](../core/src/store/construct.rs#L114) to name the builder | either | in-memory store |
 | Rust | [`VortexRdfStore::to_bytes`](../core/src/store/persist/serialize.rs#L120) | — (re-serializes a store; one opened from a file and left untouched copies the file) | bytes |
 | Rust | [`VortexRdfStore::from_file_in_memory`](../core/src/store/persist/open/file.rs#L84) | — (reads a `.vortex` file whole, then adopts it in memory) | in-memory store |
 | Python | `serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])` ([`serialize_rdf`](../python/src/serialize.rs#L33)) | out-of-core | file |
@@ -88,7 +88,10 @@ form the columns store.
 | `g` | `<iri>`, `_:id`, or **`""` for the default graph** | `""` |
 
 `RawQuad`'s ordering is lexicographic over the four strings, `s` first — this
-is the `(s, p, o, g)` order every build sorts by. IRIs are spelled directly;
+is the `(s, p, o, g)` order a string layout's build sorts by. A Dictionary
+build compares terms in the dictionary's order instead, by type and then by
+value ([file-format.md §5.1](file-format.md#51-the-order)), and sorts its
+rows as the codes that rank the terms in it. IRIs are spelled directly;
 literals go through `oxrdf`'s `Display`, which escapes them.
 
 Where the stream comes from:
@@ -128,7 +131,10 @@ of the same terms is a different quad.
 
 ## 4. Sorting is not a knob
 
-Both pipelines put the rows in global `(s, p, o, g)` order. Which pipeline runs
+Both pipelines put the rows in global `(s, p, o, g)` order, the terms
+compared in the order the layout's readers search them: the spellings' byte
+order under a string layout, the dictionary's under `Dictionary`
+([§3](#3-the-ingest-currency-rawquad)). Which pipeline runs
 is a property of the target
 ([`builders/mod.rs`](../core/src/store/builders/mod.rs#L11 "Which pipeline runs")):
 
@@ -164,8 +170,8 @@ flowchart TD
     A2 --> A4["build_components<br/>each requested family sorted over the whole dataset"]
 
     L -- "Dictionary" --> B1["InterningQuadBuilder::push per quad:<br/>intern 4 terms → provisional codes, keep four u64 codes"]
-    B1 --> B2["finish: sort the distinct terms,<br/>rank_of[provisional] = sorted position"]
-    B2 --> B3["freeze the sorted column → TermDictionary<br/>(FSST-compressed in 65,536-term windows)"]
+    B1 --> B2["finish: sort the distinct terms by type, then value,<br/>rank_of[provisional] = sorted position"]
+    B2 --> B3["freeze the sorted column → TermDictionary<br/>(FSST-compressed in 65,536-term windows,<br/>the valued terms' values beside them)"]
     B2 --> B4["remap every quad's codes to ranks,<br/>sort the 32-byte rows, drop repeats"]
     B4 --> B5["build_array(codes): four u64 columns,<br/>s stamped IsSorted"]
     B4 --> B6["build the index components<br/>from the ranked code rows"]
@@ -181,19 +187,27 @@ flowchart TD
 
 **String layouts.** The stream is drained into a `Vec<RawQuad>`, sorted, stripped
 of its adjacent repeats, and built into one struct of primary columns through
-[`build_struct_array`](../core/src/store/builders/mod.rs#L332); the requested
+[`build_struct_array`](../core/src/store/builders/mod.rs#L342); the requested
 index families are sorted over that same vector ([§8](#8-secondary-indexes-at-build-time)).
 
 **Dictionary layout.** Terms are interned as they arrive
-([`InterningQuadBuilder`](../core/src/store/layouts/dictionary/ingest.rs#L190)):
+([`InterningQuadBuilder`](../core/src/store/layouts/dictionary/ingest.rs#L199)):
 each distinct term is held once (a `Box<str>`-keyed map under hashbrown's
 default hasher, seeded per map, so input crafted to collide under one fixed
 hash cannot make the ingest quadratic), and each quad is kept as four
-provisional `u64` codes. `finish` sorts the distinct terms, freezes them
+provisional `u64` codes. `finish` sorts the distinct terms into the
+dictionary's order, by type and then by value
+([file-format.md §5.1](file-format.md#51-the-order)), freezes them
 into the dictionary, replaces every provisional code by its term's sorted rank —
-which *is* the dictionary code — and sorts the coded rows. Because codes are
-lexicographic ranks, sorting `[u64; 4]` rows is the same order as sorting the
-term strings, so the sort moves 32-byte rows instead of four-string structs;
+which *is* the dictionary code — and sorts the coded rows. A term's place in
+the order is read off its spelling once, into a 32-byte key kept beside it
+([`SortKey`](../core/src/store/layouts/dictionary/order/sort.rs#L31)): the
+sort groups the terms by section, puts the sections in order and sorts each
+on its keys, reading the spellings only where two keys tie
+([`sort_positions`](../core/src/store/layouts/dictionary/order/sort.rs#L152)).
+Because a code is its term's rank in that order, sorting `[u64; 4]` rows
+sorts the quads by their terms in it, so the sort moves 32-byte rows instead
+of four-string structs;
 equal rows are then adjacent and the repeats are dropped, since equal codes are
 equal terms. The predicate counts come from the same sorted rows
 ([`of_sorted_codes`](../core/src/store/predicate_counts.rs#L55)): a
@@ -201,7 +215,7 @@ predicate's quads and its distinct subjects, a new `(s, p)` pair starting
 each, as the rows pass in order, and its distinct objects from its `(p, o)`
 pairs, sorted and stripped of repeats apart. The string layouts count
 nothing.
-[`DictionaryQuadSink`](../core/src/store/layouts/dictionary/ingest.rs#L121) is
+[`DictionaryQuadSink`](../core/src/store/layouts/dictionary/ingest.rs#L129) is
 the push-based form of the same ingest, for callers that produce quads one at a
 time (the wasm array path). Its `push_quad` takes a borrowed `oxrdf` quad and
 spells each term into one buffer it reuses, so a term already interned is
@@ -211,7 +225,7 @@ looked up without a copy and only a new term is copied in.
 
 ## 6. Pipeline B — sorted out of core
 
-[`SortedStreamBuilder`](../core/src/store/builders/sorted_stream.rs#L72) is an
+[`SortedStreamBuilder`](../core/src/store/builders/sorted_stream.rs#L75) is an
 external merge sort over term ids that keeps its working memory within a
 budget ([§6.1](#61-the-memory-budget)), 1 GiB unless `VORTEX_RDF_BUILD_MEMORY`
 says otherwise. The spill holds each quad once, as 16 bytes. The dataset's
@@ -228,12 +242,12 @@ flowchart TD
         I2 -- "no" --> B0{"the batch's terms at the term share?"}
         I2 -- "yes" --> I3["sort it in the terms' order, drop repeats,<br/>spill it as quads_run_N.bin (16 bytes a quad)"]
         I3 --> B0
-        B0 -- "yes" --> B1["close the batch: spill its buffer as a run,<br/>write its terms in byte order (terms_N.bin) and each id's rank (rank_of_N.bin),<br/>clear the interner"]
+        B0 -- "yes" --> B1["close the batch: spill its buffer as a run,<br/>write its terms in the build's term order (terms_N.bin) and each id's rank (rank_of_N.bin),<br/>clear the interner"]
         B1 --> I0
         B0 -- "no" --> I0
     end
     P1 --> Q0{"a batch closed?"}
-    Q0 -- "no" --> F["freeze one batch: rank the terms in byte order (id → rank);<br/>Dictionary layout: the ranked terms become the TermDictionary's windows;<br/>an unspilled buffer is sorted by rank"]
+    Q0 -- "no" --> F["freeze one batch: rank the terms in the build's term order (id → rank);<br/>Dictionary layout: the ranked terms become the TermDictionary's windows;<br/>an unspilled buffer is sorted by rank"]
     Q0 -- "yes" --> FB["freeze the batches: merge their term files into global ranks (granks.bin),<br/>the terms written as spilled dictionary windows (Dictionary)<br/>or as a block store (string layouts);<br/>rewrite each batch's runs in global ranks (quads_ranked_N.bin)"]
     F --> PM["more than 128 runs: pre-merge the oldest<br/>into runs of ranks until 128 remain"]
     FB --> PM
@@ -244,7 +258,7 @@ flowchart TD
 ```
 
 **Phase 1 — runs.** Every term is interned as it arrives, under every layout
-([`TermInterner`](../core/src/store/builders/interner.rs#L52)): each distinct
+([`TermInterner`](../core/src/store/builders/interner.rs#L94)): each distinct
 term is held once under a provisional `u32` id, in arrival order, and a quad is
 kept as its four ids. The buffer holds up to
 [`DEFAULT_RUN_ROWS`](../core/src/store/builders/mod.rs#L60) (1,048,576) quads,
@@ -260,20 +274,35 @@ touches the filesystem: the buffer *is* the run, kept unsorted until the
 freeze has ranked every term, then sorted as rank tuples, integers alone
 compared.
 
+**The term order.** Every sort and merge of this pipeline compares terms in
+one order, the one the layout's readers search
+([`TermOrder`](../core/src/store/builders/interner.rs#L29)): the spellings'
+byte order under a string layout, the dictionary's order, by type and then by
+value, under the Dictionary layout
+([file-format.md §5.1](file-format.md#51-the-order)). In the dictionary's
+order the interner reads each term's sort key as the term arrives and keeps
+it beside the term, 32 bytes
+([`SortKey`](../core/src/store/layouts/dictionary/order/sort.rs#L31)), so a
+comparison reads two keys, and the spellings only where the keys tie; a sort
+of many terms groups them by section first, as the in-memory pipeline's does
+([§5](#5-pipeline-a--sorted-in-memory)).
+
 **Batches.** The distinct terms are what this pipeline holds of the dataset:
 the interner holds one batch of them at a time, within the budget's term
 share. It keeps a running estimate of what its terms cost at their peak
-([`cost`](../core/src/store/builders/interner.rs#L157)): each term's heap block
+([`cost`](../core/src/store/builders/interner.rs#L231)): each term's heap block
 (its bytes and the allocator's header, in 16-byte steps, at least 32), the id
 vector and the hash table at their capacities with the copies their next
 growth holds beside them, the spiller's sort scratch (8 bytes an id) and what
-the freeze takes (24 bytes a term). The batch closes after a quad that brings
+the freeze takes (24 bytes a term); under the Dictionary layout also the sort
+keys, counted as the id vector is, and what their sort takes (8 bytes a
+term). The batch closes after a quad that brings
 the estimate to the term share, or once its ids near `u32::MAX`
 ([`batch_full`](../core/src/store/builders/batches/mod.rs#L50)). Closing it
-([`Batches::close`](../core/src/store/builders/batches/mod.rs#L168)) spills its
+([`Batches::close`](../core/src/store/builders/batches/mod.rs#L171)) spills its
 buffer as a run, full or not, so every run's ids come from one batch; writes
-its terms in byte order (`terms_N.bin`) and each id's rank among them
-(`rank_of_N.bin`); under the string layouts, folds its terms into the
+its terms in the build's term order (`terms_N.bin`) and each id's rank among
+them (`rank_of_N.bin`); under the string layouts, folds its terms into the
 sample the block store's symbol table is trained on (below); and clears the
 interner for the next batch, whose ids start again from 0, keeping its
 allocations. A term larger than the whole term share is not refused: the
@@ -283,18 +312,22 @@ as every build whose terms fit the term share, holds its terms until the
 freeze, as below.
 
 **Freeze, one batch.** The interner's
-[`finish`](../core/src/store/builders/interner.rs#L131) sorts the terms once, in
-byte order, and maps each id to its term's rank. A rank keeps its term's order
-— the order of dictionary codes and of `RawQuad`'s derived `Ord` — so a run
+[`finish`](../core/src/store/builders/interner.rs#L200) sorts the terms once, in
+the build's term order, and maps each id to its term's rank. A rank keeps its
+term's order — the dictionary's under the Dictionary layout, whose codes the
+ranks are, that of `RawQuad`'s derived `Ord` under a string layout — so a run
 sorted by its terms is sorted by rank tuple once its ids are read as ranks: no
 spilled run is sorted again. The in-memory run of a build that spilled nothing
 is sorted here, its ids replaced by their ranks
 ([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L234)), so its
 sort compares integers where a spilled run's compares terms. Under the
 Dictionary layout the ranked terms stream into the term dictionary's windows
-([`WindowBuilder`](../core/src/store/layouts/dictionary/windows.rs#L66)), a
+([`WindowBuilder`](../core/src/store/layouts/dictionary/windows.rs#L95)), a
 rank's code its position, each term copied into its window and freed as the
-windows fill, so the terms are never held twice; the string layouts keep the
+windows fill, so the terms are never held twice. The builder reads each
+term's key as it takes the term: it counts the term into the type section
+map and keeps a valued term's value for the window's value columns
+([§7](#7-columns-per-layout)). The string layouts keep the
 sorted terms to spell the ranks back from. From here on a rank is a `u64` in memory, and the freeze fixes how many
 bytes every spill record that stores one gives it
 ([`RankWidth`](../core/src/store/builders/runs/mod.rs#L101)): four while every
@@ -305,13 +338,15 @@ buffers cost what four-byte ranks always did.
 
 **Freeze, several batches.** A build that closed a batch closes its last one
 too, then merges the batches' term files
-([`merge_terms`](../core/src/store/builders/batches/term_merge.rs#L449)): a
-K-way merge in byte order gives each distinct term the next global rank, a
-`u64` from 0, and records it for every batch the term was in, in `granks.bin`
+([`merge_terms`](../core/src/store/builders/batches/term_merge.rs#L519)): a
+K-way merge in the build's term order (in the dictionary's order a term's
+sort key is read as its record is) gives each distinct term the next global
+rank, a `u64` from 0, and records it for every batch the term was in, in `granks.bin`
 (a region per batch, 8 bytes per term of the batch, filled in order); a term
 in several batches gets one rank. As they are ranked, the terms stream on:
-under the Dictionary layout into the dictionary's windows, spilled to
-`dict_windows.bin` ([`SpilledDictionary`](../core/src/store/layouts/dictionary/spilled.rs#L113))
+under the Dictionary layout into the dictionary's windows, each spilled with
+its valued terms' values to
+`dict_windows.bin` ([`SpilledDictionary`](../core/src/store/layouts/dictionary/spilled.rs#L117))
 and streamed back to the writer one at a time; under the string layouts into
 a block store (below). The count of distinct terms is then known, and with it
 the rank width. Each batch's runs are rewritten in global ranks at that width
@@ -320,15 +355,15 @@ mapped through its batch's `rank_of` and region of `granks.bin` (12 bytes a
 term of that batch, held for its rewrite alone), the original runs and the
 batch's `rank_of_N.bin` deleted as it ends; the term files are deleted once
 the term merge has read them, and `granks.bin` once every batch is
-rewritten. Global ranks keep the terms' byte order, as a batch's own ranks
+rewritten. Global ranks keep the terms' order, as a batch's own ranks
 do, so a rewritten run stays sorted, and a quad in two batches becomes two
 equal records, which the merge keeps once. A build of more batches than the
 fan-in pre-merges their term files first, as it does runs. After the freeze
 no per-term structure is held in memory: the merges read rank records, and a
 Dictionary-layout code is its rank. The dictionary's bytes are the ones a
-single batch would have built: its windows hold the same terms, and each
-window's symbol table is trained on its own terms
-([§7](#7-columns-per-layout)).
+single batch would have built: its windows hold the same terms, each
+window's symbol table is trained on its own terms, and its value columns
+hold the same values ([§7](#7-columns-per-layout)).
 
 **The block store.** The string layouts write terms, not codes, so a
 string-layout build spells every rank of every row back into its term as it
@@ -381,13 +416,13 @@ size) pays nothing; one of 128² runs (about 17 billion quads) passes over its
 quads once more.
 
 **Phase 3 — emission.** Without indexes the merge is lazy
-([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L327)):
+([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L330)):
 every poll pulls up to a chunk's worth of quads off the heap and builds one
 struct, their ranks spelled as dictionary codes
-([`build_code_chunk`](../core/src/store/layouts/dictionary/codec/mod.rs#L107)) or,
+([`build_code_chunk`](../core/src/store/layouts/dictionary/codec/mod.rs#L125)) or,
 under the string layouts, as their terms again, from the sorted terms or the
 block store
-([`build_struct_array`](../core/src/store/builders/mod.rs#L332)). With indexes a
+([`build_struct_array`](../core/src/store/builders/mod.rs#L342)). With indexes a
 first merge runs to completion
 ([`merge_feeding_indexes`](../core/src/store/builders/stream_indexes.rs#L165)):
 row ids are only known as the merge assigns them, and an index child is a
@@ -440,11 +475,11 @@ directory, removed when the stream is dropped:
 | `idx_…_merged_N.bin` (a pre-merge's) | none | the family's ranks, row id `u64`: 16 or 24 bytes, or 24 or 40 with eight-byte ranks |
 | `pairs_run_N.bin` | none | a predicate's rank and an object's rank: 8 bytes, or 16 with eight-byte ranks; a run's pairs sorted, each once |
 | `pairs_merged_N.bin` (a pre-merge's) | none | the same |
-| `terms_N.bin` | none | a batch's distinct terms in byte order: length `u32`, then the term's bytes |
+| `terms_N.bin` | none | a batch's distinct terms in the build's term order: length `u32`, then the term's bytes |
 | `rank_of_N.bin` | none | per id of the batch, its term's rank in the batch: `u32` |
 | `terms_merged_N.bin` (a pre-merge's) | none | length `u32`, the term's bytes, its batch `u32`, its rank there `u32` |
 | `granks.bin` | none | per batch, per rank in it, the term's global rank: `u64` |
-| `dict_windows.bin` | none | the dictionary's FSST windows, each in Vortex's array serialization |
+| `dict_windows.bin` | none | the dictionary's FSST windows, each in Vortex's array serialization, then the values of its valued terms, a column after another: a byte a boolean, 8 an `int`, 16 a `decimal` (units of 10^-18), 4 a `float`, 8 a `double` or a `number` |
 | `term_blocks.bin` | none | blocks of 64 terms: their count `u32`, offsets `u32` (one more than the terms), the FSST codes |
 | `term_blocks_index.bin` | none | where each block starts, then where the last ends: `u64` |
 
@@ -466,7 +501,7 @@ files, the term's bytes and 4 more, until the term merge ends; 12 bytes in
 `rank_of_N.bin` and `granks.bin`, until the batch's runs are rewritten; the
 spilled dictionary or the block store, each term once, FSST-compressed (the
 block store with 4 bytes a term and 16 a block beside them); and, while a
-batch is rewritten, its runs twice. A record cut off partway, a term file out of byte order, or an
+batch is rewritten, its runs twice. A record cut off partway, a term file out of the build's term order, or an
 id or rank past its table, is a `Deserialization` error.
 
 A build that writes a file names the directory after
@@ -506,10 +541,10 @@ error names. Both are reported before any input is read. The budget is per
 build: two builds running at once, two threads of one Python process or two
 CLI processes, take a budget each.
 
-The build splits it ([`MemoryPlan`](../core/src/store/builders/budget.rs#L171))
+The build splits it ([`MemoryPlan`](../core/src/store/builders/budget.rs#L172))
 into a *reserve* for what does not grow with its distinct terms, and the
 *term share* left beside it, which bounds one batch of terms
-([`term_share`](../core/src/store/builders/budget.rs#L239)). The reserve's
+([`term_share`](../core/src/store/builders/budget.rs#L240)). The reserve's
 parts are each estimated at their fullest:
 
 | Part | Bytes |
@@ -519,12 +554,12 @@ parts are each estimated at their fullest:
 | the predicate counts' pair buffer (Dictionary) | 1,048,576 pairs × 16 bytes: 16 MiB |
 | the merges' read buffers | 128 runs × 8 KiB, twice: 2 MiB |
 | the FSST training sample (string layouts) | 16 MiB of terms and 64 bytes a term beside them, and 3 MiB of keys while it is drawn: 23 MiB |
-| the terms being written | one dictionary window, 16 MiB, and 5 MiB to train its symbol table (Dictionary), or the block store's cache, 8 MiB (string layouts) |
+| the terms being written | one dictionary window with its valued terms' values (16 bytes a term at most), 16 MiB, and 5 MiB to train its symbol table (Dictionary), or the block store's cache, 8 MiB (string layouts) |
 | the root chunks the writer holds | 4 chunks of 100,000 rows, 8 bytes a cell (Dictionary) or 96 (string layouts): 12 MiB, 146 MiB (Default), 256 MiB (TypedObject) |
 | the writer's share | an eighth of the budget |
 
 The writer's share sets how many chunks each of the writer's column pipelines
-compresses at once ([`write_concurrency`](../core/src/store/builders/budget.rs#L258)):
+compresses at once ([`write_concurrency`](../core/src/store/builders/budget.rs#L259)):
 the share split across the widest table's columns, 2 MiB of each column's
 for its buffered output and 4 MiB for each chunk in compression, at least
 one chunk and at most one a core. At the default budget a four-column table
@@ -571,6 +606,11 @@ What the budget does not hold:
   batch, and 32 bytes of counts a batch beside them: past 2,048 batches they
   grow by 544 bytes a batch. The term share they come out of holds them up
   to its least, 64 MiB: over 120,000 batches.
+- **Sections and window bounds.** A Dictionary build holds the type section
+  map as it fills, a label and a few integers for each language tag and each
+  datatype its terms have, and each dictionary window's first and last term
+  until the file is written, two terms in 65,536: a few kilobytes for most
+  datasets, more for one of very many tags or datatypes.
 - **Distinct predicates.** A Dictionary build counts each predicate in a
   hash table until its counts are written: 32 bytes a predicate and the
   table's slack, at most about 110 bytes a predicate while the table grows.
@@ -595,7 +635,7 @@ What the budget does not hold:
 The in-memory pipeline ([§5](#5-pipeline-a--sorted-in-memory)) has no budget:
 it holds the dataset and its terms in memory, and caps the Dictionary
 layout's terms at `i32::MAX`
-([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L40)).
+([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L62)).
 
 ---
 
@@ -608,7 +648,7 @@ Every layout puts `s` first and stamps it when the rows are sorted.
 |---|---|---|
 | `Default` | `s`, `p`, `o`, `g` — non-nullable `Utf8` | the N-Triples strings, verbatim |
 | `TypedObject` | `s`, `p`, `o_kind` (`u8`), `o_value` (`Utf8`), `o_datatype` (nullable `Utf8`), `o_lang` (nullable `Utf8`), `g` | as `Default`, with the object decomposed |
-| `Dictionary` | `s`, `p`, `o`, `g` — non-nullable `u64` | codes into one sorted dictionary |
+| `Dictionary` | `s`, `p`, `o`, `g` — non-nullable `u64` | codes into one dictionary, its terms sorted by type and then by value |
 
 **TypedObject decomposition** ([`decompose_object`](../core/src/store/layouts/typed_object.rs#L67)):
 
@@ -621,17 +661,22 @@ Every layout puts `s` first and stamps it when the rows are sorted.
 | 4 | typed literal | the value | the datatype IRI | null |
 
 **The dictionary** ([`term_dict.rs`](../core/src/store/layouts/dictionary/term_dict.rs))
-is the sorted set of every distinct term of the dataset — subjects, predicates,
-objects and graph names in one namespace, the default graph's `""` included. A
-term's code is its position, so code order equals string order and a bound
-term resolves to its code by binary search. The frozen column is
-FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary/storage/build.rs#L84))
+is the set of every distinct term of the dataset — subjects, predicates,
+objects and graph names in one namespace, the default graph's `""` included —
+sorted by type and then by value
+([file-format.md §5.1](file-format.md#51-the-order)): the terms of one
+language tag or of one datatype are a *section* of adjacent codes, and inside
+a section the terms that have a value come first, in the value's order. A
+term's code is its position, so a bound term resolves to its code by a search
+of its section, and the literals of one datatype between two values are a
+range of codes. The frozen column is
+FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary/storage/build.rs#L106))
 in independent windows of
 [`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs#L42)
 (65,536) terms, each window a self-contained FSST array
-([`compress_window`](../core/src/store/layouts/dictionary/windows.rs#L127)):
-its symbol table is trained on its own terms, sorted neighbours that share
-more of their substrings with each other than with the column at large, and
+([`compress_window`](../core/src/store/layouts/dictionary/windows.rs#L205)):
+its symbol table is trained on its own terms, neighbours in the order that
+share more of their substrings with each other than with the column at large, and
 its terms' lengths are bit-packed at the width of its longest term, one
 bit at least: one node, as a read that rebuilds the window from the file
 decodes every node of it. A window depends on its terms alone, so the
@@ -639,10 +684,26 @@ dictionary's
 bytes do not depend on how a build splits its terms into batches, nor on its
 budget.
 
+The builder of the windows
+([`WindowBuilder`](../core/src/store/layouts/dictionary/windows.rs#L95)) reads
+each term's key as it takes the term, and builds two things beside the
+windows. The *type section map* counts each section's terms and those of its
+tail, and is written into the dictionary's descriptor
+([file-format.md §5.2](file-format.md#52-the-type-section-map)). The *value
+columns* take each valued term's value: an `xsd:boolean`'s in `boolean`, an
+integer's in `int`, an `xsd:decimal`'s in `decimal`, an `xsd:float`'s in
+`float`, an `xsd:double`'s in `double`, and in `number` that of a literal of
+any other datatype whose text spells a number. They are written as fields of
+the dictionary child beside the terms, a field per column a term fills
+([file-format.md §5.3](file-format.md#53-the-value-columns)), the `decimal`
+field at the smallest precision and scale that hold the file's decimals. A
+window's values go on with the window, to the writer or to the spill file,
+so a build holds them no longer than it holds the window.
+
 A file's dictionary has no limit on its terms, and neither has the
 out-of-core build ([§6](#6-pipeline-b--sorted-out-of-core)). The in-memory
 pipeline ([§5](#5-pipeline-a--sorted-in-memory)) caps them at `i32::MAX`
-([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L40)),
+([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L62)),
 and so does an engine that narrows codes to `Int32`, which checks the
 dictionary's length first
 ([interfaces §1](interfaces.md#1-rows-as-columns-without-arrow)).
@@ -670,7 +731,7 @@ Term columns use the layout's encoding — strings under `Default` and
 `TypedObject` (a `TypedObject` object is recomposed to its full N-Triples term
 for the index), `u64` codes under `Dictionary` — and `rid` is always the `u64`
 position of the quad in the sorted primary rows
-([`RowId`](../core/src/store/schema.rs#L77)).
+([`RowId`](../core/src/store/schema.rs#L78)).
 
 **Row ids never wrap.** A `u64` row id numbers more rows than any store holds,
 so row ids do not limit a store. Every build still numbers rows with checked
@@ -686,7 +747,7 @@ Opening a file whose index children record row ids of another width is
 refused with a deserialization error that says to rebuild the store
 ([file-format.md §6](file-format.md#6-the-index-children)).
 
-**In memory** ([`build_components`](../core/src/store/builders/mod.rs#L358)) each
+**In memory** ([`build_components`](../core/src/store/builders/mod.rs#L369)) each
 family is a permutation of the complete sorted dataset: sort the row ids by the
 family's comparator ([`CopyFamily::cmp_quads`](../core/src/store/indexes/copy.rs#L145),
 or the code tuple under Dictionary), then gather the columns through that
@@ -716,7 +777,7 @@ flowchart TD
     S --> Q["quad stream → child 0 (transparent quad-source)<br/>through the default Vortex write strategy,<br/>plain id columns coalesced to ~2 MiB"]
     S --> C["each component → one auxiliary child,<br/>written after the quad table, one at a time"]
     C --> C1["index children: the same default strategy"]
-    C --> C2["dictionary: its own strategy —<br/>every FSST window written verbatim as one flat leaf,<br/>one zone per window"]
+    C --> C2["dictionary: its own strategy —<br/>every FSST window written verbatim as one flat leaf;<br/>a value column a leaf a run of values or of nulls;<br/>then its window bounds, a row a window"]
     C --> C3["predicate counts: the default strategy,<br/>one chunk, taken when the child opens"]
     Q --> R["root layout vortex-rdf.store.v2<br/>metadata: quads_sorted + component inventory"]
     C1 --> R
@@ -753,7 +814,7 @@ flowchart TD
 - **Concurrency.** Vortex's pipeline compresses, and aggregates zone
   statistics for, a chunk a core at once in each column. A build's write
   compresses as many as its memory budget allows instead
-  ([`write_concurrency`](../core/src/store/builders/budget.rs#L258),
+  ([`write_concurrency`](../core/src/store/builders/budget.rs#L259),
   [§6.1](#61-the-memory-budget)), its every column but the id columns
   taking the stock pipeline at that concurrency
   ([`string_column_strategy`](../core/src/io/container/sources.rs#L395)), so
@@ -769,13 +830,26 @@ flowchart TD
   plain table write produces: plain code columns and `rid` (row ids are
   unique, so never dictionary-encoded) at ~2 MiB, dictionary codes at ~1 MiB,
   term strings under the string layouts at ~1 MiB.
-- **The dictionary** takes [`dict_child_strategy`](../core/src/io/container/sources.rs#L444):
-  its chunks are already FSST-compressed windows, so they are written verbatim
-  as one flat leaf each under a chunked node — no sampling, no re-encoding —
-  zoned one zone per window with the window's exact first and last term when
-  the windows are uniform. The leaves are the windows a file-backed dictionary
-  reads, and the zone table its window bounds
-  ([file-format.md §5](file-format.md#5-the-dictionary-child)).
+- **The dictionary** takes [`dict_child_strategy`](../core/src/io/container/sources.rs#L448):
+  its term column's chunks are already FSST-compressed windows, so they are
+  written verbatim as one flat leaf each under a chunked node — no sampling,
+  no re-encoding, and no zone map, since the terms are in the dictionary's
+  order and not their bytes', so a window's least and greatest bytes would
+  bound no search. The leaves are the windows a file-backed dictionary reads.
+  Each value column takes
+  [`PieceStrategy`](../core/src/io/container/pieces.rs#L34): a chunk reaches
+  it cut into the runs of its window, the values of one section's valued
+  terms or the nulls of the terms between them, and it writes each run of
+  values as a leaf of its own, compressed, and each run of nulls as one
+  constant leaf, however many windows the run spans. Every leaf is then all
+  values or all nulls, where the stock pipeline would cut the column at its
+  own block size and compress nulls and values together.
+- **The window bounds** follow the dictionary as a child of their own,
+  `dictionary:windows`
+  ([`dict_bounds_strategy`](../core/src/io/container/sources.rs#L473)): each
+  window's first and last term, a row a window, in one leaf. A file-backed
+  dictionary reads them at open to find a term's window without decoding
+  one ([file-format.md §5.4](file-format.md#54-how-it-is-stored)).
 - **The predicate counts** take the index children's strategy: one chunk, a
   row per predicate, which the child's source takes when the writer opens
   it, after the quad table, whose chunks an out-of-core build counts as the
@@ -885,7 +959,7 @@ store's *compressed-resident* form (through
   store classes zones as the file it writes does; a copy child's string `g`
   takes its map the same way;
 - each zone map keeps its column's smallest and largest value, its zones'
-  folded once ([`column_bounds`](../core/src/zone_stats/zone_map.rs#L250)), the
+  folded once ([`column_bounds`](../core/src/zone_stats/zone_map.rs#L237)), the
   whole-column level a residual asks first.
 
 The other in-memory adoption, [`from_parts`](../core/src/store/construct.rs#L97)
@@ -977,7 +1051,7 @@ the segment target) are constants, tabulated in [file-format.md §11](file-forma
 | Per-predicate counts, the out-of-core tally and its pair runs | [`core/src/store/predicate_counts.rs`](../core/src/store/predicate_counts.rs), [`builders/predicate_tally.rs`](../core/src/store/builders/predicate_tally.rs), [`runs/pairs.rs`](../core/src/store/builders/runs/pairs.rs) |
 | The build's memory budget, its batches of terms, their merge and the runs' rewrite, the string layouts' block store | [`core/src/store/builders/budget.rs`](../core/src/store/builders/budget.rs), [`batches/mod.rs`](../core/src/store/builders/batches/mod.rs), [`batches/term_merge.rs`](../core/src/store/builders/batches/term_merge.rs), [`batches/rewrite.rs`](../core/src/store/builders/batches/rewrite.rs), [`batches/blocks.rs`](../core/src/store/builders/batches/blocks.rs) |
 | Layout columns | [`core/src/store/layouts/default.rs`](../core/src/store/layouts/default.rs), [`typed_object.rs`](../core/src/store/layouts/typed_object.rs), [`dictionary/codec/mod.rs`](../core/src/store/layouts/dictionary/codec/mod.rs) |
-| Dictionary construction, interning, windows trained and built from sorted terms, spilled windows, the block store's FSST training sample | [`core/src/store/layouts/dictionary/ingest.rs`](../core/src/store/layouts/dictionary/ingest.rs), [`storage/build.rs`](../core/src/store/layouts/dictionary/storage/build.rs), [`sample.rs`](../core/src/store/layouts/dictionary/sample.rs), [`windows.rs`](../core/src/store/layouts/dictionary/windows.rs), [`spilled.rs`](../core/src/store/layouts/dictionary/spilled.rs) |
+| Dictionary construction, interning, the term order and its sort, windows trained and built from sorted terms, the value columns, spilled windows, the block store's FSST training sample | [`core/src/store/layouts/dictionary/ingest.rs`](../core/src/store/layouts/dictionary/ingest.rs), [`order/key.rs`](../core/src/store/layouts/dictionary/order/key.rs), [`order/sort.rs`](../core/src/store/layouts/dictionary/order/sort.rs), [`storage/build.rs`](../core/src/store/layouts/dictionary/storage/build.rs), [`sample.rs`](../core/src/store/layouts/dictionary/sample.rs), [`windows.rs`](../core/src/store/layouts/dictionary/windows.rs), [`values.rs`](../core/src/store/layouts/dictionary/values.rs), [`spilled.rs`](../core/src/store/layouts/dictionary/spilled.rs) |
 | Index children | [`core/src/store/indexes/copy.rs`](../core/src/store/indexes/copy.rs), [`reference.rs`](../core/src/store/indexes/reference.rs), [`components.rs`](../core/src/store/indexes/components.rs) |
 | Write driver and entry points, a store file's atomic replacement at its path | [`core/src/io/write.rs`](../core/src/io/write.rs), [`write/file.rs`](../core/src/io/write/file.rs), [`pending.rs`](../core/src/io/pending.rs) |
 | Container write strategy, component sources, the root gate, wire metadata | [`core/src/io/container/write.rs`](../core/src/io/container/write.rs), [`sources.rs`](../core/src/io/container/sources.rs), [`gate.rs`](../core/src/io/container/gate.rs), [`wire.rs`](../core/src/io/container/wire.rs) |

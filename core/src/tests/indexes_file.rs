@@ -1056,7 +1056,7 @@ async fn test_a_reference_run_leaves_its_ids_to_the_first_read() {
         let (o0, _) = store
             .dict_reader()
             .unwrap()
-            .prefix_range("\"o")
+            .prefix_range("\"")
             .await
             .unwrap();
         let kept = rows

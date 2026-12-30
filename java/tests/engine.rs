@@ -6,8 +6,8 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{
-    Built, JAVA_LIMITS, Quad, as_refs, builds, filter_cases, filter_stores, patterns, probe,
-    quads as make_quads, reference_filter, reference_quads, scan, term, write,
+    Built, JAVA_LIMITS, Quad, as_refs, builds, filter_cases, filter_stores, in_base_order,
+    patterns, probe, quads as make_quads, reference_filter, reference_quads, scan, term, write,
 };
 use vortex_rdf_core::{
     CodePattern, IndexType, LayoutStrategy, Probe, TermPredicate, VortexRdfError,
@@ -60,8 +60,9 @@ fn term_patterns_match_a_scan_on_every_layout() {
 }
 
 /// The per-term read the tests compare the packed transfer against is itself right: on every build, both
-/// residencies and every pattern it gives the scan's rows, once each, in base order (the scan's set is sorted as
-/// the base is, `(s, p, o, g)`) on a build without the copy index, which reads a pattern it serves in its order.
+/// residencies and every pattern it gives the scan's rows, once each, in base order
+/// ([`in_base_order`](common::in_base_order)) on a build without the copy index, which reads a pattern it serves
+/// in its order.
 #[test]
 fn reference_reads_the_scan_on_every_build() {
     let quads = quads();
@@ -87,7 +88,7 @@ fn reference_reads_the_scan_on_every_build() {
                 } else {
                     assert_eq!(
                         rows,
-                        want.into_iter().collect::<Vec<_>>(),
+                        in_base_order(&path, &built, want),
                         "{tag}: base order"
                     );
                 }
@@ -673,13 +674,13 @@ fn a_keep_only_a_pass_answers_waits_and_bounds_the_rows() {
     }
 }
 
-/// A Dictionary file written before the per-predicate counts (core's 0.12.0 fixture) has no distinct counts, and its
-/// row-count hints are core's.
+/// A Dictionary file written without the optional per-predicate counts (core's fixture of one) has no distinct
+/// counts, and its row-count hints are core's.
 #[test]
 fn a_file_without_predicate_counts_has_no_distinct_counts() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../core/src/tests/fixtures/store-dictionary-both-indexes.vortex"
+        "/../core/src/tests/fixtures/store-dictionary-without-counts.vortex"
     );
     for in_memory in [false, true] {
         let store = Store::open(path, in_memory).unwrap();

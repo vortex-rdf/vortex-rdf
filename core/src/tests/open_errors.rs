@@ -284,12 +284,13 @@ async fn test_open_rejects_unknown_dictionary_implementation() {
     }
 }
 
-/// A dictionary component of a version newer than the one this version reads
+/// A dictionary component of a version other than the one this version reads
 /// is rejected at open, with an error that says so, whichever way the store
 /// is opened: a newer writer may lay the child out in a way this reader would
-/// silently misread. The current version, and every older one, still opens.
+/// silently misread, and an earlier one sorted its terms by spelling, where
+/// every search of this reader would miss. The current version opens.
 #[tokio::test]
-async fn test_open_rejects_a_dictionary_version_newer_than_this_version_reads() {
+async fn test_open_rejects_a_dictionary_version_other_than_the_one_this_version_reads() {
     let parts = built_store(dictionary_test_quads(), LayoutStrategy::Dictionary, vec![])
         .await
         .to_serializable_parts()
@@ -303,14 +304,30 @@ async fn test_open_rejects_a_dictionary_version_newer_than_this_version_reads() 
     assert_version_ceiling(
         &parts.array,
         with_version,
-        &[container::DICT_VERSION, container::DICT_VERSION - 1],
-        &[container::DICT_VERSION + 1, 99, u32::MAX],
+        &[container::DICT_VERSION],
+        &[
+            container::DICT_VERSION + 1,
+            99,
+            u32::MAX,
+            container::DICT_VERSION - 1,
+            1,
+        ],
         |version| {
-            vec![
-                format!("dictionary component is version {version}"),
-                format!("reads up to version {}", container::DICT_VERSION),
-                "newer vortex-rdf".to_string(),
-            ]
+            let found = format!("dictionary component is version {version}");
+            if version > container::DICT_VERSION {
+                vec![
+                    found,
+                    format!("reads up to version {}", container::DICT_VERSION),
+                    "newer vortex-rdf".to_string(),
+                ]
+            } else {
+                vec![
+                    found,
+                    "sorted by spelling".to_string(),
+                    format!("reads version {} only", container::DICT_VERSION),
+                    "build the store again".to_string(),
+                ]
+            }
         },
     )
     .await;

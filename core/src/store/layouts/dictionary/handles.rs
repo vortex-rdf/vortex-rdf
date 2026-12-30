@@ -12,6 +12,7 @@ use crate::store::layouts::{PatternCodes, QuadPattern};
 use crate::store::schema::TermCode;
 
 use super::FileBackedDict;
+use super::order::TypeSectionMap;
 use super::predicates::{KindRanges, TermPredicate};
 use super::term_dict::TermDictionary;
 
@@ -195,25 +196,38 @@ impl DictSnapshot {
         self.0.decode_many_with(codes, visit);
     }
 
-    /// The code of the first term not below `term` in byte order: a present
+    /// The code of the first term not below `term` in the dictionary's
+    /// order (by type, then by value: see [`sections`](Self::sections)),
+    /// `term` standing where its own type and value put it: a present
     /// term's own code, or where an absent one would sort; the dictionary's
     /// size when every term is below it.
     pub fn lower_bound(&self, term: &str) -> TermCode {
-        self.0.lower_bound(term.as_bytes())
+        self.0.lower_bound(term)
     }
 
     /// The half-open code range `(lo, hi)` of the terms spelled with
-    /// `prefix`. Codes are lexicographic ranks of the N-Triples spelling, so
-    /// a term kind (`"` for literals, `<` for IRIs, `_:` for blank nodes)
-    /// and an IRI namespace (`<http://example.org/`) are each one range.
-    pub fn prefix_range(&self, prefix: &str) -> (TermCode, TermCode) {
-        let range = self.0.prefix_range(prefix);
-        (range.start, range.end)
+    /// `prefix`: a term kind's (`"` for literals, `<` for IRIs, `_` for
+    /// blank nodes), or the IRIs or the blank nodes spelled with a longer
+    /// prefix (an IRI namespace, `<http://example.org/`), which sort by
+    /// their text. Literals sort by type and value, so the literals spelled
+    /// with a longer prefix are not one range: an
+    /// [`InvalidInput`](crate::VortexRdfError::InvalidInput) error.
+    pub fn prefix_range(&self, prefix: &str) -> Result<(TermCode, TermCode)> {
+        let range = self.0.prefix_range(prefix)?;
+        Ok((range.start, range.end))
     }
 
     /// The code ranges of the term kinds.
     pub fn kind_ranges(&self) -> KindRanges {
         self.0.kind_ranges().clone()
+    }
+
+    /// The type section map: the dictionary's sections in code order, each
+    /// the terms of one class and one language tag or datatype. Codes rank
+    /// the terms by section, and inside one by value or by text, so a type's
+    /// terms are a code range read off the map with no term read.
+    pub fn sections(&self) -> &TypeSectionMap {
+        self.0.sections()
     }
 
     /// `predicate` over the candidate `codes`, which must ascend strictly
@@ -342,25 +356,35 @@ impl DictReader {
     /// See [`DictSnapshot::lower_bound`].
     pub async fn lower_bound(&self, term: &str) -> Result<TermCode> {
         match &self.0 {
-            DictAccess::Resident(dict) => Ok(dict.lower_bound(term.as_bytes())),
-            DictAccess::FileBacked(dict) => dict.lower_bound(term.as_bytes()).await,
+            DictAccess::Resident(dict) => Ok(dict.lower_bound(term)),
+            DictAccess::FileBacked(dict) => dict.lower_bound(term).await,
         }
     }
 
     /// See [`DictSnapshot::prefix_range`].
     pub async fn prefix_range(&self, prefix: &str) -> Result<(TermCode, TermCode)> {
         let range = match &self.0 {
-            DictAccess::Resident(dict) => dict.prefix_range(prefix),
+            DictAccess::Resident(dict) => dict.prefix_range(prefix)?,
             DictAccess::FileBacked(dict) => dict.prefix_range(prefix).await?,
         };
         Ok((range.start, range.end))
     }
 
-    /// See [`DictSnapshot::kind_ranges`].
+    /// See [`DictSnapshot::kind_ranges`]. Read off the type section map,
+    /// which both forms hold: no term is read.
     pub async fn kind_ranges(&self) -> Result<KindRanges> {
+        Ok(match &self.0 {
+            DictAccess::Resident(dict) => dict.kind_ranges().clone(),
+            DictAccess::FileBacked(dict) => dict.kind_ranges().clone(),
+        })
+    }
+
+    /// See [`DictSnapshot::sections`]. Both forms hold the map: nothing is
+    /// read.
+    pub fn sections(&self) -> &TypeSectionMap {
         match &self.0 {
-            DictAccess::Resident(dict) => Ok(dict.kind_ranges().clone()),
-            DictAccess::FileBacked(dict) => dict.kind_ranges().await,
+            DictAccess::Resident(dict) => dict.sections(),
+            DictAccess::FileBacked(dict) => dict.sections(),
         }
     }
 

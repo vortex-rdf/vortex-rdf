@@ -1,6 +1,7 @@
 use super::*;
 use crate::observe::{Event, Recorder};
 use crate::store::builders::DEFAULT_FAN_IN;
+use crate::store::builders::interner::TermOrder;
 
 impl TermSink for Vec<String> {
     fn push(&mut self, term: &str) -> Result<()> {
@@ -66,7 +67,7 @@ fn the_merge_ranks_each_distinct_term_once_in_byte_order() {
             .map(|(b, terms)| write_batch(dir.path(), b, terms))
             .collect();
         let mut sink = Vec::new();
-        let ranks = merge_terms(dir.path(), &batches, fan_in, &mut sink).unwrap();
+        let ranks = merge_terms(dir.path(), &batches, fan_in, TermOrder::Bytes, &mut sink).unwrap();
         assert_eq!(sink, MERGED, "fan-in {fan_in}");
         assert_eq!(ranks.len, 7);
         assert_eq!(ranks.starts, [0, 4, 8]);
@@ -99,7 +100,7 @@ fn the_merge_opens_at_most_fan_in_runs() {
         .collect();
     let rec = Recorder::start();
     let mut sink = Vec::new();
-    let ranks = merge_terms(dir.path(), &batches, 2, &mut sink).unwrap();
+    let ranks = merge_terms(dir.path(), &batches, 2, TermOrder::Bytes, &mut sink).unwrap();
     assert_eq!(ranks.len, 11);
     let (mut open, mut most) = (0usize, 0usize);
     let mut merges = Vec::new();
@@ -128,7 +129,8 @@ fn a_corrupt_term_file_fails_the_merge() {
     let path = dir.path().join("terms_0.bin");
     let bytes = std::fs::read(&path).unwrap();
     std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
-    let error = merge_terms(dir.path(), &batches, 2, &mut Vec::new()).unwrap_err();
+    let error =
+        merge_terms(dir.path(), &batches, 2, TermOrder::Bytes, &mut Vec::new()).unwrap_err();
     assert!(
         matches!(&error, VortexRdfError::Deserialization(m) if m.contains("EOF")),
         "{error}"
@@ -137,7 +139,8 @@ fn a_corrupt_term_file_fails_the_merge() {
     let dir = tempfile::tempdir().unwrap();
     let mut batches = [write_batch(dir.path(), 0, &["<a>", "<b>"])];
     batches[0].terms = 1;
-    let error = merge_terms(dir.path(), &batches, 2, &mut Vec::new()).unwrap_err();
+    let error =
+        merge_terms(dir.path(), &batches, 2, TermOrder::Bytes, &mut Vec::new()).unwrap_err();
     assert!(
         matches!(&error, VortexRdfError::Deserialization(m)
             if m == "spilled term of batch 0 is at 1, where its 1 terms put 1"),
@@ -145,20 +148,151 @@ fn a_corrupt_term_file_fails_the_merge() {
     );
 }
 
-/// A term file out of byte order fails the merge with a
+/// A term file out of the build's order fails the merge with a
 /// `Deserialization` error rather than building a dictionary out of
-/// order.
+/// order: out of byte order under it, and in byte order but out of the
+/// dictionary's under that one.
 #[test]
-fn a_term_file_out_of_byte_order_fails_the_merge() {
-    let dir = tempfile::tempdir().unwrap();
-    let batches = [
-        write_batch(dir.path(), 0, &["<a>", "<c>"]),
-        write_batch(dir.path(), 1, &["<d>", "<b>"]),
+fn a_term_file_out_of_order_fails_the_merge() {
+    let cases: [(TermOrder, [&[&str]; 2]); 2] = [
+        (TermOrder::Bytes, [&["<a>", "<c>"], &["<d>", "<b>"]]),
+        (
+            TermOrder::Dictionary,
+            [&["\"b\"", "<a>"], &["<a>", "\"c\""]],
+        ),
     ];
-    let error = merge_terms(dir.path(), &batches, 2, &mut Vec::new()).unwrap_err();
-    assert!(
-        matches!(&error, VortexRdfError::Deserialization(m)
-            if m == "spilled terms are out of byte order"),
-        "{error}"
-    );
+    for (order, files) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let batches = [
+            write_batch(dir.path(), 0, files[0]),
+            write_batch(dir.path(), 1, files[1]),
+        ];
+        let error = merge_terms(dir.path(), &batches, 2, order, &mut Vec::new()).unwrap_err();
+        assert!(
+            matches!(&error, VortexRdfError::Deserialization(m)
+                if m == "spilled terms are out of order"),
+            "{order:?}: {error}"
+        );
+    }
+}
+
+/// Three batches sharing terms, each in the dictionary's order: by type,
+/// then by value, where their bytes order them otherwise.
+const TYPED_BATCHES: [&[&str]; 3] = [
+    &[
+        "",
+        "\"b\"",
+        "\"9\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "<a>",
+    ],
+    &[
+        "\"a\"",
+        "\"b\"",
+        "\"a\"@en",
+        "\"010\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "\"x\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "_:b",
+    ],
+    &[
+        "",
+        "\"a\"@en",
+        "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "<a>",
+        "<b>",
+    ],
+];
+
+/// The union of [`TYPED_BATCHES`], in the dictionary's order.
+const TYPED_MERGED: [&str; 11] = [
+    "",
+    "\"a\"",
+    "\"b\"",
+    "\"a\"@en",
+    "\"9\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+    "\"010\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+    "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+    "\"x\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+    "<a>",
+    "<b>",
+    "_:b",
+];
+
+/// A Dictionary build's batches merge in the dictionary's order: each
+/// distinct term reaches the sink once, in that order, and each batch's
+/// terms read back their global ranks, whether the term files merge at once
+/// or two at a time, a pre-merged run's terms keyed again as they are read.
+#[test]
+fn the_merge_ranks_each_distinct_term_once_in_the_dictionarys_order() {
+    use crate::store::layouts::dictionary::order::cmp_terms;
+
+    // The fixtures are in the order, and their bytes are not.
+    for terms in TYPED_BATCHES.iter().chain([&TYPED_MERGED.as_slice()]) {
+        assert!(
+            terms
+                .windows(2)
+                .all(|pair| cmp_terms(pair[0], pair[1]).is_lt())
+        );
+    }
+    assert!(TYPED_MERGED.windows(2).any(|pair| pair[0] > pair[1]));
+    for fan_in in [DEFAULT_FAN_IN, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let batches: Vec<ClosedBatch> = TYPED_BATCHES
+            .iter()
+            .enumerate()
+            .map(|(b, terms)| write_batch(dir.path(), b, terms))
+            .collect();
+        let mut sink = Vec::new();
+        let ranks = merge_terms(
+            dir.path(),
+            &batches,
+            fan_in,
+            TermOrder::Dictionary,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(sink, TYPED_MERGED, "fan-in {fan_in}");
+        assert_eq!(ranks.len, 11);
+        for (b, terms) in TYPED_BATCHES.iter().enumerate() {
+            let want: Vec<u64> = terms
+                .iter()
+                .map(|term| TYPED_MERGED.iter().position(|t| t == term).unwrap() as u64)
+                .collect();
+            assert_eq!(ranks.granks_of(b, terms.len()).unwrap(), want, "batch {b}");
+        }
+    }
+}
+
+/// A spilled term that is not UTF-8 has no key: it fails a merge in the
+/// dictionary's order with a `Deserialization` error as it is read, first
+/// of its run or after another term.
+#[test]
+fn a_term_that_is_not_utf8_fails_a_merge_in_the_dictionarys_order() {
+    for first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let batches = [
+            write_batch(dir.path(), 0, &["<a>", "<b>"]),
+            write_batch(dir.path(), 1, &["<a>", "<c>"]),
+        ];
+        let path = dir.path().join("terms_0.bin");
+        let mut bytes = std::fs::read(&path).unwrap();
+        // The second byte of a term's three: the first term's, or the
+        // second's.
+        let at = if first { 5 } else { 12 };
+        assert_eq!(bytes[at], if first { b'a' } else { b'b' });
+        bytes[at] = 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+        let error = merge_terms(
+            dir.path(),
+            &batches,
+            2,
+            TermOrder::Dictionary,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, VortexRdfError::Deserialization(m) if m.contains("not UTF-8")),
+            "first {first}: {error}"
+        );
+    }
 }

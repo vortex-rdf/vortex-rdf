@@ -6,7 +6,7 @@
 use super::spill_runs::{run_files_seen, spill_quads, store_bytes_from};
 use super::*;
 use crate::store::RawQuad;
-use crate::store::builders::interner::TermInterner;
+use crate::store::builders::interner::{TermInterner, TermOrder};
 use crate::store::builders::runs::RankWidth;
 use crate::store::builders::{BuildSizes, DEFAULT_FAN_IN, sorted_stream};
 use crate::store::test_hooks::{ForcedBlockCache, ForcedRankWidth, ForcedTermShare};
@@ -75,9 +75,9 @@ fn sizes(fan_in: usize) -> BuildSizes {
 }
 
 /// What a batch costs once it holds the terms of `quads`, interned into a
-/// fresh interner.
+/// fresh interner of [`LAYOUT`]'s builds.
 fn cost_of(quads: &[RawQuad]) -> u64 {
-    let mut terms = TermInterner::new();
+    let mut terms = TermInterner::new(TermOrder::of(LAYOUT));
     for quad in quads {
         terms.intern_quad(quad.clone());
     }
@@ -236,7 +236,9 @@ async fn written_counts(bytes: Vec<u8>) -> crate::store::predicate_counts::Predi
         required: false,
         sorted: true,
         bracketed_iris: false,
+        sections: None,
         dtype: PredicateStats::dtype(),
+        rules: Default::default(),
     };
     assert_eq!(components[slot], descriptor);
     let file = crate::session::VORTEX_SESSION
@@ -394,7 +396,7 @@ async fn a_one_block_cache_reads_each_block_once_a_chunk() {
 #[tokio::test]
 async fn a_batch_closes_exactly_at_its_share() {
     let quads = batch_quads();
-    let mut terms = TermInterner::new();
+    let mut terms = TermInterner::new(TermOrder::of(LAYOUT));
     for quad in &quads[..3] {
         terms.intern_quad(quad.clone());
     }

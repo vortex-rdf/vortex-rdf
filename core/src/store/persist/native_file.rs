@@ -21,6 +21,7 @@ use vortex_layout::{Layout, LayoutReaderRef, LayoutRef};
 use super::memo::{BoundExprMemo, BoundedMemo, ChunkMemo, ColumnHandle};
 use crate::io::container::{self, RdfStoreLayoutVTable};
 use crate::io::file::OpenedFile;
+use crate::store::layouts::dictionary::TypeSectionMap;
 use crate::store::persist::open::{ComponentRoster, IndexChild};
 use crate::store::query::located::LocatedTables;
 use crate::store::resident::CodeTable;
@@ -444,6 +445,12 @@ impl NativeStoreFile {
         self.roster.dict_bracketed_iris
     }
 
+    /// The dictionary child's type section map (its descriptor's
+    /// `sections`), its first section at code 0; no sections without one.
+    pub(crate) fn dict_sections(&self) -> &TypeSectionMap {
+        &self.roster.dict_sections
+    }
+
     /// The known index children of the file's roster, in inventory order.
     pub(in crate::store) fn index_children(&self) -> &[IndexChild] {
         &self.roster.index_children
@@ -464,6 +471,16 @@ impl NativeStoreFile {
     pub(crate) fn component_reader(&self, name: &str) -> VortexResult<Option<LayoutReaderRef>> {
         self.slot_of(name)
             .map(|slot| self.slot_reader(slot))
+            .transpose()
+    }
+
+    /// The layout of the roster's `dictionary:windows` child, the bounds of
+    /// the dictionary child's windows; `None` when the roster holds none.
+    #[cfg(feature = "file-io")]
+    pub(crate) fn dict_bounds_layout(&self) -> VortexResult<Option<LayoutRef>> {
+        self.roster
+            .dict_bounds
+            .map(|slot| self.slot_layout(slot))
             .transpose()
     }
 

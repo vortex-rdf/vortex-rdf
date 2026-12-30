@@ -83,8 +83,10 @@ and compare the full N-Triples term (`<http://example.org/alice>`), and `""` is
 the default graph.
 
 Under the `Dictionary` layout every column holds the term's
-position in the sorted dictionary instead, and the examples quote those codes
-wherever a probe value is one:
+position in the dictionary instead, whose terms are sorted by type and then
+by value ([file-format.md §5.1](file-format.md#51-the-order)): the default
+graph's `""` first, then the literals, then the IRIs in the order of their
+text. The examples quote those codes wherever a probe value is one:
 
 | code | term |
 |---|---|
@@ -141,8 +143,8 @@ perform I/O, and the only reason the prelude is async at all.
 |---|---|---|---|
 | `Default` | — | nothing: the witness only holds the layout (never suspends) | the N-Triples string |
 | `TypedObject` | — | nothing: the witness only holds the layout (never suspends) | the N-Triples string; the object decomposes into `o_kind`/`o_value`/`o_datatype`/`o_lang` |
-| `Dictionary` | in-memory | seeds the role cache by in-memory binary search, role by role in `s`, `p`, `o`, `g` order, stopping at the first term the dictionary lacks: the pattern is then provably empty, and no stage reads the roles after it | `u64` code |
-| `Dictionary` | file-backed | one window search of the mapped dictionary child per bound role, all **concurrent** (`join_all`), seeding every bound role | `u64` code |
+| `Dictionary` | in-memory | seeds the role cache by an in-memory search of each term's section of the dictionary ([§15.4](#154-predicates-and-the-dictionary-handle)), role by role in `s`, `p`, `o`, `g` order, stopping at the first term the dictionary lacks: the pattern is then provably empty, and no stage reads the roles after it | `u64` code |
+| `Dictionary` | file-backed | one search per bound role, bounded to the term's section and then to a window of the mapped dictionary child, all **concurrent** (`join_all`), seeding every bound role | `u64` code |
 
 What the witness saves is likewise layout-dependent. Its **role cache holds
 codes**, so under `Dictionary` a fully-bound pattern costs one dictionary search
@@ -164,7 +166,7 @@ as:
 |---|---|---|
 | `Default` | nothing | `s = "<http://example.org/alice>"`, `o = "\"Alice\""` |
 | `TypedObject` | nothing | `s = "<http://example.org/alice>"`, `o_kind = 2u8`, `o_value = "Alice"` |
-| `Dictionary` | `s → 2`, `o → 1` — two binary searches of the dictionary | `s = 2u64`, `o = 1u64` |
+| `Dictionary` | `s → 2`, `o → 1` — two searches of the dictionary, each inside its term's section | `s = 2u64`, `o = 1u64` |
 
 The string layouts compare one column per bound role; `TypedObject` is the
 exception, expanding a bound object into the 2–4 sub-column equalities its
@@ -224,7 +226,7 @@ in** from the pattern: it constrains nothing. The backend keeps the exact
 bounds of the base's graph column
 ([`column_bounds`](../core/src/store/view/mod.rs#L59): an in-memory base's
 zone map, a file's footer), and when both are the bound graph's code
-([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L433)), every row of the
+([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L420)), every row of the
 base is in that graph, whatever rows the view selects.
 Kept, the graph would be a term an index's run does not answer: in memory it
 is checked inside a serving index's run or compared by stage 3, which costs
@@ -491,14 +493,14 @@ base's columns settle what they can: each code column's zone map (below)
 keeps its exact smallest and largest code (a string column's, the least and
 greatest of its zones' bounds,
 [`StringZones::on_column`](../core/src/zone_stats/strings.rs#L196))
-([`column_bounds`](../core/src/zone_stats/zone_map.rs#L250)). A code outside
+([`column_bounds`](../core/src/zone_stats/zone_map.rs#L237)). A code outside
 its column's bounds leaves the selection no row; bounds that are both the
 code drop the equality from the compare; with no equality left the
 selection is the answer, compared nowhere
 ([`ask_statistics`](../core/src/store/scan/residual/statistics.rs#L54)). The rule for
 `x = c` on exact bounds is one function, which a file's located runs apply
 too, at the footer and zone by zone
-([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L433)): it refutes where
+([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L420)): it refutes where
 Vortex's own falsifier of `x = c` does and proves where its satisfier does
 (on a column without nulls). It reads the bounds directly: building and evaluating
 Vortex's proofs costs tens of µs per residual, more than many whole
@@ -521,7 +523,7 @@ them from the file's zone tables, so no query pays for them. A base without
 them (one loaded from a file written in flat leaves) skips this step. Over a
 selection wider than a zone, the zones it touches are classed against the
 equalities left ([`Classes`](../core/src/store/scan/residual/statistics.rs#L117),
-[`ColumnZones::holds`](../core/src/zone_stats/zone_map.rs#L276),
+[`ColumnZones::holds`](../core/src/zone_stats/zone_map.rs#L263),
 [`StringZones::holds`](../core/src/zone_stats/strings.rs#L183)): "none"
 where a value lies outside a zone's bounds (a term below its smallest value
 or above a known largest) or the zone's recorded graphs lack it, "all" where
@@ -1609,9 +1611,12 @@ batch form in [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs
 `keep(column, &Keep)` narrows a Dictionary-layout view to the rows whose
 code in `column` the keep admits — `Keep::Set` (ascending, unique) or
 `Keep::Range(lo, hi)`.
-Codes rank the dictionary's spellings in byte order, so a term kind
-(`"`, `<`, `_:`) and an IRI namespace are each one range
-(`DictReader::prefix_range`), and the passed codes of a predicate evaluated
+Codes rank the dictionary's terms by type and then by value
+([file-format.md §5.1](file-format.md#51-the-order)), so a term kind
+(literals, IRIs, blank nodes), the literals of one language tag or of one
+datatype (`DictReader::sections`) and an IRI namespace
+(`DictReader::prefix_range`) are each one range, and the passed codes of a
+predicate evaluated
 over candidates (`DictReader::filter_codes`) are a set. The keep is applied
 *after* the pattern, never through the pattern compiler. A served view (a
 `secondary-by-copy` index's match, or a window, keep, partition or chained
@@ -2056,6 +2061,31 @@ conjunction's IRIs by their code range. Kinds:
 fails only where the native rule is certain, and is undecided wherever the
 engine may read it differently.
 
+The handle also gives the order the codes rank the terms in.
+`sections()` is the dictionary's type section map
+([`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs#L94),
+[file-format.md §5.2](file-format.md#52-the-type-section-map)), which both
+residencies hold, so no call on it reads a term: the sections in code order,
+each the terms of one class and of one language tag or datatype
+([`TypeSection`](../core/src/store/layouts/dictionary/order/sections.rs#L115):
+its `class`, its `label`, its `codes`, split into the `valued` part, in the
+value's order, and the `tail`, and the value `column` its valued terms
+fill). `find(class, label)` gives the section of a tag or a datatype,
+`codes_of_class` the range of a class, `section_of_code` the section a code
+is in, and `lang_range(range)` the sections whose tags `langMatches` matches
+against a range, beside those it leaves undecided.
+`kind_ranges()` is read off the same map. `lower_bound(term)` is the code of
+the first term not below `term` in the order, `term` standing where its own
+type and value put it; `prefix_range(prefix)` is the range of a term kind
+(`"`, `<`, `_`) or of the IRIs or blank nodes spelled with a longer prefix,
+which sort by their text. The literals spelled with a longer prefix are not
+one range, since literals sort by type and value: an `InvalidInput` error.
+A lookup first bounds its term to its section's part, read off the map, and
+searches there: a resident dictionary finds a term that has a value by the
+value, in its column, and decodes terms only among those of that value; a
+file-backed one searches by the terms, in the windows the part spans
+([file-format.md §5.4](file-format.md#54-how-it-is-stored)).
+
 The `num_*` kinds follow SPARQL 1.1, which maps `<`, `<=`, `>`, `>=`, `=` and
 `!=` between numbers to XPath's `op:numeric-*` operators: an `xsd:float` is a
 single-precision value, an integer or a decimal meets a float as a float and a
@@ -2242,7 +2272,7 @@ taken as one ascending run, unsorted, whatever their length.
 | `empty_view` | [`core/src/store/mod.rs`](../core/src/store/mod.rs) |
 | `size`, `size_capped`, `exists`, `selection_count` | [`core/src/store/read/count.rs`](../core/src/store/read/count.rs) |
 | `Probe` (with `Probe::parse`, `Probe::from_slots`), `count_many`, `default_lookahead`, `run_probe`, `count_probe` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs), [`batch/probe.rs`](../core/src/store/query/batch/probe.rs) |
-| `DictReader`, `DictSnapshot`, `prefix_range`, tolerant `encode` | [`core/src/store/layouts/dictionary/handles.rs`](../core/src/store/layouts/dictionary/handles.rs), [`term_dict.rs`](../core/src/store/layouts/dictionary/term_dict.rs) |
+| `DictReader`, `DictSnapshot`, `sections`, `prefix_range`, tolerant `encode` | [`core/src/store/layouts/dictionary/handles.rs`](../core/src/store/layouts/dictionary/handles.rs), [`order/sections.rs`](../core/src/store/layouts/dictionary/order/sections.rs), [`order/key.rs`](../core/src/store/layouts/dictionary/order/key.rs), [`term_dict.rs`](../core/src/store/layouts/dictionary/term_dict.rs) |
 | `TermPredicate`, `Verdict`, `KindRanges`, the verdict rules, the regex subset | [`core/src/store/layouts/dictionary/predicates/mod.rs`](../core/src/store/layouts/dictionary/predicates/mod.rs), [`numeric.rs`](../core/src/store/layouts/dictionary/predicates/numeric.rs), [`literal.rs`](../core/src/store/layouts/dictionary/predicates/literal.rs), [`text.rs`](../core/src/store/layouts/dictionary/predicates/text.rs), [`regex_filter/mod.rs`](../core/src/store/layouts/dictionary/predicates/regex_filter/mod.rs) |
 | The RDF/XSD datatype IRIs the predicates and the TypedObject layout share | [`core/src/common/vocab.rs`](../core/src/common/vocab.rs) |
 | Column kernels (`distinct_first_seen`, `value_counts`, `take`, `equi_join_indices`) | [`core/src/columns/mod.rs`](../core/src/columns/mod.rs), [`join.rs`](../core/src/columns/join.rs) |

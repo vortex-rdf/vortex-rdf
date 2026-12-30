@@ -282,6 +282,87 @@ fn operand(lit: &LiteralView<'_>) -> Operand {
     parse_number(&lexical, kind).into()
 }
 
+/// The value type an XSD numeric datatype's values are held in: the 13
+/// integer types in one, `xsd:decimal`, `xsd:float` and `xsd:double` in one
+/// each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NumericType {
+    Int,
+    Decimal,
+    Float,
+    Double,
+}
+
+/// The value type of the numeric datatype `datatype` names, or `None` for
+/// any other IRI.
+pub(crate) fn numeric_type(datatype: &str) -> Option<NumericType> {
+    numeric_kind(datatype).map(|kind| match kind {
+        NumKind::Int(..) => NumericType::Int,
+        NumKind::Decimal => NumericType::Decimal,
+        NumKind::Float => NumericType::Float,
+        NumKind::Double => NumericType::Double,
+    })
+}
+
+/// A numeric literal's value as a value column holds it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum NumericValue {
+    Int(i64),
+    /// In units of 10^-18, below 10^38 in magnitude: what a decimal of
+    /// precision 38 and scale 18 holds.
+    Decimal(i128),
+    Float(f32),
+    Double(f64),
+}
+
+/// The bound a decimal's units of 10^-18 stay below in a column of
+/// precision 38.
+const DECIMAL_COLUMN_BOUND: u128 = 10u128.pow(38);
+
+/// The value `lit` has in its datatype's value column: the number a numeric
+/// comparison reads from it ([`Operand::Number`]), where the column holds
+/// that number. `None` for a literal of another datatype, one without a
+/// number of the model, and a decimal of 10^20 or more in magnitude.
+pub(crate) fn numeric_value(lit: &LiteralView<'_>) -> Option<NumericValue> {
+    let Operand::Number(value) = operand(lit) else {
+        return None;
+    };
+    match value {
+        Num::Int(i) => i64::try_from(i).ok().map(NumericValue::Int),
+        Num::Dec { .. } => value
+            .fixed()
+            .filter(|fixed| fixed.unsigned_abs() < DECIMAL_COLUMN_BOUND)
+            .map(NumericValue::Decimal),
+        Num::Float(f) => Some(NumericValue::Float(f)),
+        Num::Double(f) => Some(NumericValue::Double(f)),
+    }
+}
+
+/// Whether a decimal of `units` of 10^-18 has a fraction of more than 15
+/// significant digits: a mantissa no double holds exactly, which
+/// [`promote_to_double`] leaves to the engine. An integer of any length is
+/// not one.
+pub(crate) fn decimal_has_long_fraction(units: i128) -> bool {
+    let mut mantissa = units.unsigned_abs();
+    let mut scale = MAX_DECIDED_SCALE;
+    while scale > 0 && mantissa.is_multiple_of(10) {
+        mantissa /= 10;
+        scale -= 1;
+    }
+    scale > 0 && mantissa >= F64_EXACT_MANTISSA
+}
+
+/// The finite number `lexical` spells in `xsd:double`'s grammar, which is
+/// what `xsd:double(xsd:string(?x))` reads from a literal of any datatype.
+/// `None` for any other text, and for `INF`, `NaN` and a number past a
+/// double's range.
+pub(crate) fn spelled_number(lexical: &str) -> Option<f64> {
+    match parse_number(lexical, NumKind::Double) {
+        Parsed::Value(Num::Double(value)) => Some(value),
+        _ => None,
+    }
+}
+
 impl From<Parsed> for Operand {
     fn from(parsed: Parsed) -> Self {
         match parsed {

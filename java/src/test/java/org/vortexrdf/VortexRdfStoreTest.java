@@ -18,7 +18,9 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -67,8 +69,8 @@ class VortexRdfStoreTest {
 		return rows.stream().map(VortexRdfStoreTest::key).collect(Collectors.toCollection(TreeSet::new));
 	}
 
-	/** The oracle's rows matching a pattern, tab-joined, in the oracle's order. */
-	static List<String> inOracleOrder(String[] pattern) {
+	/** The oracle's rows matching a pattern, in the oracle's order. */
+	private static List<String[]> matching(String[] pattern) {
 		return quads.stream().filter(q -> {
 			for (int i = 0; i < 4; i++) {
 				if (pattern[i] != null && !pattern[i].equals(q[i])) {
@@ -76,7 +78,29 @@ class VortexRdfStoreTest {
 				}
 			}
 			return true;
-		}).map(VortexRdfStoreTest::key).collect(Collectors.toList());
+		}).collect(Collectors.toList());
+	}
+
+	/** The oracle's rows matching a pattern, tab-joined, in the oracle's order. */
+	static List<String> inOracleOrder(String[] pattern) {
+		return matching(pattern).stream().map(VortexRdfStoreTest::key).collect(Collectors.toList());
+	}
+
+	/**
+	 * The oracle's rows matching a pattern, tab-joined, in the order {@code store} holds its base rows: by their terms'
+	 * codes under the Dictionary layout, which rank a term by its type and then its value, and by their spellings, the
+	 * oracle's order, under any other.
+	 */
+	static List<String> inBaseOrder(VortexRdfStore store, String[] pattern) {
+		List<String[]> rows = matching(pattern);
+		store.dictionary().ifPresent(dict -> {
+			Map<String[], long[]> codes = new IdentityHashMap<>();
+			for (String[] row : rows) {
+				codes.put(row, Arrays.stream(row).mapToLong(dict::encode).toArray());
+			}
+			rows.sort(Comparator.comparing(codes::get, Arrays::compare));
+		});
+		return rows.stream().map(VortexRdfStoreTest::key).collect(Collectors.toList());
 	}
 
 	/** The oracle's quads matching a pattern, as a set. */
