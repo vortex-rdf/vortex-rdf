@@ -1127,8 +1127,9 @@ fn parse_rejects_malformed() {
     assert!(TermPredicate::parse("num_lt", &typed("0.1", "float")).is_ok());
 }
 
-/// Spellings covering every kind, escapes, single-precision floats and the
-/// 64-bit long rule, in a Dictionary store.
+/// Spellings covering every kind, escapes, single-precision floats, the
+/// 64-bit long rule, and dates and dateTimes with a timezone, without one
+/// and ill-typed, in a Dictionary store.
 async fn predicate_store() -> VortexRdfStore {
     let mut quads = dictionary_test_quads();
     let s = iri_subject("typed");
@@ -1149,6 +1150,16 @@ async fn predicate_store() -> VortexRdfStore {
         typed("99999999999999999999", "long"),
         typed("-1", "unsignedLong"),
         typed("7", "long"),
+        typed("2008-06-20T00:00:00Z", "dateTime"),
+        typed("2008-06-20T02:00:00+02:00", "dateTime"),
+        typed("2008-06-19T23:59:59.5Z", "dateTime"),
+        typed("2008-06-20T00:00:00", "dateTime"),
+        typed("yesterday", "dateTime"),
+        typed("2008-06-20Z", "date"),
+        typed("2008-06-20+14:00", "date"),
+        typed("2008-06-19", "date"),
+        typed("2008-06-20", "date"),
+        typed("2008-02-30", "date"),
         "\"abc\"@en".to_string(),
         "\"abc\"@en-us".to_string(),
         "\"Abc\"".to_string(),
@@ -1208,6 +1219,10 @@ async fn filter_codes_matches_eval() {
             "num_le",
             "\"8.533622741699219\"^^<http://www.w3.org/2001/XMLSchema#float>",
         ),
+        ("datetime_ge", "2008-06-20T00:00:00Z"),
+        ("datetime_ne", "2008-06-20T00:00:00Z"),
+        ("date_lt", "2008-06-20"),
+        ("date_eq", "2008-06-20Z"),
     ]
     .map(|(kind, arg)| (kind, arg.to_owned(), TextOptions::default()))
     .into();

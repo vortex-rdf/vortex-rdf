@@ -76,7 +76,11 @@ impl TermPredicate {
             // Term inequality holds for every non-literal; any other
             // comparison of one, and its datatype or language, is a type
             // error.
-            TermPredicate::Num(NumOp::Ne, _) if kind != Kind::Literal => All(Verdict::True),
+            TermPredicate::Num(NumOp::Ne, _) | TermPredicate::Temporal(NumOp::Ne, _)
+                if kind != Kind::Literal =>
+            {
+                All(Verdict::True)
+            }
             _ if kind != Kind::Literal => All(Verdict::False),
             // A literal that does not split has no suffix to read.
             _ if class == TermClass::Malformed => All(Verdict::Unknown),
@@ -96,6 +100,10 @@ impl TermPredicate {
                 // to the engine.
                 TermClass::Numeric => All(Verdict::Unknown),
                 _ => All(number.without_value(*op, datatype_of(class, label))),
+            },
+            TermPredicate::Temporal(op, constant) => match class {
+                TermClass::Temporal if constant.is_of(label) => ByText,
+                _ => All(constant.without_value(*op, datatype_of(class, label))),
             },
         }
     }

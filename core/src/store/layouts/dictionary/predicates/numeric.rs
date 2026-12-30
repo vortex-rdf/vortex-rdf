@@ -282,6 +282,15 @@ pub(crate) struct Standing {
 }
 
 impl Standing {
+    /// The standing of a value the model orders: the two orderings it may
+    /// take against the constant.
+    pub(super) fn of([p, q]: [Ordering; 2]) -> Self {
+        Self {
+            rank: (1 + p as i8 + 1 + q as i8 + 1) as u8,
+            orderings: Some([p, q]),
+        }
+    }
+
     /// The rank, which orders the standings of one column's values.
     pub(crate) fn rank(self) -> u8 {
         self.rank
@@ -294,6 +303,20 @@ impl Standing {
             Some([p, q]) if op.apply(p) == op.apply(q) => op.apply(p),
             _ => Verdict::Unknown,
         }
+    }
+}
+
+/// The verdict of `lit <op> constant` for a literal with no value to compare
+/// with the constant's: ordering the two is a type error, and `=`'s term
+/// equality is a type error for the spec and false or an error for Oxigraph,
+/// so each fails. `!=` falls back to RDF term inequality, which the spec
+/// makes a type error between two literals that are not the same term, while
+/// Oxigraph, knowing both datatypes, answers that the terms differ: the
+/// engine decides.
+pub(super) fn no_value(op: NumOp) -> Verdict {
+    match op {
+        NumOp::Ne => Verdict::Unknown,
+        NumOp::Lt | NumOp::Le | NumOp::Gt | NumOp::Ge | NumOp::Eq => Verdict::False,
     }
 }
 
@@ -547,17 +570,14 @@ impl Number {
 
     /// Where `value` stands against the constant.
     fn against(&self, value: Num) -> Standing {
-        let orderings = compare_nums(value, self.value);
-        let rank = match orderings {
-            Some([p, q]) => 1 + p as i8 + 1 + q as i8 + 1,
+        match compare_nums(value, self.value) {
+            Some(orderings) => Standing::of(orderings),
             // Left to the engine: a value too wide to promote, at the
             // column's end its sign names, or every value of the column.
-            None if value.is_negative() => 0,
-            None => 6,
-        };
-        Standing {
-            rank: rank as u8,
-            orderings,
+            None => Standing {
+                rank: if value.is_negative() { 0 } else { 6 },
+                orderings: None,
+            },
         }
     }
 
@@ -577,15 +597,7 @@ impl Number {
     fn verdict(&self, op: NumOp, operand: Operand) -> Verdict {
         match operand {
             Operand::Number(value) => self.against(value).verdict(op),
-            // `!=` falls back to RDF term inequality, which the spec makes a
-            // type error between two literals that are not the same term,
-            // while Oxigraph, knowing both datatypes, answers that the terms
-            // differ: the engine decides.
-            Operand::NoValue if matches!(op, NumOp::Ne) => Verdict::Unknown,
-            // No operator orders a number against a non-number, and `=`'s
-            // term equality is a type error for the spec and false or an
-            // error for Oxigraph: false either way.
-            Operand::NoValue => Verdict::False,
+            Operand::NoValue => no_value(op),
             Operand::Undecided => Verdict::Unknown,
         }
     }

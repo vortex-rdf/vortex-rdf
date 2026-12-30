@@ -414,6 +414,72 @@ fn parse_rejects_bad_input_and_canonicalizes() {
         );
     }
 
+    // A date or a dateTime constant is its lexical form, bare or typed, and
+    // prints as written.
+    for (kind, local, lexical) in [
+        ("datetime_lt", "dateTime", "2008-06-20T00:00:00Z"),
+        ("datetime_ne", "dateTime", "2008-06-20T00:00:00+00:00"),
+        ("datetime_eq", "dateTime", "2008-06-20T00:00:00.1234567"),
+        ("datetime_gt", "dateTime", "294248-01-01T00:00:00Z"),
+        ("date_ge", "date", "2008-06-20"),
+    ] {
+        let literal = typed(lexical, &format!("{XSD}{local}"));
+        let predicate = p(kind, lexical);
+        assert_eq!(predicate, p(kind, &literal), "{kind} {lexical}");
+        assert_eq!(predicate.to_string(), format!("{kind}({literal})"));
+    }
+    let (date, datetime) = (format!("{XSD}date"), format!("{XSD}dateTime"));
+    for (kind, arg) in [
+        ("datetime_lt", "2008-06-20".to_owned()),
+        ("datetime_lt", "yesterday".to_owned()),
+        ("datetime_lt", String::new()),
+        ("datetime_lt", typed("2008-06-20", &date)),
+        ("datetime_lt", typed("yesterday", &datetime)),
+        (
+            "datetime_lt",
+            typed("2008-06-20T00:00:00Z", &format!("{datetime}Stamp")),
+        ),
+        ("datetime_lt", "\"2008-06-20T00:00:00Z\"".to_owned()),
+        ("date_lt", "2008-06-20T00:00:00".to_owned()),
+    ] {
+        let needs = if kind == "date_lt" {
+            "date_lt predicate needs an xsd:date constant"
+        } else {
+            "datetime_lt predicate needs an xsd:dateTime constant"
+        };
+        match TermPredicate::parse(kind, &arg) {
+            Err(VortexRdfError::InvalidInput(message)) => {
+                assert_eq!(message, format!("{needs}, got {arg:?}"));
+            }
+            other => panic!("{kind} {arg:?}: {other:?}"),
+        }
+    }
+    for options in [
+        TextOptions {
+            case: Some(CaseMap::Lower),
+            ..TextOptions::default()
+        },
+        TextOptions {
+            as_str: true,
+            ..TextOptions::default()
+        },
+    ] {
+        assert!(matches!(
+            TermPredicate::parse_with("datetime_lt", "2008-06-20T00:00:00Z", &options),
+            Err(VortexRdfError::InvalidInput(_))
+        ));
+    }
+    let Err(VortexRdfError::InvalidInput(message)) =
+        TermPredicate::parse("datetime_foo", "2008-06-20T00:00:00Z")
+    else {
+        panic!("datetime_foo is no kind");
+    };
+    for ty in ["date", "datetime"] {
+        for op in ["lt", "le", "gt", "ge", "eq", "ne"] {
+            assert!(message.contains(&format!(" {ty}_{op},")), "{message}");
+        }
+    }
+
     // Each `num_*` kind parses to its operator over the constant, and a
     // string kind to a text predicate.
     for (kind, op) in [

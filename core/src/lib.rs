@@ -71,10 +71,10 @@ pub use store::{
     DictSnapshot, DictionaryQuadSink, DistinctCountHint, FilterRanges, IndexComponentInfo,
     IndexType, Indexes, Keep, KindRanges, LangRangeSections, LayoutStrategy, LocatedCodes, NumOp,
     Number, Probe, QuadColumn, QuadRows, QuadRowsStream, RawQuad, RowChunkStream, RowCountHint,
-    RowId, SelectionKind, SharedQuad, Slot, SortOrder, SortedInMemoryBuilder, TermClass, TermCode,
-    TermPredicate, TermValue, TextOptions, TextPredicate, TypeSection, TypeSectionMap, ValueBuffer,
-    ValueColumn, Verdict, ViewStatistics, VortexArrayBuilder, VortexRdfStore, default_lookahead,
-    distinct_codes, export_rdf,
+    RowId, SelectionKind, SharedQuad, Slot, SortOrder, SortedInMemoryBuilder, Temporal, TermClass,
+    TermCode, TermPredicate, TermValue, TextOptions, TextPredicate, TypeSection, TypeSectionMap,
+    ValueBuffer, ValueColumn, Verdict, ViewStatistics, VortexArrayBuilder, VortexRdfStore,
+    default_lookahead, distinct_codes, export_rdf,
 };
 
 /// The vortex session holding this crate's store layout, encodings and write

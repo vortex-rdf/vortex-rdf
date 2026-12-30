@@ -57,7 +57,8 @@ pub use self::order::{
     LangRangeSections, TermClass, TermValue, TypeSection, TypeSectionMap, ValueColumn,
 };
 pub use self::predicates::{
-    CaseMap, KindRanges, NumOp, Number, TermPredicate, TextOptions, TextPredicate, Verdict,
+    CaseMap, KindRanges, NumOp, Number, Temporal, TermPredicate, TextOptions, TextPredicate,
+    Verdict,
 };
 pub use self::sharing::distinct_codes;
 pub(crate) use self::term_dict::TermDictionary;

@@ -1,6 +1,7 @@
 //! Predicates and spellings for the tests of the predicates and of what a
 //! dictionary decides with them.
 
+use super::temporal::tests::{answers_without_a_moment, lexicals};
 use super::{CaseMap, TermPredicate, TextOptions};
 use crate::common::vocab::{RDF_LANG_STRING, XSD, XSD_STRING};
 use crate::store::layouts::dictionary::order::testing::{generated_terms, mixed_terms};
@@ -56,6 +57,28 @@ pub(crate) fn constants() -> Vec<String> {
     ]
 }
 
+/// Constants of the temporal kinds, each by the kinds' prefix and its
+/// lexical form: with a timezone, without one, out of the columns' range and,
+/// for a dateTime, between two microseconds.
+pub(crate) fn temporal_constants() -> Vec<(&'static str, String)> {
+    [
+        ("date", "2008-06-20Z"),
+        ("date", "2008-06-20+14:00"),
+        ("date", "2008-06-20"),
+        ("date", "2000-03-01"),
+        ("date", "5881580-07-12"),
+        ("datetime", "2008-06-20T00:00:00Z"),
+        ("datetime", "1969-12-31T23:59:59.999999Z"),
+        ("datetime", "2008-06-20T24:00:00"),
+        ("datetime", "1970-01-01T00:00:00"),
+        ("datetime", "294248-01-01T00:00:00Z"),
+        ("datetime", "2008-06-20T00:00:00.1234567Z"),
+        ("datetime", "2008-06-20T00:00:00.0000001"),
+    ]
+    .map(|(ty, lexical)| (ty, lexical.to_owned()))
+    .into()
+}
+
 /// Predicates of every kind, and conjunctions whose members a section, a
 /// value and a text decide.
 pub(crate) fn predicates() -> Vec<TermPredicate> {
@@ -85,6 +108,11 @@ pub(crate) fn predicates() -> Vec<TermPredicate> {
     for constant in constants() {
         for op in ["num_lt", "num_le", "num_gt", "num_ge", "num_eq", "num_ne"] {
             predicates.push(p(op, &constant));
+        }
+    }
+    for (ty, constant) in temporal_constants() {
+        for op in ["lt", "le", "gt", "ge", "eq", "ne"] {
+            predicates.push(p(&format!("{ty}_{op}"), &constant));
         }
     }
     for (kind, arg) in [
@@ -117,6 +145,11 @@ pub(crate) fn predicates() -> Vec<TermPredicate> {
         all([p("datatype", &xsd("integer")), p("num_gt", "0.1")]),
         all([p("datatype", &xsd("decimal")), p("num_gt", "1e3")]),
         all([p("is_iri", ""), p("num_lt", "5")]),
+        all([
+            p("date_ge", "2008-06-19-12:00"),
+            p("date_lt", "2008-06-20Z"),
+        ]),
+        all([p("datetime_gt", "1970-01-01T00:00:00"), p("is_literal", "")]),
         all([
             p("lang_matches", "en"),
             text("contains", "\"a\"", false, None),
@@ -215,6 +248,33 @@ pub(crate) fn numeric_edges() -> Vec<String> {
     terms
 }
 
+/// Dates and dateTimes at the edges of what a comparison decides: every
+/// lexical form the model's tests read, typed as either, the microseconds
+/// around the constants that are between two, and the terms with no value to
+/// compare.
+pub(crate) fn temporal_edges() -> Vec<String> {
+    let mut lexicals = lexicals();
+    lexicals.extend([
+        "2008-06-20T00:00:00.123456Z",
+        "2008-06-20T00:00:00.123457Z",
+        "2008-06-20T00:00:00",
+        "2008-06-20T00:00:00.000001",
+        "2008-06-21T00:00:00",
+    ]);
+    let mut terms: Vec<String> = lexicals
+        .into_iter()
+        .flat_map(|lexical| {
+            ["date", "dateTime"].map(|local| format!("\"{lexical}\"^^<{XSD}{local}>"))
+        })
+        .collect();
+    terms.extend(
+        answers_without_a_moment()
+            .into_iter()
+            .map(|(term, ..)| term),
+    );
+    terms
+}
+
 /// Every spelling up to four characters over the characters that carry a
 /// term's structure, which a foreign writer's dictionary may hold.
 pub(crate) fn structural_spellings() -> Vec<String> {
@@ -235,6 +295,7 @@ pub(crate) fn spellings() -> Vec<String> {
     let mut spellings = mixed_terms();
     spellings.extend(generated_terms(3_000, 0x5eed));
     spellings.extend(numeric_edges());
+    spellings.extend(temporal_edges());
     spellings.extend(structural_spellings());
     spellings
 }

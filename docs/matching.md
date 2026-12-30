@@ -2101,10 +2101,11 @@ is read, in the first way that applies
   [file-format.md §3](file-format.md#3-the-store-root-vortex-rdfstorev2)).
 
 Every other candidate's spelling is read and evaluated, each once: a
-numeric section's tail (a lexical form with no value in the column), and
-the terms a string test reads the text of. No verdict is memoized. A
-conjunction (`TermPredicate::All`, built from predicates, never parsed) is
-one predicate: false when a member is, else undecided when a member is,
+numeric section's tail (a lexical form with no value in the column), the
+dates or the dateTimes under a comparison with a constant of their
+datatype, and the terms a string test reads the text of. No verdict is
+memoized. A conjunction (`TermPredicate::All`, built from predicates, never
+parsed) is one predicate: false when a member is, else undecided when a member is,
 else true. Its members cut a section's codes one by one, so a range such
 as `?x > 5 && ?x < 10` passes the one run of codes between its bounds, and
 a candidate a member fails by its section or its code is never read; any
@@ -2130,8 +2131,8 @@ comparison's runs end, kept decoded in a cache of their own
 
 Kinds:
 `is_literal`, `is_iri`, `is_blank`, `datatype`, `lang`,
-`lang_matches`, `num_*`, and the string kinds `str_prefix`,
-`contains`, `strstarts`, `strends`, `regex` with `TextOptions` (`case`,
+`lang_matches`, `num_*`, `date_*`, `datetime_*`, and the string kinds
+`str_prefix`, `contains`, `strstarts`, `strends`, `regex` with `TextOptions` (`case`,
 `as_str`, regex `flags`). Verdicts are conservative: a candidate passes or
 fails only where the native rule is certain, and is undecided wherever the
 engine may read it differently.
@@ -2205,14 +2206,43 @@ fraction and more than 15 significant digits against one, and a decimal
 against a float where rounding it once (as the spec does) and through a double
 (as Oxigraph does) give different verdicts; a constant past 64 bits or 18
 fractional digits leaves every number undecided. A definite verdict is also
-the one Oxigraph gives. The other kinds follow rdflib 7.6 where it reads a
-term in its own way.
+the one Oxigraph gives.
+
+The `date_*` and `datetime_*` kinds (`_lt`, `_le`, `_gt`, `_ge`, `_eq`, `_ne`)
+compare a term with an `xsd:date` or an `xsd:dateTime` constant, given as an
+N-Triples literal of that datatype or as its bare lexical form. Two values of
+the datatype that both have a timezone compare as instants, a date by its
+first moment, and two that both have none compare in local time; where only
+one of the two has a timezone, every operator is undecided. The allowed forms
+are XSD 1.1's, with no surrounding whitespace: a year of four digits or more,
+padded with zeros to four at most, with an optional `-`, `0000` being 1 BCE; a
+month and a day the proleptic Gregorian calendar has; in a dateTime a time to
+the second with an optional fraction, `24:00:00` being the next day's first
+moment; and an optional timezone, `Z` or up to 14 hours either way. An
+allowed value is not held where a dateTime's microseconds from 1970 are past
+64 bits (in UTC when it has a timezone) or its fraction has a non-zero digit
+past the sixth, and where a date's days from 1970 are past 32 bits: such a
+term is undecided against any constant of its datatype, and a constant out of
+that range leaves every allowed value undecided. A dateTime constant with
+such a fraction, as an engine's `NOW()` can be, is compared all the same: it
+is between two microseconds, a reader that keeps microseconds takes it for
+one of them, and a term at either is decided only where both readings give
+one verdict. Ordering a literal of another datatype (a date against a
+dateTime included) or one whose form its datatype does not allow fails, and
+so does `=`; `!=` leaves both undecided. An `xsd:dateTimeStamp` is undecided
+against a dateTime constant under every operator, and so are a lexical form
+of the constant's datatype whose escapes do not decode, a datatype IRI
+spelled with escapes and a literal that does not split. An IRI or a blank
+node passes `!=` and fails the rest.
+
+The other kinds follow rdflib 7.6 where it reads a term in its own way.
 The rules are in the
 [`predicates`](../core/src/store/layouts/dictionary/predicates/mod.rs) module,
-its [`numeric.rs`](../core/src/store/layouts/dictionary/predicates/numeric.rs)
+its [`numeric.rs`](../core/src/store/layouts/dictionary/predicates/numeric.rs),
+[`temporal.rs`](../core/src/store/layouts/dictionary/predicates/temporal.rs)
 and [`regex_filter/mod.rs`](../core/src/store/layouts/dictionary/predicates/regex_filter/mod.rs),
-checked against Oxigraph (the numeric kinds) and rdflib (the others) by
-`python/tests/test_filter_codes_differential.py`.
+the numeric kinds checked against Oxigraph and the string and term kinds
+against rdflib by `python/tests/test_filter_codes_differential.py`.
 
 ---
 

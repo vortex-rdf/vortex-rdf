@@ -38,7 +38,9 @@ fn part_and_value_verdicts_agree_with_eval() {
 }
 
 /// No predicate but a string kind reads a term outside a numeric section's
-/// tail, and there only a numeric comparison does.
+/// tail and the sections of dates and dateTimes: there only a numeric
+/// comparison does, and here only a comparison with a constant of the
+/// section's datatype.
 #[test]
 fn only_a_tail_and_a_text_predicate_read_terms() {
     fn reads_text(predicate: &TermPredicate) -> bool {
@@ -55,6 +57,21 @@ fn only_a_tail_and_a_text_predicate_read_terms() {
             _ => false,
         }
     }
+    fn compares_moments(predicate: &TermPredicate, datatype: &str) -> bool {
+        match predicate {
+            TermPredicate::Temporal(op, constant) => {
+                let local = match constant.kind(*op).split_once('_') {
+                    Some(("datetime", _)) => "dateTime",
+                    _ => "date",
+                };
+                datatype == xsd(local)
+            }
+            TermPredicate::All(members) => members
+                .iter()
+                .any(|member| compares_moments(member, datatype)),
+            _ => false,
+        }
+    }
     let spellings = spellings();
     for predicate in predicates() {
         if reads_text(&predicate) {
@@ -64,12 +81,12 @@ fn only_a_tail_and_a_text_predicate_read_terms() {
             let key = TermKey::of(spelling);
             let part = predicate.part_verdict(key.class(), key.label(), key.valued());
             if part == PartVerdict::ByText {
-                assert!(
-                    key.class() == TermClass::Numeric
-                        && !key.valued()
-                        && compares_numbers(&predicate),
-                    "{predicate} reads {spelling:?}"
-                );
+                let reads = match key.class() {
+                    TermClass::Numeric => !key.valued() && compares_numbers(&predicate),
+                    TermClass::Temporal => compares_moments(&predicate, key.label()),
+                    _ => false,
+                };
+                assert!(reads, "{predicate} reads {spelling:?}");
             }
         }
     }
@@ -89,6 +106,10 @@ fn parts_are_decided_as_their_class_and_label_say() {
     let boolean = xsd("boolean");
     let date = xsd("date");
     let time = xsd("time");
+    let datetime = xsd("dateTime");
+    let stamp = xsd("dateTimeStamp");
+    let day = "2008-06-20";
+    let instant = "2008-06-20T00:00:00Z";
     let escaped = format!("{XSD}\\u0069nteger");
     let plain = |kind: &str, arg: &str| text(kind, arg, false, None);
     let as_str = |kind: &str, arg: &str| text(kind, arg, true, None);
@@ -189,6 +210,52 @@ fn parts_are_decided_as_their_class_and_label_say() {
             false,
             ByText,
         ),
+        (p("date_lt", day), Temporal, &date, false, ByText),
+        (p("date_ne", day), Temporal, &date, false, ByText),
+        (p("date_lt", day), Temporal, &datetime, false, All(False)),
+        (p("date_ne", day), Temporal, &datetime, false, All(Unknown)),
+        (p("date_lt", day), Datatype, &stamp, false, All(False)),
+        (
+            p("datetime_eq", instant),
+            Temporal,
+            &datetime,
+            false,
+            ByText,
+        ),
+        (
+            p("datetime_eq", instant),
+            Temporal,
+            &date,
+            false,
+            All(False),
+        ),
+        (
+            p("datetime_eq", instant),
+            Datatype,
+            &stamp,
+            false,
+            All(Unknown),
+        ),
+        (
+            p("datetime_eq", instant),
+            Datatype,
+            &escaped,
+            true,
+            All(Unknown),
+        ),
+        (p("datetime_eq", instant), Numeric, &int, true, All(False)),
+        (p("datetime_ne", instant), Str, "", true, All(Unknown)),
+        (
+            p("datetime_eq", instant),
+            Malformed,
+            "",
+            false,
+            All(Unknown),
+        ),
+        (p("datetime_eq", instant), Iri, "", true, All(False)),
+        (p("datetime_ne", instant), Iri, "", true, All(True)),
+        (p("date_ne", day), Blank, "", true, All(True)),
+        (p("date_ne", day), Foreign, "", false, All(Unknown)),
         (plain("contains", "\"a\""), Str, "", true, ByText),
         (plain("contains", "\"a\""), Str, "", false, All(Unknown)),
         (plain("contains", "\"a\""), LangString, "en", true, ByText),
