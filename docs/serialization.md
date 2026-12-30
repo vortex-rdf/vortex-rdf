@@ -889,8 +889,8 @@ path that cannot take a store (a missing directory, no permission to write
 there, a directory at the path, a store the process cannot write) is
 reported at once; then the build fills the temp file and `write` renames it
 over the old one, in the poll that completes it, so a write dropped before that,
-a cancelled build's say, leaves the old file as it was. What the old file was
-set up as is kept:
+a cancelled build's say, leaves the old file as it was. An I/O error on the way,
+a full volume's say, names the path. What the old file was set up as is kept:
 a symbolic link at the path (or a chain of them) is followed and the file it
 ends at is replaced, so a `current -> versions/v3.vortex` setup keeps its
 link; the temp file for an existing store is created private (`0600` on Unix,

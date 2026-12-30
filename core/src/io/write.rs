@@ -8,7 +8,7 @@
 //! file, through [`PendingStore`](crate::io::pending::PendingStore), the one
 //! way a store reaches a path on disk.
 
-use crate::error::{Result, VortexRdfError};
+use crate::error::{Result, VortexRdfError, write_error};
 
 use crate::io::container::gate::{ROOT_CHUNKS_AHEAD, gate};
 use crate::io::container::{self, child_strategy};
@@ -67,7 +67,8 @@ where
         built.quads_sorted,
         components,
     )
-    .await?;
+    .await
+    .map_err(write_error)?;
 
     // A shutdown failure is writer I/O, not an encoding problem.
     writer.shutdown().await.map_err(VortexRdfError::Io)

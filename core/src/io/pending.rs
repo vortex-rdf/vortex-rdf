@@ -4,7 +4,7 @@
 //! up as (its links, its permissions); a store this process cannot write is
 //! never replaced.
 
-use crate::error::{Result, path_error};
+use crate::error::{Result, VortexRdfError, path_error};
 
 /// A store file about to be written all-or-nothing: the path has been checked,
 /// the file that takes the bytes is open, and nothing has been built yet.
@@ -209,14 +209,18 @@ impl PendingStore {
 
     /// Fill the file with `write` and, for a temp file, rename it over the
     /// file it replaces. If `write` fails, or the rename does, the temp file is
-    /// removed and the old file is as it was.
+    /// removed and the old file is as it was. An I/O failure of either names
+    /// the path.
     pub(crate) async fn write<F, Fut>(self, write: F) -> Result<()>
     where
         F: FnOnce(tokio::fs::File) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
         let Self { path, sink, file } = self;
-        write(file).await?;
+        write(file).await.map_err(|e| match e {
+            VortexRdfError::Io(e) => path_error("write", &path, e),
+            e => e,
+        })?;
         match sink {
             Sink::InPlace => Ok(()),
             Sink::Replace { target, tmp } => {

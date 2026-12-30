@@ -1,3 +1,4 @@
+import os
 import pathlib
 import pickle
 import re
@@ -292,6 +293,12 @@ def test_serialize_raises_the_kind_of_a_failed_read(tmp_path):
     with pytest.raises(IsADirectoryError):
         serialize_rdf(folder, tmp_path / "out.vortex")
     assert [p.name for p in tmp_path.iterdir()] == ["data.nt"]
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="a full device is Linux's")
+def test_serialize_to_a_full_device_is_an_os_error_naming_it(fixture_nt_path):
+    with pytest.raises(OSError, match="/dev/full"):
+        serialize_rdf(fixture_nt_path, "/dev/full")
 
 
 def test_decode_many_shares_one_object_per_repeated_code(vortex_files):

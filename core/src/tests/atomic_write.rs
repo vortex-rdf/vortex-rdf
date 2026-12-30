@@ -301,6 +301,25 @@ async fn test_write_failing_after_the_temp_file_exists_removes_it() {
     }
 }
 
+/// A write that fails on I/O says so with the error's kind and message, and
+/// names the path it was for.
+#[tokio::test]
+async fn test_an_io_failure_of_the_write_names_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.vortex");
+    let error = write_store_atomically(&path, |_| async {
+        Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "no room").into())
+    })
+    .await
+    .expect_err("the closure's error must come back");
+    assert!(
+        matches!(&error, VortexRdfError::Io(e)
+            if e.kind() == std::io::ErrorKind::StorageFull
+                && e.to_string() == format!("write {path:?}: no room")),
+        "{error}"
+    );
+}
+
 /// Dropping the write while it is in flight — a cancelled task, a timeout —
 /// removes the temp file too, and `path` is untouched. The temp file is seen
 /// to exist while the write is stalled, so the cleanup is what removed it.
