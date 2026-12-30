@@ -449,9 +449,11 @@ async fn equal_instants_keep_separate_codes() {
 fn an_unheld_datetime_is_in_its_tail() {
     use crate::store::layouts::dictionary::predicates::testing::temporal_edges;
 
-    for (ty, local) in [
-        (TemporalType::Date, "date"),
-        (TemporalType::Datetime, "dateTime"),
+    // Beside each datatype, the fewest zoned forms with no value the terms
+    // must hold: of dates there is one, `5881580-07-12Z`.
+    for (ty, local, fewest_zoned) in [
+        (TemporalType::Date, "date", 1),
+        (TemporalType::Datetime, "dateTime", 4),
     ] {
         let (mut held, mut zoned_tail, mut other_tail) = (0, 0, 0);
         for term in temporal_edges() {
@@ -493,7 +495,7 @@ fn an_unheld_datetime_is_in_its_tail() {
             }
         }
         assert!(
-            held > 10 && zoned_tail > 0 && other_tail > 10,
+            held > 10 && zoned_tail >= fewest_zoned && other_tail > 10,
             "{local}: {held} held, {zoned_tail} and {other_tail} not"
         );
         let undecoded = typed("\\uD800", local);
