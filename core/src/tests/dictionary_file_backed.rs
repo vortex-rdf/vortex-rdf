@@ -5,6 +5,7 @@
 use super::*;
 use crate::io::container::{self, DICT_COMPONENT_NAME};
 use crate::store::layouts::dictionary::FileBackedDict;
+use crate::store::layouts::dictionary::order::cmp_terms;
 use vortex_layout::layouts::zoned::Zoned;
 
 // ─── File-backed dictionary ────────────────────────────────────────────
@@ -445,10 +446,10 @@ async fn test_file_backed_dictionary_serves_wide_run() {
 }
 
 /// A probe sorting below every dictionary term must come back absent rather
-/// than matching row 0 — the binary search's `lo == 0` edge, where the
-/// bisection never moves and the final equality check is the only thing
-/// rejecting it. The fixture's lowest term is a literal (`"…`), probed with
-/// `!`, which sorts before `"`.
+/// than matching row 0 — the search's `lo == 0` edge, where the bisection
+/// never moves and the final equality check is the only thing rejecting it.
+/// The fixture's lowest term is a plain string, probed with a plain string
+/// of a lesser text, so the search runs in the first term's own section.
 #[tokio::test]
 async fn test_file_backed_dictionary_rejects_below_first_term() {
     let g = iri_graph("g");
@@ -468,9 +469,10 @@ async fn test_file_backed_dictionary_rejects_below_first_term() {
     let resident = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
     let dict = resident.dict_reader().unwrap().snapshot().unwrap().0;
     let first_term = dict.decode(0).unwrap();
+    let probe = "\"alpha\"";
     assert!(
-        first_term.as_str() > "!",
-        "fixture must have no term sorting at or below `!`, got {first_term:?}"
+        first_term.starts_with('"') && cmp_terms(probe, &first_term).is_lt(),
+        "the fixture's first term must be a string above {probe}, got {first_term:?}"
     );
 
     let outer = crate::tests::open_mapped(&path).await;
@@ -479,7 +481,8 @@ async fn test_file_backed_dictionary_rejects_below_first_term() {
         .unwrap()
         .expect("the dictionary child's chunk shape must resolve");
 
-    assert_eq!(fb.encode_exact("!").await.unwrap(), None);
+    assert_eq!(fb.lower_bound(probe).await.unwrap(), 0);
+    assert_eq!(fb.encode_exact(probe).await.unwrap(), None);
     // And row 0 itself still resolves.
     assert_eq!(fb.encode_exact(&first_term).await.unwrap(), Some(0));
 }
