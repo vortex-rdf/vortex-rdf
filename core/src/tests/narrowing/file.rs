@@ -196,7 +196,7 @@ async fn split_file_views(store: &VortexRdfStore) -> Vec<(&'static str, VortexRd
 /// keep chained on a keep.
 async fn keep_spans_scan_splits(store: &VortexRdfStore, views: &[(&str, VortexRdfStore)]) {
     let dict = store.dict_reader().unwrap();
-    let (o_lo, _) = dict.prefix_range("\"object ").await.unwrap();
+    let (o_lo, _) = dict.prefix_range("\"").await.unwrap();
     let (s_lo, s_hi) = dict.prefix_range("<http://example.org/s").await.unwrap();
     let objects = Keep::set([o_lo + 1, o_lo + 5]);
     let subjects = Keep::range(s_lo..s_lo + (s_hi - s_lo) / 2);
@@ -327,7 +327,7 @@ impl RunStore {
             .store
             .dict_reader()
             .unwrap()
-            .prefix_range("\"object ")
+            .prefix_range("\"")
             .await
             .unwrap();
         let objects = self
@@ -741,7 +741,7 @@ async fn test_s_keeps_bind_no_expressions_and_stream_nothing() {
     let (o_lo, _) = store
         .dict_reader()
         .unwrap()
-        .prefix_range("\"o")
+        .prefix_range("\"")
         .await
         .unwrap();
     let objects = pending
@@ -765,7 +765,7 @@ async fn test_other_column_keeps_bind_nothing_per_keep() {
     let (_dir, path) = write_store_file(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let dict = store.dict_reader().unwrap();
-    let (o_lo, o_hi) = dict.prefix_range("\"o").await.unwrap();
+    let (o_lo, o_hi) = dict.prefix_range("\"").await.unwrap();
     let (p_lo, p_hi) = dict.prefix_range("<http://example.org/p").await.unwrap();
     // The fixture's seven objects and five predicates.
     assert_eq!((o_hi - o_lo, p_hi - p_lo), (7, 5));
@@ -931,7 +931,7 @@ async fn test_s_keeps_on_an_unsorted_file_in_memory_compare() {
 /// agree with brute force.
 async fn s_keeps_match_brute_force(store: &VortexRdfStore, views: &[(&str, VortexRdfStore)]) {
     let dict = store.dict_reader().unwrap();
-    let (o_lo, _) = dict.prefix_range("\"object ").await.unwrap();
+    let (o_lo, _) = dict.prefix_range("\"").await.unwrap();
     let (lo, hi) = dict.prefix_range("<http://example.org/s").await.unwrap();
     let mut views = views.to_vec();
     // A window of its every row, which runs its keep: an id list, no keep

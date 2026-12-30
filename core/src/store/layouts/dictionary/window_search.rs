@@ -1,11 +1,18 @@
-//! A term lookup over a sorted term column cut into windows, alike for a
-//! resident dictionary (its chunks) and a file-backed one (its leaves): the
-//! window is found by the windows' first and last terms, held decoded
-//! ([`WindowBounds`]), and only that window's inner terms are read, through a
-//! cursor that decompresses each term it compares. In an FSST window the
-//! search first narrows to the run between two of the window's search
-//! samples ([`SearchSamples`]): every 512th term, held decoded once a search
-//! has decompressed it, within a small, fixed room per window.
+//! A term lookup over a term column cut into windows, alike for a resident
+//! dictionary (its chunks) and a file-backed one (its leaves). The column's
+//! terms are in the dictionary's order ([`order`](super::order)), so a
+//! lookup searches one run of ranks, the part of its term's section, where
+//! the terms ascend against its needle. The window is found by the windows'
+//! first and last terms, held decoded ([`WindowBounds`]), and only that
+//! window's terms inside the run are read, through a cursor that
+//! decompresses each term it compares. In an FSST window the search first
+//! narrows to the run between two of the window's search samples
+//! ([`SearchSamples`]): every 512th term, held decoded once a search has
+//! decompressed it, within a small, fixed room per window.
+//!
+//! A needle is given as a comparison: a term of the column against it,
+//! `Less` for a term below the needle. A comparison that is never `Equal`
+//! finds a lower bound.
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -14,9 +21,9 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 
 use super::storage::ChunkCursor;
-use super::term_dict::{find_by, gallop_lower_bound_by, gallops, lower_bound_by};
+use super::term_dict::{gallop_lower_bound_by, gallops, lower_bound_by, search_by};
 
-/// A sorted term column cut into windows whose first and last terms are held
+/// A term column cut into windows whose first and last terms are held
 /// decoded: what a lookup reads before any term.
 pub(super) trait WindowBounds {
     /// How many windows: none for an empty column.
@@ -28,79 +35,98 @@ pub(super) trait WindowBounds {
     /// The rank of window `w`'s first term, and its count of terms (never 0).
     fn extent(&self, w: usize) -> (usize, usize);
 
-    /// The window holding `needle`'s lower bound: the first whose last term
-    /// is not below it; `None` when every term is below it.
-    fn locate(&self, needle: &[u8]) -> Option<usize> {
-        let count = self.window_count();
-        let w = lower_bound_by(0..count, |w| self.bounds(w).1 < needle);
-        (w < count).then_some(w)
-    }
+    /// The window holding the term at `rank`, below the column's length.
+    fn window_of(&self, rank: usize) -> usize;
 }
 
-/// What the windows' bounds tell of a lookup.
-pub(super) enum Bounded<T> {
-    /// The lookup's answer, read off the bounds.
-    Answered(T),
-    /// The answer lies among window `w`'s inner terms: past its first term,
-    /// and, for an exact lookup, before its last.
-    Inside(usize),
+/// What the windows' bounds tell of a search.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Bounded {
+    /// The answer, read off the bounds: the rank of the term the needle is
+    /// (`Ok`), or of the first term of the run not below it (`Err`), the
+    /// run's end when every term of it is below.
+    Answered(Result<usize, usize>),
+    /// The answer lies among `rows` of window `w`: its terms inside the run
+    /// searched, less those the bounds compared.
+    Inside { w: usize, rows: Range<usize> },
 }
 
-/// The rank of the term spelled `needle`, as far as the windows' bounds tell
-/// it: a window's first or last term answers itself, and a needle below the
-/// first term of the window it would be in (between two windows, or below
-/// them all) or past every term is absent.
-pub(super) fn find_by_bounds(windows: &impl WindowBounds, needle: &[u8]) -> Bounded<Option<usize>> {
-    let Some(w) = windows.locate(needle) else {
-        return Bounded::Answered(None);
-    };
-    let (first, last) = windows.bounds(w);
-    let (start, rows) = windows.extent(w);
-    match needle.cmp(first) {
-        Ordering::Less => Bounded::Answered(None),
-        Ordering::Equal => Bounded::Answered(Some(start)),
-        Ordering::Greater if needle == last => Bounded::Answered(Some(start + rows - 1)),
-        Ordering::Greater => Bounded::Inside(w),
-    }
-}
-
-/// The rank of the first of the column's `len` terms not below `needle`, as
-/// far as the windows' bounds tell it: the first rank of the window it is in
-/// when the needle is not above that window's first term, and `len` past
-/// every term.
-pub(super) fn lower_bound_by_bounds(
+/// A search of `ranks`, a run of the column's terms that ascend against
+/// `cmp`, as far as the windows' bounds tell it. The windows whose last
+/// term is in the run are bisected by it, so the search lands in one
+/// window; that window's first and last term answer themselves, and a
+/// needle below its first term, or past the run, is absent.
+pub(super) fn search_bounds(
     windows: &impl WindowBounds,
-    needle: &[u8],
-    len: usize,
-) -> Bounded<usize> {
-    let Some(w) = windows.locate(needle) else {
-        return Bounded::Answered(len);
-    };
-    if needle <= windows.bounds(w).0 {
-        return Bounded::Answered(windows.extent(w).0);
+    ranks: Range<usize>,
+    cmp: impl Fn(&[u8]) -> Ordering,
+) -> Bounded {
+    if ranks.is_empty() {
+        return Bounded::Answered(Err(ranks.start));
     }
-    Bounded::Inside(w)
+    let first = windows.window_of(ranks.start);
+    let last = windows.window_of(ranks.end - 1);
+    // The windows whose last term is in the run: every one before the
+    // run's last, and that one too when the run ends where it does.
+    let ends_in_run = |w: usize| {
+        let (start, rows) = windows.extent(w);
+        start + rows <= ranks.end
+    };
+    let closed = if ends_in_run(last) { last + 1 } else { last };
+    let w = lower_bound_by(first..closed, |w| {
+        cmp(windows.bounds(w).1) == Ordering::Less
+    });
+    if w > last {
+        return Bounded::Answered(Err(ranks.end));
+    }
+    let (start, rows) = windows.extent(w);
+    let (first_term, last_term) = windows.bounds(w);
+    let mut inside = ranks.start.max(start) - start..ranks.end.min(start + rows) - start;
+    if w < closed {
+        // Its last term is not below the needle.
+        if cmp(last_term) == Ordering::Equal {
+            return Bounded::Answered(Ok(start + rows - 1));
+        }
+        inside.end -= 1;
+    }
+    if start >= ranks.start {
+        match cmp(first_term) {
+            Ordering::Less => inside.start += 1,
+            Ordering::Equal => return Bounded::Answered(Ok(start)),
+            Ordering::Greater => return Bounded::Answered(Err(start)),
+        }
+    }
+    if inside.is_empty() {
+        return Bounded::Answered(Err(start + inside.end));
+    }
+    Bounded::Inside { w, rows: inside }
 }
 
-/// The exact lookups of a batch as far as the windows' bounds tell them: the
-/// batch's positions `order`, sorted by their spellings `needle(at)`, each
-/// answered off the bounds handed to `found(at, rank)`, and the rest grouped
-/// by window, in window order: each window beside its positions, in the
-/// needles' byte order.
-pub(super) fn group_by_window<'n>(
+/// A window beside the lookups its rows must answer: each one's position in
+/// its batch and the rows it is searched in.
+pub(super) type WindowLookups = (usize, Vec<(usize, Range<usize>)>);
+
+/// The exact lookups of a batch as far as the windows' bounds tell them:
+/// the batch's positions `order`, in the order of their needles, each
+/// searched in its own run `ranks(at)` against `cmp(at, term)`. Each one
+/// the bounds find is handed to `found(at, rank)`, and the rest are grouped
+/// by window, in window order: each window beside its positions and the
+/// rows each is searched in, in the needles' order.
+pub(super) fn group_by_window(
     windows: &impl WindowBounds,
     order: &[usize],
-    needle: impl Fn(usize) -> &'n [u8],
+    ranks: impl Fn(usize) -> Range<usize>,
+    cmp: impl Fn(usize, &[u8]) -> Ordering,
     mut found: impl FnMut(usize, usize),
-) -> Vec<(usize, Vec<usize>)> {
-    let mut inside: Vec<(usize, Vec<usize>)> = Vec::new();
+) -> Vec<WindowLookups> {
+    let mut inside: Vec<WindowLookups> = Vec::new();
     for &at in order {
-        match find_by_bounds(windows, needle(at)) {
-            Bounded::Answered(Some(rank)) => found(at, rank),
-            Bounded::Answered(None) => {}
-            Bounded::Inside(w) => match inside.last_mut() {
-                Some((last, ats)) if *last == w => ats.push(at),
-                _ => inside.push((w, vec![at])),
+        match search_bounds(windows, ranks(at), |term| cmp(at, term)) {
+            Bounded::Answered(Ok(rank)) => found(at, rank),
+            Bounded::Answered(Err(_)) => {}
+            Bounded::Inside { w, rows } => match inside.last_mut() {
+                Some((last, ats)) if *last == w => ats.push((at, rows)),
+                _ => inside.push((w, vec![(at, rows)])),
             },
         }
     }
@@ -164,11 +190,16 @@ impl SearchSamples {
         self.slots.len()
     }
 
-    /// Sample `s` compared with `needle`: held, or decompressed through
-    /// `cursor` and then held while the room lasts.
-    fn cmp(&self, s: usize, cursor: &mut ChunkCursor<'_>, needle: &[u8]) -> Ordering {
+    /// Sample `s` against the needle of `cmp`: held, or decompressed
+    /// through `cursor` and then held while the room lasts.
+    fn cmp(
+        &self,
+        s: usize,
+        cursor: &mut ChunkCursor<'_>,
+        cmp: &impl Fn(&[u8]) -> Ordering,
+    ) -> Ordering {
         if let Some(term) = self.slots[s].get() {
-            return (**term).cmp(needle);
+            return cmp(term);
         }
         let term = cursor.bytes_at(sample_row(s));
         let cost = term.len() + SAMPLE_OVERHEAD;
@@ -181,7 +212,7 @@ impl SearchSamples {
             // Another search held it first.
             self.room.fetch_add(cost, Relaxed);
         }
-        term.cmp(needle)
+        cmp(term)
     }
 
     /// How many samples are held, and the room they take.
@@ -213,7 +244,7 @@ fn first_sample_from(row: usize) -> usize {
 
 /// Where a needle lies among a window's rows, as far as its samples tell.
 enum Run {
-    /// The sample at this row is spelled as the needle.
+    /// The sample at this row is the needle.
     At(usize),
     /// The rows between the samples about the needle (or the ends of the
     /// rows searched): the needle is above every row before them and below
@@ -221,22 +252,22 @@ enum Run {
     Between(Range<usize>),
 }
 
-/// The run of `rows` (a window's rows, up to its last inner one at most)
+/// The run of `rows` (some of a window's rows, which ascend against `cmp`)
 /// that a needle lies in: the samples among them bisected, each compared
 /// held or decompressed through `cursor` ([`SearchSamples::cmp`]), until one
-/// is spelled as the needle or none is left between two.
+/// is the needle or none is left between two.
 fn run_of(
     cursor: &mut ChunkCursor<'_>,
     samples: &SearchSamples,
     rows: Range<usize>,
-    needle: &[u8],
+    cmp: &impl Fn(&[u8]) -> Ordering,
 ) -> Run {
     let (mut lo, mut hi) = (rows.start, rows.end);
     let mut s_lo = first_sample_from(rows.start).min(samples.len());
     let mut s_hi = first_sample_from(rows.end).min(samples.len());
     while s_lo < s_hi {
         let s = s_lo + (s_hi - s_lo) / 2;
-        match samples.cmp(s, cursor, needle) {
+        match samples.cmp(s, cursor, cmp) {
             Ordering::Less => {
                 s_lo = s + 1;
                 lo = sample_row(s) + 1;
@@ -251,74 +282,60 @@ fn run_of(
     Run::Between(lo..hi)
 }
 
-/// The row of `needle` among the inner terms (rows `1..rows - 1`) of a
-/// window of `rows` terms read through `cursor`, where its bounds left it
-/// ([`Bounded::Inside`]); `None` when no inner term is spelled so. An FSST
-/// window bisects its samples first, then the run between two.
-pub(super) fn find_inside(
-    cursor: &mut ChunkCursor<'_>,
-    rows: usize,
-    needle: &[u8],
-) -> Option<usize> {
-    let inner = 1..rows - 1;
-    let run = match cursor.samples() {
-        Some(samples) => match run_of(cursor, samples, inner, needle) {
-            Run::At(row) => return Some(row),
-            Run::Between(run) => run,
-        },
-        None => inner,
-    };
-    find_by(run, |local| cursor.bytes_at(local).cmp(needle))
-}
-
-/// The row of the first term not below `needle` in a window of `rows` terms
-/// read through `cursor`, whose first term is below the needle and last term
-/// is not: past the first row, the last at most. An FSST window bisects its
+/// A search of `rows`, the rows of a window read through `cursor` that its
+/// bounds left ([`Bounded::Inside`]), which ascend against `cmp`: the row of
+/// the term the needle is (`Ok`), or of the first of them not below it
+/// (`Err`), their end when all are below. An FSST window bisects its
 /// samples first, then the run between two.
-pub(super) fn lower_bound_inside(
+pub(super) fn search_inside(
     cursor: &mut ChunkCursor<'_>,
-    rows: usize,
-    needle: &[u8],
-) -> usize {
-    let inner = 1..rows - 1;
+    rows: Range<usize>,
+    cmp: impl Fn(&[u8]) -> Ordering,
+) -> Result<usize, usize> {
     let run = match cursor.samples() {
-        Some(samples) => match run_of(cursor, samples, inner, needle) {
-            Run::At(row) => return row,
+        Some(samples) => match run_of(cursor, samples, rows, &cmp) {
+            Run::At(row) => return Ok(row),
             Run::Between(run) => run,
         },
-        None => inner,
+        None => rows,
     };
-    lower_bound_by(run, |local| cursor.bytes_at(local) < needle)
+    search_by(run, |local| cmp(cursor.bytes_at(local)))
 }
 
-/// [`find_inside`] for a window's needles in byte order (the batch positions
-/// `ats`, spelled `needle(at)`), each searched only past where the one
-/// before landed: galloped out from there while the needles are close
-/// ([`gallops`]), else searched as a lookup one at a time, an FSST window
-/// first bisecting its samples past that row. `found(at, row)` for each one
-/// found; a probe spelled as the needle finds it, with no second read.
-pub(super) fn find_many_inside<'n>(
+/// [`search_inside`] for the exact lookups a window's bounds left, in the
+/// order of their needles: each of `ats` a batch position beside the rows
+/// it is searched in, compared by `cmp(at, term)`. Each is searched only
+/// past where the one before landed: galloped out from there while the
+/// needles are close ([`gallops`]), else searched as a lookup one at a
+/// time, an FSST window first bisecting its samples past that row.
+/// `found(at, row)` for each one found; a probe that is the needle finds
+/// it, with no second read.
+pub(super) fn find_many_inside(
     cursor: &mut ChunkCursor<'_>,
-    rows: usize,
-    ats: &[usize],
-    needle: impl Fn(usize) -> &'n [u8],
+    ats: &[(usize, Range<usize>)],
+    cmp: impl Fn(usize, &[u8]) -> Ordering,
     mut found: impl FnMut(usize, usize),
 ) {
-    let inside = rows - 1;
     let samples = cursor.samples();
-    let mut from = 1;
-    for (searched, &at) in ats.iter().enumerate() {
-        let needle = needle(at);
+    let mut from = 0;
+    for (searched, (at, rows)) in ats.iter().enumerate() {
+        let at = *at;
+        // A needle is not below the one before it, so neither is its row.
+        let rows = from.max(rows.start)..rows.end;
+        if rows.is_empty() {
+            continue;
+        }
+        let cmp = |term: &[u8]| cmp(at, term);
         let left = ats.len() - searched;
         // A bisection searches a run between two samples, or else what is
-        // left of the window.
+        // left of the rows.
         let bisected = match samples {
             Some(_) => SAMPLE_STRIDE,
-            None => inside - from,
+            None => rows.len(),
         };
-        let gallop = gallops(left, inside - from, bisected);
+        let gallop = gallops(left, rows.len(), bisected);
         let run = match samples {
-            Some(samples) if !gallop => match run_of(cursor, samples, from..inside, needle) {
+            Some(samples) if !gallop => match run_of(cursor, samples, rows, &cmp) {
                 Run::At(row) => {
                     found(at, row);
                     from = row;
@@ -326,10 +343,10 @@ pub(super) fn find_many_inside<'n>(
                 }
                 Run::Between(run) => run,
             },
-            _ => from..inside,
+            _ => rows,
         };
         let mut hit = None;
-        let is_below = |local: usize| match cursor.bytes_at(local).cmp(needle) {
+        let is_below = |local: usize| match cmp(cursor.bytes_at(local)) {
             Ordering::Less => true,
             Ordering::Equal => {
                 hit = Some(local);
@@ -343,8 +360,7 @@ pub(super) fn find_many_inside<'n>(
             lower_bound_by(run, is_below)
         };
         // The bound is a probed row unless it is the run's end: a sample,
-        // greater than the needle, or the window's last row, which bounds
-        // answered before the search.
+        // above the needle, or the end of the rows searched.
         if hit == Some(local) {
             found(at, local);
         }
@@ -383,7 +399,7 @@ mod tests {
             let dict = one_window(terms);
             for (i, term) in terms.iter().enumerate() {
                 assert_eq!(dict.encode_exact(term), Some(i as TermCode));
-                assert_eq!(dict.lower_bound(term.as_bytes()), i as TermCode);
+                assert_eq!(dict.lower_bound(term), i as TermCode);
             }
             let samples = dict.terms.chunk(0).search_samples().expect("searched");
             let (count, bytes) = samples.held();

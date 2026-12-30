@@ -16,12 +16,14 @@
 
 #[cfg(not(feature = "file-io"))]
 mod absent;
+pub(crate) mod bounds;
 mod codec;
 mod decode_terms;
 #[cfg(feature = "file-io")]
 pub(crate) mod file_backed;
 mod handles;
 pub(crate) mod ingest;
+pub(crate) mod order;
 pub mod predicates;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod sample;
@@ -45,6 +47,9 @@ pub(crate) use self::file_backed::FileBackedDict;
 pub(crate) use self::handles::DictAccess;
 pub use self::handles::{DictReader, DictSnapshot};
 pub use self::ingest::DictionaryQuadSink;
+pub use self::order::{
+    LangRangeSections, TermClass, TermValue, TypeSection, TypeSectionMap, ValueColumn,
+};
 pub use self::predicates::{
     CaseMap, KindRanges, NumOp, Number, TermPredicate, TextOptions, TextPredicate, Verdict,
 };

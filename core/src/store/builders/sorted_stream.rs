@@ -2,7 +2,10 @@
 //! ids. Every term is interned as it arrives ([`TermInterner`]), each quad
 //! kept as four `u32` ids; full buffers are sorted in their terms' order and
 //! spilled as fixed-width runs ([`runs`](super::runs)), then K-way merged back
-//! into one global (s, p, o, g) order through the terms' ranks. It gives the
+//! into one global (s, p, o, g) order through the terms' ranks. The terms'
+//! order is the one the layout's readers search ([`TermOrder`]): the
+//! spellings' byte order under a string layout, the dictionary's order, by
+//! type and then by value, under the Dictionary layout. It gives the
 //! in-memory builder's guarantee (globally sorted `s` and index children)
 //! with the dataset on disk as 16 bytes a quad; the requested indexes merge
 //! from their own spilled `(ranks, row id)` runs and stream out as
@@ -29,7 +32,7 @@
 
 use super::batches::{BatchTerms, Batches, BlockStore, FrozenBatches, batch_full};
 use super::budget::MemoryPlan;
-use super::interner::TermInterner;
+use super::interner::{TermInterner, TermOrder};
 use super::predicate_tally::ChunkTally;
 use super::runs::{QuadRuns, QuadSpiller, Rank, RankWidth};
 use super::spill::TempRunsGuard;
@@ -344,7 +347,9 @@ pub(crate) async fn build_chunk_stream(
     let (output, base) = spill.unzip();
     let guard = Arc::new(TempRunsGuard::create(output, base)?);
 
-    let mut terms = TermInterner::new();
+    // The build's terms are ranked, and its rows sorted, in the order its
+    // layout's readers search.
+    let mut terms = TermInterner::new(TermOrder::of(layout));
     let mut spiller = QuadSpiller::new(guard.path(), sizes.run_rows);
     let mut batches = Batches::new(guard.path(), layout);
     let mut ingested = 0u64;
@@ -439,8 +444,8 @@ pub(crate) async fn build_chunk_stream(
 }
 
 /// Freeze a build whose terms all fit one batch, as `terms` holds them:
-/// ranked in byte order, the encoding built from them, and the runs `spiller`
-/// wrote read back as ranks at the width they take. A build that spilled
+/// ranked in the build's order, the encoding built from them, and the runs
+/// `spiller` wrote read back as ranks at the width they take. A build that spilled
 /// nothing sorts its one run here, by rank; one that spilled more runs than a
 /// merge opens pre-merges the oldest here.
 fn freeze_one_batch(

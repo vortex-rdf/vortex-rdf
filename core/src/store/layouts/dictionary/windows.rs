@@ -22,6 +22,9 @@ use vortex_fsst::{
 
 use crate::error::Result;
 use crate::session::VORTEX_SESSION;
+use crate::store::array::StrColReader;
+
+use super::order::{TermKey, TypeSectionMap, TypeSectionsBuilder};
 
 /// Where a [`WindowBuilder`] puts each window it compressed, in order.
 pub(crate) trait WindowSink {
@@ -56,20 +59,31 @@ pub(crate) struct Windows {
     /// Whether every term starting with `<` ends with `>`: what lets a
     /// `STR()` prefix over IRIs be decided by a code range.
     pub(crate) bracketed_iris: bool,
+    /// The terms' sections, the first term at code 0.
+    pub(crate) sections: TypeSectionMap,
+    /// Each window's first and last term, in order.
+    pub(crate) bounds: Vec<(Box<str>, Box<str>)>,
 }
 
-/// Cuts sorted distinct terms into windows of `window` terms, the last
-/// shorter, and compresses each as it fills ([`compress_window`]). A filling
-/// window's terms are copied, each once as it arrives, into the column the
-/// compressor reads ([`TermColumn`]); a dictionary of one window compresses
-/// whole.
+/// Cuts distinct terms, in the dictionary's order, into windows of `window`
+/// terms, the last shorter, and compresses each as it fills
+/// ([`compress_window`]). A filling window's terms are copied, each once as
+/// it arrives, into the column the compressor reads ([`TermColumn`]); a
+/// dictionary of one window compresses whole. Each term's key is read as it
+/// arrives, for the sections the terms fall in.
 pub(crate) struct WindowBuilder<S> {
     window: usize,
     sink: S,
     /// The filling window's terms.
     terms: TermColumn,
     lens: Vec<usize>,
+    /// Each compressed window's first and last term.
+    bounds: Vec<(Box<str>, Box<str>)>,
     bracketed_iris: bool,
+    sections: TypeSectionsBuilder,
+    /// The term pushed last, kept to check the order of the next.
+    #[cfg(debug_assertions)]
+    last: Option<String>,
 }
 
 impl<S: WindowSink> WindowBuilder<S> {
@@ -79,16 +93,32 @@ impl<S: WindowSink> WindowBuilder<S> {
             sink,
             terms: TermColumn::new(),
             lens: Vec::new(),
+            bounds: Vec::new(),
             bracketed_iris: true,
+            sections: TypeSectionsBuilder::default(),
+            #[cfg(debug_assertions)]
+            last: None,
         }
     }
 
-    /// Append `term`, which follows every term pushed before it in byte
-    /// order.
+    /// Append `term`, which follows every term pushed before it in the
+    /// dictionary's order.
     pub(crate) fn push(&mut self, term: &str) -> Result<()> {
         if term.starts_with('<') && !term.ends_with('>') {
             self.bracketed_iris = false;
         }
+        let key = TermKey::of(term);
+        #[cfg(debug_assertions)]
+        {
+            if let Some(last) = &self.last {
+                debug_assert!(
+                    TermKey::of(last) < key,
+                    "{term:?} pushed after {last:?}, which it does not follow"
+                );
+            }
+            self.last = Some(term.to_owned());
+        }
+        self.sections.push(&key);
         self.terms.push(term);
         if self.terms.len() == self.window {
             self.compress_window()?;
@@ -96,11 +126,16 @@ impl<S: WindowSink> WindowBuilder<S> {
         Ok(())
     }
 
-    /// The filling window, compressed and handed to the sink.
+    /// The filling window, which holds a term at least, compressed and
+    /// handed to the sink, its first and last term recorded.
     fn compress_window(&mut self) -> Result<()> {
         let terms = std::mem::replace(&mut self.terms, TermColumn::new());
-        self.lens.push(terms.len());
-        let window = compress_window(terms)?;
+        let column = terms.into_column();
+        let reader = StrColReader::new(&column);
+        let (first, last) = (reader.str_at(0), reader.str_at(column.len() - 1));
+        self.bounds.push((first.into(), last.into()));
+        self.lens.push(column.len());
+        let window = compress_window(column.into_array())?;
         self.sink.put(window)
     }
 
@@ -112,25 +147,27 @@ impl<S: WindowSink> WindowBuilder<S> {
         let windows = Windows {
             lens: self.lens,
             bracketed_iris: self.bracketed_iris,
+            sections: self.sections.finish(0)?,
+            bounds: self.bounds,
         };
         Ok((self.sink, windows))
     }
 }
 
-/// One window's `terms`, FSST-compressed with a symbol table trained on them
-/// alone, so a window of IRIs and a window of literals each get symbols
-/// fitted to their own terms; and beside the codes, the terms' byte lengths
-/// [bit-packed](bit_packed). The store reads a window's terms through its
-/// codes and their offsets, never its lengths, so the lengths need not stay
-/// one 32-bit integer a term. The window's column is freed before its
-/// lengths are packed.
-fn compress_window(terms: TermColumn) -> Result<FSSTArray> {
+/// One window's terms, the string column `column`, FSST-compressed with a
+/// symbol table trained on them alone, so a window of IRIs and a window of
+/// literals each get symbols fitted to their own terms; and beside the
+/// codes, the terms' byte lengths [bit-packed](bit_packed). The store reads
+/// a window's terms through its codes and their offsets, never its lengths,
+/// so the lengths need not stay one 32-bit integer a term. The window's
+/// column is freed before its lengths are packed.
+fn compress_window(column: ArrayRef) -> Result<FSSTArray> {
     let mut ctx = VORTEX_SESSION.create_execution_ctx();
     let fsst = {
-        let column = terms.into_array();
         let table = fsst_train_compressor(&column, &mut ctx)?;
         fsst_compress(&column, &table, &mut ctx)?
     };
+    drop(column);
     let packed = bit_packed(fsst.uncompressed_lengths(), &mut ctx)?.into_array();
     Ok(FSST::try_new_with_symbol_table(
         fsst.dtype().clone(),
@@ -183,10 +220,15 @@ impl TermColumn {
     }
 
     /// The terms gathered, as one string column.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn into_array(self) -> ArrayRef {
+        self.into_column().into_array()
+    }
+
+    /// The terms gathered, as the string column they were copied into.
+    fn into_column(self) -> VarBinViewArray {
         let mut builder = self.0;
-        let column: VarBinViewArray = builder.finish_into_varbinview();
-        column.into_array()
+        builder.finish_into_varbinview()
     }
 }
 
@@ -196,6 +238,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::store::array::{StrColReader, serialized_bytes};
+    use crate::store::layouts::dictionary::order::cmp_terms;
     use crate::store::layouts::dictionary::storage::DICT_CHUNK_ROWS;
     use crate::store::layouts::dictionary::term_dict::lower_bound_by;
     use crate::tests::heap::peak_growth;
@@ -212,7 +255,7 @@ pub(crate) mod tests {
                 _ => format!("_:b{i}"),
             })
             .collect();
-        terms.sort_unstable();
+        terms.sort_unstable_by(|a, b| cmp_terms(a, b));
         terms.dedup();
         terms
     }
@@ -275,6 +318,26 @@ pub(crate) mod tests {
         builder.finish().unwrap()
     }
 
+    /// The builder records each window's first and last term as it cuts the
+    /// windows: the last window's when it finishes, a lone term as both of
+    /// its window's, and none for no term.
+    #[test]
+    fn each_windows_first_and_last_term_are_recorded() {
+        let terms = sorted_terms(11);
+        let bounds_of = |terms: &[String], edges: &[(usize, usize)]| {
+            let want: Vec<(Box<str>, Box<str>)> = edges
+                .iter()
+                .map(|&(first, last)| (terms[first].as_str().into(), terms[last].as_str().into()))
+                .collect();
+            assert_eq!(built(terms, 4, ResidentWindows::new()).1.bounds, want);
+        };
+        bounds_of(&terms, &[(0, 3), (4, 7), (8, 10)]);
+        bounds_of(&terms[..8], &[(0, 3), (4, 7)]);
+        bounds_of(&terms[..5], &[(0, 3), (4, 4)]);
+        bounds_of(&terms[..1], &[(0, 0)]);
+        bounds_of(&[], &[]);
+    }
+
     /// Each window's symbol table is trained on that window's terms alone: a
     /// dictionary of long literals, then IRIs, compresses each window with a
     /// table fitted to its own kind of term, not one table for both.
@@ -286,7 +349,7 @@ pub(crate) mod tests {
                 format!("<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/Product{i}>")
             }))
             .collect();
-        terms.sort_unstable();
+        terms.sort_unstable_by(|a, b| cmp_terms(a, b));
         let windows = built(&terms, 4, ResidentWindows::new()).0.into_arrays();
         assert_eq!(windows.len(), 2);
         for (window, slice) in windows.iter().zip(terms.chunks(4)) {
@@ -452,7 +515,7 @@ pub(crate) mod tests {
         let mut terms: Vec<String> = (0..DICT_CHUNK_ROWS)
             .map(|i| format!("\"{:0>98}\"", i.wrapping_mul(0x9e37_79b9)))
             .collect();
-        terms.sort_unstable();
+        terms.sort_unstable_by(|a, b| cmp_terms(a, b));
         let (_, whole) = peak_growth(|| compressed_alone(&terms));
         let (_, streamed) = peak_growth(|| {
             let mut builder = WindowBuilder::new(DICT_CHUNK_ROWS, ResidentWindows::new());

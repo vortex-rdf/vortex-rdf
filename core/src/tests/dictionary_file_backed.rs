@@ -343,12 +343,12 @@ async fn lookups_agree_with_a_resident_oracle_across_window_edges() {
         .into_iter()
         .map(Option::unwrap)
         .collect();
-    // The fixture's terms close with `>` or `"` and nothing stored extends
-    // them, so `~` before the closing byte spells the absent term sorting
-    // right after.
+    // The fixture's terms close with `>` or `"`, and a stored text that
+    // extends another goes on with a digit, so `!` before the closing byte
+    // spells the absent term sorting right after.
     let after = |term: &str| {
         let (head, close) = term.split_at(term.len() - 1);
-        format!("{head}~{close}")
+        format!("{head}!{close}")
     };
     for (&code, term) in codes.iter().zip(&present).filter(|(_, t)| !t.is_empty()) {
         assert_eq!(oracle.lower_bound(&after(term)).await.unwrap(), code + 1);
@@ -374,13 +374,18 @@ async fn lookups_agree_with_a_resident_oracle_across_window_edges() {
             "lower_bound {probe:?}"
         );
     }
+    // A prefix inside a literal is refused alike.
+    let mut ranges = 0;
     for prefix in probes.iter().chain(&prefixes) {
+        let range = fb.prefix_range(prefix).await.map_err(|e| e.to_string());
         assert_eq!(
-            fb.prefix_range(prefix).await.unwrap(),
-            oracle.prefix_range(prefix).await.unwrap(),
+            range,
+            oracle.prefix_range(prefix).await.map_err(|e| e.to_string()),
             "prefix_range {prefix:?}"
         );
+        ranges += usize::from(range.is_ok());
     }
+    assert!(ranges > 0 && ranges < probes.len() + prefixes.len());
 
     // In any order, repeated, and one past the last code.
     let mut batch: Vec<TermCode> = codes.iter().rev().copied().collect();
@@ -500,11 +505,8 @@ async fn test_file_backed_dictionary_unaddressable_child_lifts_resident() {
         .clone()
         .expect("a Dictionary build carries its dictionary");
     // The dictionary component written as a single flat leaf.
-    let flat = dict_child_write(
-        &dict,
-        container::DICT_VERSION,
-        std::sync::Arc::new(FlatLayoutStrategy::default()),
-    );
+    let mut flat = dict.to_write().unwrap();
+    flat.strategy = std::sync::Arc::new(FlatLayoutStrategy::default());
     let mut bytes: Vec<u8> = Vec::new();
     container::write_store(
         &crate::session::VORTEX_SESSION,
@@ -723,9 +725,10 @@ async fn test_large_dictionary_child_lift_keeps_fsst() {
             &Default::default(),
         )
         .unwrap();
-    let lifted = TermDictionary::from_child_reader(reader, dict.bracketed_iris())
-        .await
-        .unwrap();
+    let lifted =
+        TermDictionary::from_child_reader(reader, dict.sections().clone(), dict.bracketed_iris())
+            .await
+            .unwrap();
 
     // Multi-chunk, and every chunk still FSST.
     let chunks = lifted.term_chunks();
@@ -743,12 +746,83 @@ async fn test_large_dictionary_child_lift_keeps_fsst() {
     assert_eq!(lifted.encode_exact("\u{10FFFF}"), None);
 }
 
-/// A dictionary child written without zone maps — a term column with no
-/// zone-map node to read window bounds from, which `to_write` produces for
-/// chunks of uneven length — opens memory-mapped through the leaf-bound
-/// fallback and answers exactly like its in-memory load.
+/// A written store carries its dictionary's window bounds in an optional
+/// component beside the dictionary child, and a mapped open takes each
+/// window's first and last term from it: its one read is of the bounds, and
+/// it reads no window. The term column itself carries no zone map.
 #[tokio::test]
-async fn test_unzoned_dictionary_child_opens_mapped() {
+async fn test_written_store_carries_its_window_bounds() {
+    use std::sync::atomic::Ordering;
+
+    // Subjects, predicates and objects all distinct: 72,000 terms and the
+    // default graph's, in two windows.
+    let quads: Vec<Quad> = (0..24_000)
+        .map(|i| {
+            make_quad(
+                &format!("http://example.org/s{i:05}"),
+                &format!("http://example.org/p{i:05}"),
+                &format!("object {i:05}"),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect();
+    let (_dir, path) = write_store_file(quads, LayoutStrategy::Dictionary, vec![]).await;
+    let resident = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
+    let snapshot = resident.dict_reader().unwrap().snapshot().unwrap();
+    let len = snapshot.len() as TermCode;
+    assert_eq!(len, 72_001);
+    let written = [
+        ("a file", std::fs::read(&path).unwrap()),
+        ("to_bytes", resident.to_bytes().await.unwrap()),
+    ];
+    for (writer, bytes) in written {
+        let (_, components) = container::store_metadata_of_bytes(&bytes);
+        let bounds: Vec<_> = components
+            .iter()
+            .filter(|c| c.name == container::DICT_BOUNDS_NAME)
+            .collect();
+        let [bounds] = bounds[..] else {
+            panic!("{writer}: {} bounds components", bounds.len());
+        };
+        assert_eq!(
+            (
+                bounds.implementation.as_str(),
+                bounds.version,
+                bounds.required
+            ),
+            (
+                container::DICT_BOUNDS_IMPLEMENTATION,
+                container::DICT_BOUNDS_VERSION,
+                false
+            ),
+            "{writer}"
+        );
+        let native = crate::tests::open_native_bytes(bytes);
+        assert!(!dict_term_column(&native).is::<Zoned>(), "{writer}");
+
+        let (fb, reads) = FileBackedDict::open_counting_reads(&native).await.unwrap();
+
+        let fb = fb.expect("a written dictionary child is window-searchable");
+        assert_eq!(reads.load(Ordering::Relaxed), 1, "{writer}: the bounds");
+        assert_eq!(fb.debug_window_count(), 2, "{writer}");
+        // The terms at the windows' edges are answered from the bounds.
+        for code in [0, 65_535, 65_536, len - 1] {
+            let term = snapshot.decode(code).unwrap();
+            assert_eq!(
+                fb.encode_exact(&term).await.unwrap(),
+                Some(code),
+                "{writer}: {term:?}"
+            );
+        }
+        assert_eq!(fb.debug_windows_rebuilt(), 0, "{writer}");
+    }
+}
+
+/// A dictionary child written with no bounds component beside it opens
+/// memory-mapped by the bounds of its own windows, and answers exactly like
+/// its in-memory load.
+#[tokio::test]
+async fn test_dictionary_child_without_stored_bounds_opens_mapped() {
     use crate::store::layouts::dictionary::TermDictionary;
 
     let raws: Vec<crate::store::RawQuad> = dictionary_test_quads()
@@ -756,16 +830,11 @@ async fn test_unzoned_dictionary_child_opens_mapped() {
         .map(crate::store::RawQuad::from_quad)
         .collect();
     let (dict, _code_map) = TermDictionary::from_quads_with_map(&raws).unwrap();
-    let bytes = write_dict_only_store_as(&dict, container::DICT_VERSION, false).await;
+    let bytes = write_dict_only_store_without_bounds(&dict).await;
     let (_dir, path) = temp_store_file(&bytes);
-    let native = crate::tests::open_mapped(&path).await;
     let (_, components) = container::store_metadata_of_bytes(&bytes);
-    let descriptor = components
-        .iter()
-        .find(|c| c.name == DICT_COMPONENT_NAME)
-        .unwrap();
-    assert_eq!(descriptor.version, container::DICT_VERSION);
-    assert!(!dict_term_column(&native).is::<Zoned>());
+    let names: Vec<&str> = components.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, [DICT_COMPONENT_NAME]);
     let mapped = VortexRdfStore::from_file(&path).await.unwrap();
     let reader = mapped.dict_reader().unwrap();
     assert!(reader.is_file_backed());
@@ -783,10 +852,10 @@ async fn test_unzoned_dictionary_child_opens_mapped() {
     }
 }
 
-/// A term column written without zone maps still opens file-backed, its
-/// window bounds read from the leaves themselves.
+/// A dictionary child with no bounds component beside it still opens
+/// file-backed, its window bounds read from the leaves themselves.
 #[tokio::test]
-async fn test_child_without_zone_maps_reads_bounds_from_leaves() {
+async fn test_child_without_stored_bounds_reads_them_from_leaves() {
     use crate::store::layouts::dictionary::TermDictionary;
 
     let terms: Vec<String> = (0..20_000)
@@ -796,10 +865,9 @@ async fn test_child_without_zone_maps_reads_bounds_from_leaves() {
         vortex_array::arrays::VarBinViewArray::from_iter_str(terms.iter().map(String::as_str)),
     )
     .unwrap();
-    let bytes = write_dict_only_store_as(&dict, container::DICT_VERSION, false).await;
+    let bytes = write_dict_only_store_without_bounds(&dict).await;
     let (_dir, path) = temp_store_file(&bytes);
     let native = crate::tests::open_mapped(&path).await;
-    assert!(!dict_term_column(&native).is::<Zoned>());
     let fb = FileBackedDict::open(&native)
         .await
         .unwrap()

@@ -9,6 +9,7 @@ use std::ops::Range;
 
 use vortex_buffer::Buffer;
 
+use super::order::TypeSectionMap;
 use super::predicates::{KindRanges, TermPredicate};
 use super::term_dict::TermDictionary;
 use crate::error::Result;
@@ -48,7 +49,7 @@ impl FileBackedDict {
         match *self {}
     }
 
-    pub(crate) async fn lower_bound(&self, _needle: &[u8]) -> Result<TermCode> {
+    pub(crate) async fn lower_bound(&self, _needle: &str) -> Result<TermCode> {
         match *self {}
     }
 
@@ -56,7 +57,11 @@ impl FileBackedDict {
         match *self {}
     }
 
-    pub(crate) async fn kind_ranges(&self) -> Result<KindRanges> {
+    pub(crate) fn kind_ranges(&self) -> &KindRanges {
+        match *self {}
+    }
+
+    pub(crate) fn sections(&self) -> &TypeSectionMap {
         match *self {}
     }
 

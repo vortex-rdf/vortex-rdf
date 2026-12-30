@@ -69,9 +69,10 @@ pub use error::{Result, VortexRdfError};
 pub use store::{
     BuiltArray, CaseMap, CodeChunkStream, CodePattern, DictReader, DictSnapshot,
     DictionaryQuadSink, DistinctCountHint, IndexComponentInfo, IndexType, Indexes, Keep,
-    KindRanges, LayoutStrategy, LocatedCodes, NumOp, Number, Probe, QuadColumn, QuadRows,
-    QuadRowsStream, RawQuad, RowChunkStream, RowCountHint, RowId, SelectionKind, SharedQuad, Slot,
-    SortOrder, SortedInMemoryBuilder, TermCode, TermPredicate, TextOptions, TextPredicate, Verdict,
+    KindRanges, LangRangeSections, LayoutStrategy, LocatedCodes, NumOp, Number, Probe, QuadColumn,
+    QuadRows, QuadRowsStream, RawQuad, RowChunkStream, RowCountHint, RowId, SelectionKind,
+    SharedQuad, Slot, SortOrder, SortedInMemoryBuilder, TermClass, TermCode, TermPredicate,
+    TermValue, TextOptions, TextPredicate, TypeSection, TypeSectionMap, ValueColumn, Verdict,
     ViewStatistics, VortexArrayBuilder, VortexRdfStore, default_lookahead, distinct_codes,
     export_rdf,
 };

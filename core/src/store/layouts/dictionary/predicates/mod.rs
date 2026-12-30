@@ -24,8 +24,13 @@ mod numeric;
 mod regex_filter;
 mod text;
 
-use self::literal::{Kind, LiteralView, kind_of, lang_matches};
+use self::literal::kind_of;
+pub(crate) use self::literal::{Kind, LiteralView, lang_matches};
 pub use self::numeric::Number;
+pub(crate) use self::numeric::{
+    NumericType, NumericValue, decimal_has_long_fraction, numeric_type, numeric_value,
+    spelled_number,
+};
 use self::regex_filter::RegexTest;
 pub use self::text::{CaseMap, TextOptions, TextPredicate};
 use self::text::{TextConstant, TextTest};
@@ -58,7 +63,7 @@ impl KindRanges {
     /// The ranges of a dictionary whose codes run from `start` up to `len`,
     /// and whose first term is the default graph's `""` when
     /// `first_is_empty`.
-    pub(super) fn new(
+    pub(crate) fn new(
         start: TermCode,
         first_is_empty: bool,
         literals: Range<TermCode>,

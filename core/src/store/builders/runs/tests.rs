@@ -9,7 +9,7 @@ use crate::error::VortexRdfError;
 use crate::observe::{Event, Recorder};
 use crate::store::RawQuad;
 use crate::store::builders::DEFAULT_FAN_IN;
-use crate::store::builders::interner::{FrozenTerms, TermInterner};
+use crate::store::builders::interner::{FrozenTerms, TermInterner, TermOrder};
 use crate::store::builders::spill::TempRunsGuard;
 use crate::store::schema::RowId;
 use crate::store::test_hooks::ForcedRankWidth;
@@ -51,7 +51,7 @@ fn pushes() -> Vec<RawQuad> {
 /// `quads` interned and spilled in runs of `capacity` under `dir`, not
 /// yet ranked, beside the build's frozen terms.
 fn spilled(dir: &Path, quads: &[RawQuad], capacity: usize) -> (SpilledQuads, FrozenTerms) {
-    let mut terms = TermInterner::new();
+    let mut terms = TermInterner::new(TermOrder::Bytes);
     let mut spiller = QuadSpiller::new(dir, capacity);
     for quad in quads {
         let ids = terms.intern_quad(quad.clone());
@@ -68,7 +68,7 @@ fn spilled(dir: &Path, quads: &[RawQuad], capacity: usize) -> (SpilledQuads, Fro
 fn a_run_sort_collects_at_most_half_a_run_of_ids() {
     let n = 16_384;
     let dir = tempfile::tempdir().unwrap();
-    let mut terms = TermInterner::new();
+    let mut terms = TermInterner::new(TermOrder::Bytes);
     let quads: Vec<[u32; 4]> = (0..n)
         .map(|i| {
             terms.intern_quad(RawQuad {
@@ -463,7 +463,7 @@ fn a_cut_off_header_or_record_is_a_deserialization_error() {
         );
     }
 
-    let mut terms = TermInterner::new();
+    let mut terms = TermInterner::new(TermOrder::Bytes);
     let mut spiller = QuadSpiller::new(guard.path(), 3);
     for quad in distinct_quads() {
         let ids = terms.intern_quad(quad);
@@ -582,7 +582,7 @@ fn merged_entry_runs_hold_row_ids_past_a_u32_span() {
 #[test]
 fn a_cut_off_run_fails_its_pre_merge() {
     let guard = TempRunsGuard::create(None, None).unwrap();
-    let mut terms = TermInterner::new();
+    let mut terms = TermInterner::new(TermOrder::Bytes);
     let mut spiller = QuadSpiller::new(guard.path(), 1);
     for quad in distinct_quads() {
         let ids = terms.intern_quad(quad);

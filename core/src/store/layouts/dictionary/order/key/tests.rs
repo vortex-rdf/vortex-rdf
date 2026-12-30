@@ -1,0 +1,443 @@
+use std::cmp::Ordering;
+
+use super::*;
+use crate::common::vocab::{RDF_LANG_STRING, XSD};
+
+fn typed(lexical: &str, local: &str) -> String {
+    format!("\"{lexical}\"^^<{XSD}{local}>")
+}
+
+fn usd(lexical: &str) -> String {
+    format!("\"{lexical}\"^^<http://example.org/USD>")
+}
+
+/// `terms` sorted by the order.
+fn sorted(terms: &[&str]) -> Vec<String> {
+    let mut terms: Vec<String> = terms.iter().map(|t| (*t).to_owned()).collect();
+    terms.sort_by(|a, b| cmp_terms(a, b));
+    terms
+}
+
+/// `expected` is in the order, however it is shuffled first.
+#[track_caller]
+fn assert_order(expected: &[&str]) {
+    let mut reversed: Vec<&str> = expected.to_vec();
+    reversed.reverse();
+    assert_eq!(sorted(&reversed), expected);
+    for pair in expected.windows(2) {
+        assert_eq!(cmp_terms(pair[0], pair[1]), Ordering::Less, "{pair:?}");
+        assert_eq!(cmp_terms(pair[1], pair[0]), Ordering::Greater, "{pair:?}");
+    }
+}
+
+#[test]
+fn classes_come_in_code_order() {
+    let int = typed("7", "integer");
+    let boolean = typed("true", "boolean");
+    let date = typed("2008-01-01", "date");
+    let price = usd("5");
+    assert_order(&[
+        "",
+        "\"zebra\"",
+        "\"apple\"@en",
+        &boolean,
+        &int,
+        &date,
+        &price,
+        "\"no closing quote",
+        "<http://example.org/a>",
+        "_:b0",
+        "foreign",
+    ]);
+}
+
+#[test]
+fn a_class_is_read_off_the_spelling() {
+    for (spelling, class, label) in [
+        ("", TermClass::DefaultGraph, ""),
+        ("\"a\"", TermClass::String, ""),
+        (
+            "\"a\"^^<http://www.w3.org/2001/XMLSchema#string>",
+            TermClass::String,
+            "",
+        ),
+        ("\"a\"@en-GB", TermClass::LangString, "en-GB"),
+        ("\"a\"@", TermClass::LangString, ""),
+        (
+            "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+            TermClass::Boolean,
+            "http://www.w3.org/2001/XMLSchema#boolean",
+        ),
+        (
+            "\"1\"^^<http://www.w3.org/2001/XMLSchema#unsignedByte>",
+            TermClass::Numeric,
+            "http://www.w3.org/2001/XMLSchema#unsignedByte",
+        ),
+        (
+            "\"x\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
+            TermClass::Temporal,
+            "http://www.w3.org/2001/XMLSchema#dateTime",
+        ),
+        (
+            "\"x\"^^<http://www.w3.org/2001/XMLSchema#date>",
+            TermClass::Temporal,
+            "http://www.w3.org/2001/XMLSchema#date",
+        ),
+        (
+            "\"x\"^^<http://www.w3.org/2001/XMLSchema#gYear>",
+            TermClass::Datatype,
+            "http://www.w3.org/2001/XMLSchema#gYear",
+        ),
+        (
+            "\"a\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>",
+            TermClass::Datatype,
+            RDF_LANG_STRING,
+        ),
+        ("\"a\"^^<>", TermClass::Datatype, ""),
+        ("\"a", TermClass::Malformed, ""),
+        ("\"a\"^^unbracketed", TermClass::Malformed, ""),
+        ("\"a\"junk", TermClass::Malformed, ""),
+        ("<http://example.org/a>", TermClass::Iri, ""),
+        ("<unterminated", TermClass::Iri, ""),
+        ("_:b", TermClass::Blank, ""),
+        ("_:", TermClass::Blank, ""),
+        ("_nocolon", TermClass::Foreign, ""),
+        ("_", TermClass::Foreign, ""),
+        ("foreign", TermClass::Foreign, ""),
+        (" ", TermClass::Foreign, ""),
+    ] {
+        let key = TermKey::of(spelling);
+        assert_eq!(key.class(), class, "{spelling:?}");
+        assert_eq!(key.label(), label, "{spelling:?}");
+    }
+}
+
+#[test]
+fn numbers_sort_by_value_then_spelling() {
+    let nine = typed("9", "integer");
+    let ten = typed("10", "integer");
+    let padded = typed("010", "integer");
+    let plus = typed("+10", "integer");
+    let minus = typed("-3", "integer");
+    assert_order(&[&minus, &nine, &plus, &padded, &ten]);
+}
+
+#[test]
+fn a_tail_follows_its_section_in_spelling_order() {
+    let hundred = typed("100", "integer");
+    let two = typed("2", "integer");
+    let words = typed("abc", "integer");
+    let empty = typed("", "integer");
+    let fraction = typed("1.5", "integer");
+    let past_64_bits = typed("9223372036854775808", "integer");
+    let largest = typed("9223372036854775807", "integer");
+    assert_order(&[
+        &two,
+        &hundred,
+        &largest,
+        &empty,
+        &fraction,
+        &past_64_bits,
+        &words,
+    ]);
+    for tail in [&words, &empty, &fraction, &past_64_bits] {
+        assert_eq!(TermKey::of(tail).value(), None, "{tail}");
+    }
+    assert_eq!(
+        TermKey::of(&largest).value(),
+        Some(TermValue::Int(i64::MAX))
+    );
+}
+
+#[test]
+fn an_integer_outside_its_type_is_in_the_tail() {
+    for (lexical, local, value) in [
+        ("127", "byte", Some(127)),
+        ("128", "byte", None),
+        ("-1", "nonNegativeInteger", None),
+        ("0", "positiveInteger", None),
+        ("0", "nonPositiveInteger", Some(0)),
+        ("18446744073709551615", "unsignedLong", None),
+        ("9223372036854775807", "unsignedLong", Some(i64::MAX)),
+        ("-9223372036854775808", "long", Some(i64::MIN)),
+    ] {
+        assert_eq!(
+            TermKey::of(&typed(lexical, local)).value(),
+            value.map(TermValue::Int),
+            "{lexical} as {local}"
+        );
+    }
+}
+
+#[test]
+fn each_numeric_datatype_is_a_section_in_iri_order() {
+    let decimal = typed("9", "decimal");
+    let double = typed("1", "double");
+    let float = typed("5", "float");
+    let int = typed("3", "int");
+    let integer = typed("2", "integer");
+    assert_order(&[&decimal, &double, &float, &int, &integer]);
+}
+
+#[test]
+fn decimals_sort_exactly() {
+    let small = typed("0.1", "decimal");
+    let third = typed("0.333333333333333333", "decimal");
+    let one_and_a_half = typed("1.5", "decimal");
+    let with_zero = typed("1.50", "decimal");
+    let negative = typed("-2", "decimal");
+    let widest = typed("99999999999999999999.999999999999999999", "decimal");
+    let past_the_column = typed("100000000000000000000", "decimal");
+    let too_fine = typed("0.0000000000000000001", "decimal");
+    assert_order(&[
+        &negative,
+        &small,
+        &third,
+        &one_and_a_half,
+        &with_zero,
+        &widest,
+        &too_fine,
+        &past_the_column,
+    ]);
+    assert_eq!(
+        TermKey::of(&one_and_a_half).value(),
+        Some(TermValue::Decimal(1_500_000_000_000_000_000))
+    );
+    assert_eq!(
+        TermKey::of(&with_zero).value(),
+        TermKey::of(&one_and_a_half).value()
+    );
+    assert_eq!(
+        TermKey::of(&widest).value(),
+        Some(TermValue::Decimal(10i128.pow(38) - 1))
+    );
+    assert_eq!(TermKey::of(&past_the_column).value(), None);
+    assert_eq!(TermKey::of(&too_fine).value(), None);
+}
+
+#[test]
+fn floats_sort_by_value_with_the_zeros_equal() {
+    let negative = typed("-1.5", "double");
+    let minus_zero = typed("-0.0", "double");
+    let zero = typed("0", "double");
+    let tiny = typed("1e-300", "double");
+    let large = typed("1E10", "double");
+    let infinite = typed("INF", "double");
+    let not_a_number = typed("NaN", "double");
+    let overflow = typed("1e400", "double");
+    assert_order(&[
+        &negative,
+        &minus_zero,
+        &zero,
+        &tiny,
+        &large,
+        &overflow,
+        &infinite,
+        &not_a_number,
+    ]);
+    assert_eq!(
+        TermKey::of(&minus_zero).value(),
+        Some(TermValue::Double(-0.0))
+    );
+    assert_eq!(TermKey::of(&infinite).value(), None);
+    assert_eq!(
+        TermKey::of(&typed("0.1", "float")).value(),
+        Some(TermValue::Float(0.1))
+    );
+    assert_order(&[
+        &typed("-0.0", "float"),
+        &typed("0.0", "float"),
+        &typed("1", "float"),
+    ]);
+}
+
+#[test]
+fn booleans_sort_false_then_true() {
+    let zero = typed("0", "boolean");
+    let no = typed("false", "boolean");
+    let one = typed("1", "boolean");
+    let yes = typed("true", "boolean");
+    let shouted = typed("TRUE", "boolean");
+    let padded = typed(" true", "boolean");
+    assert_order(&[&zero, &no, &one, &yes, &padded, &shouted]);
+    assert_eq!(TermKey::of(&no).value(), Some(TermValue::Boolean(false)));
+    assert_eq!(TermKey::of(&one).value(), Some(TermValue::Boolean(true)));
+    assert_eq!(TermKey::of(&shouted).value(), None);
+}
+
+#[test]
+fn another_datatype_sorts_by_the_number_its_text_spells() {
+    let cheap = usd("9.5");
+    let dear = usd("10");
+    let exponent = usd("1e3");
+    let negative = usd("-.5");
+    let words = usd("free");
+    let infinite = usd("INF");
+    assert_order(&[&negative, &cheap, &dear, &exponent, &infinite, &words]);
+    assert_eq!(TermKey::of(&cheap).value(), Some(TermValue::Number(9.5)));
+    assert_eq!(TermKey::of(&words).value(), None);
+    // One section per datatype, in IRI order.
+    let eur = "\"1\"^^<http://example.org/EUR>";
+    assert_order(&[eur, &negative]);
+}
+
+#[test]
+fn a_date_is_in_its_sections_tail() {
+    let date = typed("2008-01-02", "date");
+    let earlier = typed("2007-12-31", "date");
+    let instant = typed("2008-01-01T00:00:00", "dateTime");
+    assert_order(&[&earlier, &date, &instant]);
+    for term in [&date, &earlier, &instant] {
+        let key = TermKey::of(term);
+        assert_eq!(key.value(), None, "{term}");
+        assert!(!key.valued(), "{term}");
+    }
+}
+
+#[test]
+fn strings_sort_by_their_decoded_text() {
+    // A tab is below a space, though the backslash that spells it is above.
+    assert_order(&["\"a\\tb\"", "\"a b\"", "\"a!\""]);
+    // The same text keeps its spellings adjacent, in spelling order.
+    let typed_string = "\"a\"^^<http://www.w3.org/2001/XMLSchema#string>";
+    assert_order(&["\"\"", "\"a\"", typed_string, "\"a\\u0000\"", "\"aa\""]);
+    // An escape that does not decode puts the string in the tail.
+    assert_order(&["\"zz\"", "\"a\\q\"", "\"b\\u12\""]);
+    assert!(TermKey::of("\"zz\"").valued());
+    assert!(!TermKey::of("\"a\\q\"").valued());
+}
+
+#[test]
+fn language_strings_sort_by_tag_as_spelled_then_text() {
+    assert_order(&[
+        "\"b\"@EN",
+        "\"z\"@de",
+        "\"a\"@en",
+        "\"b\"@en",
+        "\"a\"@en-gb",
+        "\"a\"@fr",
+    ]);
+}
+
+#[test]
+fn iris_sort_by_the_text_between_the_brackets() {
+    // As spellings, `<a#b>` is below `<a>`: `#` is below `>`.
+    assert_order(&["<a>", "<a#b>", "<a/b>", "<a?>", "<ab>", "<b>"]);
+    assert_order(&["<a", "<a>", "<a>>"]);
+}
+
+#[test]
+fn blank_nodes_and_foreign_spellings_sort_by_spelling() {
+    assert_order(&["_:a", "_:a1", "_:b", "_x"]);
+    assert_order(&[" ", "!", "a", "z"]);
+}
+
+#[test]
+fn a_value_is_what_the_numeric_model_reads() {
+    // An escaped digit decodes before the number is read.
+    assert_eq!(
+        TermKey::of(&typed("\\u0031\\u0032", "integer")).value(),
+        Some(TermValue::Int(12))
+    );
+    // A datatype IRI spelled with an escape names no numeric datatype.
+    let escaped_iri = "\"5\"^^<http://www.w3.org/2001/XMLSchema#inte\\u0067er>";
+    let key = TermKey::of(escaped_iri);
+    assert_eq!(key.class(), TermClass::Datatype);
+    assert_eq!(key.value(), Some(TermValue::Number(5.0)));
+}
+
+/// Every spelling of a mixed list against every other: the order is total,
+/// antisymmetric and transitive, and equal only on the same spelling.
+#[test]
+fn the_order_is_total() {
+    let terms: Vec<String> = [
+        "",
+        "\"\"",
+        "\"a\"",
+        "\"a\\tb\"",
+        "\"a\\q\"",
+        "\"a\"^^<http://www.w3.org/2001/XMLSchema#string>",
+        "\"a\"@en",
+        "\"a\"@EN",
+        "\"b\"@en",
+        "\"a\"@",
+        "\"x",
+        "\"a\"^^nope",
+        "<a>",
+        "<a#b>",
+        "<",
+        "<>",
+        "_:a",
+        "_",
+        "foreign",
+        "\u{1F600}",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(
+        [
+            ("1", "integer"),
+            ("01", "integer"),
+            ("-1", "integer"),
+            ("x", "integer"),
+            ("1", "int"),
+            ("1.0", "decimal"),
+            ("1", "decimal"),
+            ("1.5", "float"),
+            ("NaN", "float"),
+            ("-0", "double"),
+            ("0", "double"),
+            ("true", "boolean"),
+            ("1", "boolean"),
+            ("maybe", "boolean"),
+            ("2008-01-01", "date"),
+            ("2008-01-01T00:00:00Z", "dateTime"),
+            ("2008", "gYear"),
+        ]
+        .into_iter()
+        .map(|(lexical, local)| typed(lexical, local)),
+    )
+    .chain([usd("1"), usd("1.0"), usd("one")])
+    .collect();
+    for a in &terms {
+        assert_eq!(cmp_terms(a, a), Ordering::Equal, "{a:?}");
+        for b in &terms {
+            let ab = cmp_terms(a, b);
+            assert_eq!(ab.reverse(), cmp_terms(b, a), "{a:?} {b:?}");
+            assert_eq!(ab == Ordering::Equal, a == b, "{a:?} {b:?}");
+            for c in &terms {
+                if ab == Ordering::Less && cmp_terms(b, c) == Ordering::Less {
+                    assert_eq!(cmp_terms(a, c), Ordering::Less, "{a:?} {b:?} {c:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A key's class has the kind of its spelling's start, a literal by its
+/// quote, an IRI by its bracket and a blank node by `_:`, so the literals,
+/// the IRIs and the blank nodes are one code range each; the default
+/// graph's spelling and any other, a `_` with no colon among them, are of
+/// no kind.
+#[test]
+fn a_class_has_the_kind_of_its_spellings_start() {
+    for (spelling, kind) in [
+        ("\"a\"", Kind::Literal),
+        ("\"a\"@en", Kind::Literal),
+        (
+            "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+            Kind::Literal,
+        ),
+        ("\"broken", Kind::Literal),
+        ("<a>", Kind::Iri),
+        ("<", Kind::Iri),
+        ("_:a", Kind::Blank),
+        ("_:", Kind::Blank),
+        ("_", Kind::Other),
+        ("_a", Kind::Other),
+        ("", Kind::Other),
+        ("x", Kind::Other),
+    ] {
+        assert_eq!(TermKey::of(spelling).class().kind(), kind, "{spelling:?}");
+    }
+}

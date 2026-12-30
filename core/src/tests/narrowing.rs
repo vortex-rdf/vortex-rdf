@@ -20,7 +20,7 @@ async fn keeps_for(store: &VortexRdfStore, column: QuadColumn) -> Vec<Keep> {
     let (lo, hi) = match column {
         QuadColumn::S => dict.prefix_range("<http://example.org/s1").await.unwrap(),
         QuadColumn::P => dict.prefix_range("<http://example.org/p").await.unwrap(),
-        QuadColumn::O => dict.prefix_range("\"o").await.unwrap(),
+        QuadColumn::O => dict.prefix_range("\"").await.unwrap(),
         QuadColumn::G => dict.prefix_range("<http://example.org/g").await.unwrap(),
     };
     let mid = lo + (hi - lo) / 2;

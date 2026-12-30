@@ -1,44 +1,117 @@
-use super::super::fixtures::windowed_handle;
+use super::super::fixtures::{windowed_handle, windowed_native};
 use super::*;
+use crate::store::array::StrColReader;
 use crate::store::layouts::dictionary::TermDictionary;
 use crate::store::schema::TermCode;
-use crate::zone_stats::zone_map::exact_bound_aggregates;
-use vortex_array::arrays::struct_::{StructArray, StructArrayExt as _};
-use vortex_buffer::ByteBuffer;
-use vortex_file::OpenOptionsSessionExt as _;
-use vortex_layout::layouts::zoned::Zoned;
+use std::sync::atomic::Ordering;
+use vortex_array::arrays::VarBinViewArray;
 
 /// Windows that are each sorted but out of term order across the child
 /// are an invalid dictionary: the open fails with a `Deserialization`
-/// error.
+/// error, whether it reads the bounds the store holds beside the child or
+/// the windows' own.
 #[tokio::test]
 async fn windows_out_of_term_order_fail_the_open() {
     let terms: Vec<String> = (0..600)
         .map(|i| format!("<http://example.org/term/{i:04}>"))
         .collect();
-    let swapped: Vec<&str> = [0usize, 2, 1, 3, 4, 5]
-        .iter()
-        .flat_map(|w| &terms[w * 100..(w + 1) * 100])
-        .map(String::as_str)
-        .collect();
-    let plain = VarBinViewArray::from_iter_str(swapped);
+    let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
     let d = TermDictionary::compress_windowed(plain, 100).unwrap();
-    let bytes = crate::tests::write_dict_only_store(&d).await;
-    let file = VORTEX_SESSION
-        .open_options()
-        .open_buffer(ByteBuffer::from(bytes))
-        .unwrap();
-    let native = NativeStoreFile::try_new(file).unwrap();
+    for stored_bounds in [true, false] {
+        // The second and third windows swapped, as no build writes them.
+        let order = [0, 2, 1, 3, 4, 5];
+        let bytes = crate::tests::write_dict_only_store_reordered(&d, &order, stored_bounds).await;
+        let native = crate::tests::open_native_bytes(bytes);
 
-    let error = FileBackedDict::open(&native)
-        .await
-        .err()
-        .expect("windows out of term order must not open");
+        let error = FileBackedDict::open(&native)
+            .await
+            .err()
+            .expect("windows out of term order must not open");
 
-    assert!(
-        matches!(&error, VortexRdfError::Deserialization(message) if message.contains("term order")),
-        "{error}"
-    );
+        assert!(
+            matches!(&error, VortexRdfError::Deserialization(message) if message.contains("term order")),
+            "stored bounds {stored_bounds}: {error}"
+        );
+    }
+}
+
+/// A written child opens by the bounds the store holds beside it: the open
+/// reads them, in one read, and no window.
+#[tokio::test]
+async fn an_open_reads_the_stored_bounds_and_no_window() {
+    let (native, _, terms) = windowed_native(600, 100).await;
+
+    let (fbd, reads) = FileBackedDict::open_counting_reads(&native).await.unwrap();
+
+    let fbd = fbd.expect("the written dictionary child must be window-searchable");
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "the bounds component");
+    assert_eq!(fbd.debug_window_count(), 6);
+    for (w, window) in fbd.0.windows.iter().enumerate() {
+        assert_eq!((window.start, window.rows), (w * 100, 100), "window {w}");
+        let (first, last) = (
+            std::str::from_utf8(&window.first),
+            std::str::from_utf8(&window.last),
+        );
+        assert_eq!(first.unwrap(), terms[w * 100], "window {w}'s first");
+        assert_eq!(last.unwrap(), terms[w * 100 + 99], "window {w}'s last");
+    }
+    // Nothing of the open is cached, and no window was asked for.
+    assert!(fbd.debug_cached_windows().is_empty());
+    assert_eq!(fbd.debug_windows_requested(), 0);
+}
+
+/// Bounds the store holds for another number of windows, in other columns,
+/// or under a version this reader does not know, are not this child's: the
+/// open passes them over unread and reads each window's own, and every term
+/// still finds its code.
+#[tokio::test]
+async fn stored_bounds_that_are_not_the_childs_are_passed_over() {
+    use crate::store::layouts::dictionary::bounds;
+
+    let terms: Vec<String> = (0..600)
+        .map(|i| format!("<http://example.org/term/{i:04}>"))
+        .collect();
+    let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+    let d = TermDictionary::compress_windowed(plain, 100).unwrap();
+    let rows = |windows: usize| {
+        (0..windows).map(|w| (terms[w * 100].as_str(), terms[w * 100 + 99].as_str()))
+    };
+    let newer = {
+        let mut write = d.to_bounds_write().unwrap();
+        write.descriptor.version += 1;
+        write
+    };
+    let other_columns = {
+        let firsts = VarBinViewArray::from_iter_str(rows(6).map(|(first, _)| first));
+        crate::tests::utf8_component(d.to_bounds_write().unwrap().descriptor, "first", firsts)
+    };
+    let cases = [
+        ("a window short", bounds::to_write(rows(5)).unwrap()),
+        ("no rows", bounds::to_write(rows(0)).unwrap()),
+        ("a newer version", newer),
+        ("other columns", other_columns),
+    ];
+    for (case, stored) in cases {
+        let bytes = crate::tests::write_dict_only_store_with_bounds(&d, stored).await;
+        let native = crate::tests::open_native_bytes(bytes);
+
+        let (fbd, reads) = FileBackedDict::open_counting_reads(&native).await.unwrap();
+
+        let fbd = fbd.expect("the written dictionary child must be window-searchable");
+        assert_eq!(reads.load(Ordering::Relaxed), 6, "{case}: each window");
+        for (w, window) in fbd.0.windows.iter().enumerate() {
+            let first = std::str::from_utf8(&window.first).unwrap();
+            let last = std::str::from_utf8(&window.last).unwrap();
+            assert_eq!((first, last), rows(6).nth(w).unwrap(), "{case}: window {w}");
+        }
+        for (i, term) in terms.iter().enumerate().step_by(37) {
+            assert_eq!(
+                fbd.encode_exact(term).await.unwrap(),
+                Some(i as TermCode),
+                "{case}: {term}"
+            );
+        }
+    }
 }
 
 /// The compression windows survive as the child's leaves — one per window,
@@ -66,85 +139,12 @@ async fn windowed_dict_child_chunk_leaves() {
     assert_eq!(fbd.encode_exact("<http://zzz>").await.unwrap(), None);
 }
 
-/// The dictionary child's term column carries exact window bounds: one
-/// zone per FSST window whose `vortex.min()`/`vortex.max()` are the
-/// window's first and last terms; the component is stamped version 2.
-/// The terms share a 100-byte prefix, so bounds cut anywhere inside it
-/// could not tell the windows apart.
-#[tokio::test]
-async fn dict_child_zone_maps_hold_window_bounds() {
-    let prefix = format!("<http://example.org/{}", "p".repeat(80));
-    assert_eq!(prefix.len(), 100);
-    let terms: Vec<String> = (0..600).map(|i| format!("{prefix}/term/{i:04}>")).collect();
-    let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
-    let d = TermDictionary::compress_windowed(plain, 100).unwrap();
-    let bytes = crate::tests::write_dict_only_store(&d).await;
-    let (_, components) = crate::io::container::store_metadata_of_bytes(&bytes);
-    let descriptor = components
-        .iter()
-        .find(|c| c.name == DICT_COMPONENT_NAME)
-        .unwrap();
-    assert_eq!(descriptor.version, 2);
-    let native = crate::tests::open_native_bytes(bytes);
-
-    let column = crate::tests::dict_term_column(&native);
-    let zoned = column
-        .as_opt::<Zoned>()
-        .expect("the term column is zone-mapped");
-    let [zone_map] = zoned.zone_maps() else {
-        panic!("the term column has one zone map");
-    };
-    assert_eq!(zone_map.zone_len(), 100);
-    // The zone table holds the maximum, then the minimum.
-    let names: Vec<String> = exact_bound_aggregates()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(names, ["vortex.max()", "vortex.min()"]);
-    for name in ["vortex.max()", "vortex.min()"] {
-        assert!(
-            zoned.present_aggregates().contains(&name.to_string()),
-            "{name}"
-        );
-    }
-    // The zone table, child 1, holds one row per zone.
-    let zones = column.slot(1).unwrap().unwrap();
-    assert_eq!(zones.row_count(), 6);
-    let reader = zones
-        .new_reader(
-            "zones".into(),
-            native.segment_source(),
-            &VORTEX_SESSION,
-            &Default::default(),
-        )
-        .unwrap();
-    let table = crate::io::read::scan_all_reader(reader).await.unwrap();
-    let mut ctx = VORTEX_SESSION.create_execution_ctx();
-    let table = table.execute::<StructArray>(&mut ctx).unwrap();
-    let maxes = table
-        .unmasked_field_by_name("vortex.max()")
-        .unwrap()
-        .clone()
-        .execute::<VarBinViewArray>(&mut ctx)
-        .unwrap();
-    let mins = table
-        .unmasked_field_by_name("vortex.min()")
-        .unwrap()
-        .clone()
-        .execute::<VarBinViewArray>(&mut ctx)
-        .unwrap();
-    for w in 0..6 {
-        assert_eq!(StrColReader::new(&mins).str_at(w), terms[w * 100]);
-        assert_eq!(StrColReader::new(&maxes).str_at(w), terms[w * 100 + 99]);
-    }
-}
-
 /// Terms far past any string-bound truncation length still resolve through
-/// the zone maps: the table holds each window's first and last term
-/// whole, so every term — a window's first and last included — finds its
-/// own code, and those edge terms are answered from the bounds alone.
+/// the window bounds: each window's first and last term are held whole, so
+/// every term — a window's first and last included — finds its own code,
+/// and those edge terms are answered from the bounds alone.
 #[tokio::test]
-async fn zone_bounds_of_long_terms_are_exact() {
+async fn window_bounds_of_long_terms_are_exact() {
     // 326-byte terms sharing a 321-byte prefix: they differ only in the
     // last five bytes.
     let terms: Vec<String> = (0..400)
@@ -154,28 +154,17 @@ async fn zone_bounds_of_long_terms_are_exact() {
     let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
     let d = TermDictionary::compress_windowed(plain, 100).unwrap();
     let native = crate::tests::open_native_bytes(crate::tests::write_dict_only_store(&d).await);
-    assert!(crate::tests::dict_term_column(&native).is::<Zoned>());
-
-    // The zone table itself — not the leaves — holds the whole terms.
-    let child = native
-        .component_layout(DICT_COMPONENT_NAME)
-        .unwrap()
-        .unwrap();
-    let (leaves, zones) = term_column(&child).expect("a zoned, chunked term column");
-    let zones = zones.expect("the zone maps record exact window bounds");
-    let bounds = zone_bounds(&zones, &leaves, &native.segment_source())
-        .await
-        .unwrap()
-        .expect("one zone per window");
-    assert_eq!(bounds.len(), 4);
-    for (w, (first, last)) in bounds.iter().enumerate() {
-        let (first, last) = (std::str::from_utf8(first), std::str::from_utf8(last));
-        assert_eq!(first.unwrap(), terms[w * 100], "window {w}'s first");
-        assert_eq!(last.unwrap(), terms[w * 100 + 99], "window {w}'s last");
-    }
 
     let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
     assert_eq!(fbd.debug_window_count(), 4);
+    for (w, window) in fbd.0.windows.iter().enumerate() {
+        let (first, last) = (
+            std::str::from_utf8(&window.first),
+            std::str::from_utf8(&window.last),
+        );
+        assert_eq!(first.unwrap(), terms[w * 100], "window {w}'s first");
+        assert_eq!(last.unwrap(), terms[w * 100 + 99], "window {w}'s last");
+    }
     // Eight edge terms (a window's first and last) read no leaf.
     for i in (0..4).flat_map(|w| [w * 100, w * 100 + 99]) {
         assert_eq!(
@@ -196,36 +185,30 @@ async fn zone_bounds_of_long_terms_are_exact() {
     // A near miss — the last byte changed — is absent, not a neighbour.
     let near = format!("{}?", &terms[150][..terms[150].len() - 1]);
     assert_eq!(fbd.encode_exact(&near).await.unwrap(), None);
-    assert_eq!(fbd.lower_bound(near.as_bytes()).await.unwrap(), 151);
+    assert_eq!(fbd.lower_bound(&near).await.unwrap(), 151);
 }
 
-/// A child written without zone maps (chunks of uneven length have no
-/// uniform zone to record) with many windows opens mapped with every
-/// window's bounds read from its own leaf, and answers like the plain
-/// column in both directions.
+/// A child with no bounds component beside it, of many windows, opens
+/// mapped with every window's bounds read from its own leaf, a read a
+/// window, and answers like the plain column in both directions.
 #[tokio::test]
-async fn unzoned_child_with_many_windows_reads_every_bound_from_leaves() {
+async fn a_child_without_stored_bounds_reads_every_bound_from_its_leaves() {
     let terms: Vec<String> = (0..600)
         .map(|i| format!("<http://example.org/term/{i:04}>"))
         .collect();
     let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
     let d = TermDictionary::compress_windowed(plain.clone(), 100).unwrap();
-    let bytes =
-        crate::tests::write_dict_only_store_as(&d, crate::io::container::DICT_VERSION, false).await;
+    let bytes = crate::tests::write_dict_only_store_without_bounds(&d).await;
     let (_dir, path) = crate::tests::temp_store_file(&bytes);
     let native = crate::tests::open_mapped(&path).await;
     let (_, components) = crate::io::container::store_metadata_of_bytes(&bytes);
-    let descriptor = components
-        .iter()
-        .find(|c| c.name == DICT_COMPONENT_NAME)
-        .unwrap();
-    assert_eq!(descriptor.version, crate::io::container::DICT_VERSION);
-    assert!(!crate::tests::dict_term_column(&native).is::<Zoned>());
+    let names: Vec<&str> = components.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, [DICT_COMPONENT_NAME]);
 
-    let fbd = FileBackedDict::open(&native)
-        .await
-        .unwrap()
-        .expect("a chunked child is window-searchable");
+    let (fbd, reads) = FileBackedDict::open_counting_reads(&native).await.unwrap();
+
+    let fbd = fbd.expect("a chunked child is window-searchable");
+    assert_eq!(reads.load(Ordering::Relaxed), 6, "each window");
     assert_eq!(fbd.debug_window_count(), 6);
     assert_eq!(fbd.len(), 600);
     // Reading the bounds from the leaves asks for no cached window.
@@ -276,126 +259,4 @@ async fn unzoned_child_with_many_windows_reads_every_bound_from_leaves() {
             .unwrap(),
         None
     );
-}
-
-/// Zone `i` stands for window `i` only when the zones are cut where the
-/// leaves are: every leaf but the last holds exactly `zone_len` rows, the
-/// last at most that. The same zone count over leaves cut elsewhere (a
-/// foreign writer's) would hand a window the bounds of other rows, so the
-/// bounds are read from the leaves instead, as they are for a table cut
-/// at the leaves that lacks a bound column or holds a null bound.
-#[tokio::test]
-async fn zone_bounds_need_zones_cut_at_the_leaves() {
-    let terms: Vec<String> = (0..400)
-        .map(|i| format!("<http://example.org/term/{i:04}>"))
-        .collect();
-    let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
-    let d = TermDictionary::compress_windowed(plain, 100).unwrap();
-    let native = crate::tests::open_native_bytes(crate::tests::write_dict_only_store(&d).await);
-    let child = native
-        .component_layout(DICT_COMPONENT_NAME)
-        .unwrap()
-        .unwrap();
-    let (leaves, zones) = term_column(&child).expect("a zoned, chunked term column");
-    let zones = zones.expect("the zone maps record exact window bounds");
-    assert_eq!(zones.zone_len, 100);
-    let source = native.segment_source();
-
-    // As written, zone i is leaf i.
-    let bounds = zone_bounds(&zones, &leaves, &source)
-        .await
-        .unwrap()
-        .expect("zones cut at the leaves");
-    assert_eq!(bounds.len(), 4);
-
-    let recut = |rows: [usize; 4]| -> Leaves {
-        leaves
-            .iter()
-            .zip(rows)
-            .map(|((layout, _), rows)| (layout.clone(), rows))
-            .collect()
-    };
-    // A short last leaf is still aligned.
-    assert!(
-        zone_bounds(&zones, &recut([100, 100, 100, 50]), &source)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    // Same count, other cuts: no bounds, whichever leaf is off.
-    for rows in [
-        [50, 150, 100, 100],
-        [99, 101, 100, 100],
-        [100, 150, 50, 100],
-        [100, 100, 99, 101],
-        [100, 100, 100, 150],
-    ] {
-        assert!(
-            zone_bounds(&zones, &recut(rows), &source)
-                .await
-                .unwrap()
-                .is_none(),
-            "{rows:?}"
-        );
-    }
-
-    // Tables cut at the leaves, as a foreign writer could leave them:
-    // without the maximum, without the minimum, or with a null bound. No
-    // bounds come from them, and the leaves give the open the same bounds
-    // the zones did.
-    use vortex_array::IntoArray as _;
-    use vortex_file::WriteOptionsSessionExt as _;
-    let names: Vec<String> = exact_bound_aggregates()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    let (max, min) = (names[0].as_str(), names[1].as_str());
-    let firsts =
-        || VarBinViewArray::from_iter_str((0..4).map(|w| terms[w * 100].as_str())).into_array();
-    let lasts = |null: Option<usize>| {
-        VarBinViewArray::from_iter_nullable_str(
-            (0..4).map(|w| (Some(w) != null).then(|| terms[w * 100 + 99].as_str())),
-        )
-        .into_array()
-    };
-    for columns in [
-        vec![(min, firsts())],
-        vec![(max, lasts(None))],
-        vec![(max, lasts(Some(2))), (min, firsts())],
-    ] {
-        let (fields, arrays): (Vec<&str>, Vec<_>) = columns.into_iter().unzip();
-        let table = StructArray::try_new(
-            fields.into(),
-            arrays,
-            4,
-            vortex_array::validity::Validity::NonNullable,
-        )
-        .unwrap()
-        .into_array();
-        let stream = vortex_array::stream::ArrayStreamAdapter::new(
-            table.dtype().clone(),
-            futures::stream::iter([Ok(table)]),
-        );
-        let mut bytes = Vec::new();
-        VORTEX_SESSION
-            .write_options()
-            .write(&mut bytes, stream)
-            .await
-            .unwrap();
-        let file = VORTEX_SESSION
-            .open_options()
-            .open_buffer(ByteBuffer::from(bytes))
-            .unwrap();
-        let hand = ExactZoneMap {
-            table: file.footer().layout().clone(),
-            zone_len: 100,
-        };
-        assert!(
-            zone_bounds(&hand, &leaves, &file.segment_source())
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-    assert_eq!(leaf_bounds(&leaves, &source).await.unwrap(), bounds);
 }

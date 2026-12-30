@@ -2,6 +2,8 @@ use super::*;
 use crate::observe::{Event, Recorder};
 use vortex_array::arrays::VarBinViewArray;
 
+mod by_key;
+
 /// A batch lookup answers as the lookups one at a time, duplicates,
 /// absent terms and a non-canonical spelling included, and decodes every
 /// probe of its exact lookups into one scratch buffer. The galloping
@@ -118,7 +120,7 @@ fn a_lookup_finds_its_window_by_the_bounds_first() {
         } else {
             assert!(read <= inner_bisection, "encode {i}: {read}");
         }
-        assert_eq!(dict.lower_bound(term.as_bytes()), i as TermCode);
+        assert_eq!(dict.lower_bound(term), i as TermCode);
         let read = decompressed();
         if i % 256 == 0 {
             assert_eq!(read, 0, "lower_bound {i}, a window's first");
@@ -134,7 +136,7 @@ fn a_lookup_finds_its_window_by_the_bounds_first() {
         ("<http://example.org/zzz>", 4096),
     ] {
         assert_eq!(dict.encode_exact(absent), None, "{absent}");
-        assert_eq!(dict.lower_bound(absent.as_bytes()), lower_bound, "{absent}");
+        assert_eq!(dict.lower_bound(absent), lower_bound, "{absent}");
         assert_eq!(decompressed(), 0, "{absent}");
     }
 }
@@ -163,7 +165,7 @@ fn a_warm_lookup_bisects_one_run_between_samples() {
             let read = decompressed();
             assert!(read <= most, "{pass} encode {i}: {read}");
             let absent = spell(2 * i + 1);
-            assert_eq!(dict.lower_bound(absent.as_bytes()), (i + 1) as TermCode);
+            assert_eq!(dict.lower_bound(&absent), (i + 1) as TermCode);
             let read = decompressed();
             assert!(read <= most, "{pass} lower_bound {absent}: {read}");
         }
@@ -185,7 +187,8 @@ fn a_warm_lookup_bisects_one_run_between_samples() {
 
 /// A single-term read — an encode, a lower bound, a decode — decodes every
 /// probe into one scratch buffer, so it allocates one buffer at most, and
-/// none when the chunks' bounds answer it.
+/// none when the chunks' bounds answer it, as they do a chunk's first and
+/// last term.
 #[test]
 fn a_single_term_read_allocates_one_scratch() {
     let terms: Vec<String> = (0..1024)
@@ -200,8 +203,8 @@ fn a_single_term_read_allocates_one_scratch() {
         let (first, last) = (i % 32 == 0, i % 32 == 31);
         assert_eq!(dict.encode_exact(term), Some(i as TermCode));
         assert_eq!(fresh(), usize::from(!(first || last)), "encode {i}");
-        assert_eq!(dict.lower_bound(term.as_bytes()), i as TermCode);
-        assert_eq!(fresh(), usize::from(!first), "lower_bound {i}");
+        assert_eq!(dict.lower_bound(term), i as TermCode);
+        assert_eq!(fresh(), usize::from(!(first || last)), "lower_bound {i}");
         assert_eq!(dict.decode(i as TermCode).as_deref(), Some(term.as_str()));
         assert_eq!(fresh(), 1, "decode {i}");
     }
@@ -252,7 +255,7 @@ fn a_lookup_over_usual_terms_never_regrows_its_scratch() {
     let rec = Recorder::start();
     for (i, term) in terms.iter().enumerate() {
         assert_eq!(dict.encode_exact(term), Some(i as TermCode));
-        assert_eq!(dict.lower_bound(term.as_bytes()), i as TermCode);
+        assert_eq!(dict.lower_bound(term), i as TermCode);
     }
     assert_eq!(rec.count(&Event::ScratchGrown { fresh: false }), 0);
 }

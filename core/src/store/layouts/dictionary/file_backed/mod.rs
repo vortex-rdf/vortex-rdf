@@ -23,9 +23,10 @@ mod open;
 pub(super) use self::cache::WINDOW_ENTRY_OVERHEAD;
 pub(super) use self::held::{HeldCursor, HeldWindows};
 
+use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures::{StreamExt as _, TryStreamExt as _};
 use vortex_array::VortexSessionExecute;
@@ -41,15 +42,16 @@ use crate::session::VORTEX_SESSION;
 use crate::store::schema::TermCode;
 
 use self::cache::WindowCache;
+use super::order::TypeSectionMap;
 use super::predicates::{KindRanges, TermPredicate};
 use super::storage::{ChunkStarts, TermChunk};
 use super::term_dict::{
-    CodeSpace, TermDictionary, check_candidates, check_code, decide_iris, iri_prefix_to_decide,
-    kind_verdicts, prefix_range_from, prefix_successor, split_verdicts, tolerant_fallback,
+    CodeSpace, Needle, PrefixRange, TermDictionary, TextPrefix, check_candidates, check_code,
+    closed_iri_range, decide_iris, iri_prefix_to_decide, kind_verdicts, split_verdicts,
+    tolerant_fallback, underscore_range,
 };
 use super::window_search::{
-    Bounded, WindowBounds, find_by_bounds, find_inside, find_many_inside, group_by_window,
-    lower_bound_by_bounds, lower_bound_inside,
+    Bounded, WindowBounds, find_many_inside, group_by_window, search_bounds, search_inside,
 };
 
 /// One flat leaf of the term column (one FSST window as written): the rank of
@@ -77,8 +79,11 @@ struct Windows {
     code_space: CodeSpace,
     /// Where the leaves' segments are read from: over a mapped file, the map.
     source: Arc<dyn SegmentSource>,
-    /// The kind ranges, computed on first use.
-    kinds: OnceLock<KindRanges>,
+    /// The sections of the terms, by code: the child's descriptor's type
+    /// section map.
+    sections: TypeSectionMap,
+    /// The kind ranges, read off the sections.
+    kinds: KindRanges,
     /// Whether every IRI is spelled `<`, its text, `>`: the child's
     /// descriptor's `bracketed_iris` provenance, as `TermDictionary`'s.
     bracketed_iris: bool,
@@ -114,6 +119,10 @@ impl WindowBounds for Windows {
     fn extent(&self, w: usize) -> (usize, usize) {
         let window = &self.windows[w];
         (window.start, window.rows)
+    }
+
+    fn window_of(&self, rank: usize) -> usize {
+        self.starts.chunk_of(rank).0
     }
 }
 
@@ -195,40 +204,66 @@ impl FileBackedDict {
         self.0.bracketed_iris
     }
 
-    /// The code of `term` exactly as spelled: the window whose bounds enclose
-    /// it, then a search of that window's inside, its search samples first
-    /// and then the run between two of them, read through the cache, as a
-    /// resident dictionary searches its chunks
-    /// ([`window_search`](super::window_search)). A window's first or last
-    /// term, and a term between two windows, read no window.
-    pub(crate) async fn encode_exact(&self, term: &str) -> Result<Option<TermCode>> {
-        let inner = &*self.0;
-        let needle = term.as_bytes();
-        let rank = match find_by_bounds(inner, needle) {
-            Bounded::Answered(rank) => rank,
-            Bounded::Inside(w) => {
-                let (start, rows) = inner.extent(w);
-                let chunk = inner.window_chunk(w).await?;
-                find_inside(&mut chunk.cursor(), rows, needle).map(|local| start + local)
-            }
-        };
-        Ok(rank.map(|rank| inner.code_space.code_at(rank)))
+    /// The sections of the terms, by code.
+    pub(crate) fn sections(&self) -> &TypeSectionMap {
+        &self.0.sections
     }
 
-    /// The code of the first term not below `needle` in byte order; one past
-    /// the last code when every term is below it. Reads at most the one
-    /// window the bound is inside.
-    pub(crate) async fn lower_bound(&self, needle: &[u8]) -> Result<TermCode> {
+    /// A search of `ranks`, a run of the terms that ascend against `cmp`, as
+    /// a resident dictionary searches its chunks
+    /// ([`window_search`](super::window_search)): the rank of the term the
+    /// needle is (`Ok`), or of the first of the run not below it (`Err`).
+    /// The windows' bounds answer what they can; else one window's terms
+    /// are searched, read through the cache, its search samples first and
+    /// then the run between two of them.
+    async fn search(
+        &self,
+        ranks: Range<usize>,
+        cmp: impl Fn(&[u8]) -> Ordering,
+    ) -> Result<std::result::Result<usize, usize>> {
         let inner = &*self.0;
-        let rank = match lower_bound_by_bounds(inner, needle, inner.code_space.len()) {
-            Bounded::Answered(rank) => rank,
-            Bounded::Inside(w) => {
-                let (start, rows) = inner.extent(w);
+        Ok(match search_bounds(inner, ranks, &cmp) {
+            Bounded::Answered(answer) => answer,
+            Bounded::Inside { w, rows } => {
+                let (start, _) = inner.extent(w);
                 let chunk = inner.window_chunk(w).await?;
-                start + lower_bound_inside(&mut chunk.cursor(), rows, needle)
+                search_inside(&mut chunk.cursor(), rows, &cmp)
+                    .map(|row| start + row)
+                    .map_err(|row| start + row)
             }
-        };
-        Ok(inner.code_space.code_at(rank))
+        })
+    }
+
+    /// The search of `needle` among the codes of its part of its section:
+    /// its code (`Ok`), or that of the first term above it in the order
+    /// (`Err`).
+    async fn search_needle(
+        &self,
+        needle: &Needle<'_>,
+    ) -> Result<std::result::Result<TermCode, TermCode>> {
+        let code_space = self.0.code_space;
+        let ranks = code_space.ranks_of(needle.codes(&self.0.sections));
+        let found = self.search(ranks, |term| needle.cmp(term)).await?;
+        Ok(found
+            .map(|rank| code_space.code_at(rank))
+            .map_err(|rank| code_space.code_at(rank)))
+    }
+
+    /// The code of `term` exactly as spelled: a search of the part of the
+    /// section its type names, as `TermDictionary::encode_exact`. A
+    /// window's first or last term, a term between two windows and a term
+    /// of a section the dictionary lacks read no window.
+    pub(crate) async fn encode_exact(&self, term: &str) -> Result<Option<TermCode>> {
+        Ok(self.search_needle(&Needle::of(term)).await?.ok())
+    }
+
+    /// The code of the first term not below `needle` in the dictionary's
+    /// order, the needle standing where its key puts it; one past the last
+    /// code when every term is below it. Reads at most the one window the
+    /// bound is inside.
+    pub(crate) async fn lower_bound(&self, needle: &str) -> Result<TermCode> {
+        let (Ok(code) | Err(code)) = self.search_needle(&Needle::of(needle)).await?;
+        Ok(code)
     }
 
     /// Visit the terms of `codes`, which must ascend strictly inside the
@@ -425,8 +460,9 @@ impl FileBackedDict {
     }
 
     /// [`encode`](Self::encode) over a batch, in order. The exact lookups
-    /// run in the terms' byte order, as a resident batch runs them: a term at
-    /// a window's bounds, below its first term or past every window is
+    /// run in the order of the terms' keys, as a resident batch runs them:
+    /// each is bounded to its part of its section, a term at a window's
+    /// bounds, between two windows or of a section the dictionary lacks is
     /// answered without a read, and the rest are grouped by window
     /// ([`group_by_window`]), each window read once (the reads overlapped)
     /// and searched through one cursor, each search running only past where
@@ -435,19 +471,26 @@ impl FileBackedDict {
     /// miss is the error, as the lookups one at a time report it.
     pub(crate) async fn encode_many(&self, terms: &[&str]) -> Result<Vec<Option<TermCode>>> {
         let inner = &*self.0;
+        let needles: Vec<Needle<'_>> = terms.iter().map(|term| Needle::of(term)).collect();
+        let needles = &needles;
         let mut order: Vec<usize> = (0..terms.len()).collect();
-        order.sort_unstable_by_key(|&at| terms[at]);
+        order.sort_unstable_by(|&a, &b| needles[a].key().cmp(needles[b].key()));
         let mut codes: Vec<Option<TermCode>> = vec![None; terms.len()];
-        let needle = |at: usize| terms[at].as_bytes();
-        let reads = group_by_window(inner, &order, needle, |at, rank| {
+        let ranks = |at: usize| {
+            inner
+                .code_space
+                .ranks_of(needles[at].codes(&inner.sections))
+        };
+        let cmp = |at: usize, term: &[u8]| needles[at].cmp(term);
+        let reads = group_by_window(inner, &order, ranks, cmp, |at, rank| {
             codes[at] = Some(inner.code_space.code_at(rank));
         });
         let hits: Vec<Vec<(usize, TermCode)>> = futures::stream::iter(reads)
             .map(|(w, ats)| async move {
-                let (start, rows) = inner.extent(w);
+                let (start, _) = inner.extent(w);
                 let chunk = inner.window_chunk(w).await?;
                 let mut hits = Vec::new();
-                find_many_inside(&mut chunk.cursor(), rows, &ats, needle, |at, local| {
+                find_many_inside(&mut chunk.cursor(), &ats, cmp, |at, local| {
                     hits.push((at, inner.code_space.code_at(start + local)));
                 });
                 Ok::<_, VortexRdfError>(hits)
@@ -469,38 +512,38 @@ impl FileBackedDict {
         Ok(codes)
     }
 
-    /// The code range of the terms spelled with `prefix`, as
-    /// `TermDictionary::prefix_range`: two lower bounds.
-    pub(crate) async fn prefix_range(&self, prefix: &str) -> Result<Range<TermCode>> {
-        let lo = self.lower_bound(prefix.as_bytes()).await?;
-        let hi = match prefix_successor(prefix.as_bytes()) {
-            Some(successor) => Some(self.lower_bound(&successor).await?),
-            None => None,
-        };
-        Ok(prefix_range_from(lo, hi, self.0.code_space.code_end()))
+    /// The codes of the terms of `texts`' section whose text starts with
+    /// its prefix: two searches of the section, a window read each at most.
+    async fn text_range(&self, texts: &TextPrefix<'_>) -> Result<Range<TermCode>> {
+        let code_space = self.0.code_space;
+        let ranks = code_space.ranks_of(texts.codes.clone());
+        let (Ok(lo) | Err(lo)) = self.search(ranks.clone(), |term| texts.start(term)).await?;
+        let (Ok(hi) | Err(hi)) = self.search(lo..ranks.end, |term| texts.end(term)).await?;
+        Ok(code_space.code_at(lo)..code_space.code_at(hi))
     }
 
-    /// The kind ranges, computed once per handle (a few window searches;
-    /// the default graph's `""` is window 0's first bound).
-    pub(crate) async fn kind_ranges(&self) -> Result<KindRanges> {
-        if let Some(kinds) = self.0.kinds.get() {
-            return Ok(kinds.clone());
+    /// The code range of the terms spelled with `prefix`, as
+    /// `TermDictionary::prefix_range`: a kind's, read off the sections, or
+    /// the run of the IRIs or of the blank nodes whose text starts with the
+    /// prefix's; an `InvalidInput` error for a prefix inside a literal.
+    pub(crate) async fn prefix_range(&self, prefix: &str) -> Result<Range<TermCode>> {
+        match PrefixRange::of(prefix, &self.0.sections)? {
+            PrefixRange::Codes(codes) => Ok(codes),
+            PrefixRange::Texts(texts) => self.text_range(&texts).await,
+            PrefixRange::ClosedIri(texts) => closed_iri_range(
+                prefix,
+                self.search_needle(&Needle::of(prefix)).await?,
+                self.text_range(&texts).await?,
+            ),
+            PrefixRange::Underscore { blanks, others } => {
+                underscore_range(blanks, self.text_range(&others).await?)
+            }
         }
-        let code_space = self.0.code_space;
-        let first_is_empty = self
-            .0
-            .windows
-            .first()
-            .is_some_and(|window| window.first.is_empty());
-        let kinds = KindRanges::new(
-            code_space.base(),
-            first_is_empty,
-            self.prefix_range("\"").await?,
-            self.prefix_range("<").await?,
-            self.prefix_range("_:").await?,
-            code_space.code_end(),
-        );
-        Ok(self.0.kinds.get_or_init(|| kinds).clone())
+    }
+
+    /// The code ranges of the term kinds, read off the sections.
+    pub(crate) fn kind_ranges(&self) -> &KindRanges {
+        &self.0.kinds
     }
 
     /// `TermDictionary::filter_codes` over the file, under its precondition:
@@ -514,11 +557,12 @@ impl FileBackedDict {
         codes: &[TermCode],
     ) -> Result<(Buffer<TermCode>, Buffer<TermCode>)> {
         check_candidates(codes, self.0.code_space)?;
-        let kinds = self.kind_ranges().await?;
-        let (mut verdicts, mut read_at) = kind_verdicts(predicate, &kinds, codes);
+        let kinds = self.kind_ranges();
+        let (mut verdicts, mut read_at) = kind_verdicts(predicate, kinds, codes);
         if let Some(prefix) =
-            iri_prefix_to_decide(predicate, self.bracketed_iris(), &kinds, codes, &read_at)
+            iri_prefix_to_decide(predicate, self.bracketed_iris(), kinds, codes, &read_at)
         {
+            // The prefix holds no `>`, so it names one run of the IRIs.
             let passing = self.prefix_range(&format!("<{prefix}")).await?;
             decide_iris(&mut verdicts, &mut read_at, codes, &kinds.iris, &passing);
         }
@@ -540,7 +584,11 @@ impl FileBackedDict {
         self.0
             .lifted
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        TermDictionary::from_child_reader(self.0.reader.clone(), self.bracketed_iris()).await
+        // Its sections with its first section back at code 0, as a
+        // descriptor gives them: the lifted dictionary takes its own base.
+        let sections = self.0.sections.clone().rebased(0)?;
+        TermDictionary::from_child_reader(self.0.reader.clone(), sections, self.bracketed_iris())
+            .await
     }
 }
 

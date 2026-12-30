@@ -5,7 +5,6 @@
 use std::any::Any;
 use std::fs::File;
 use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,6 +18,8 @@ use vortex_error::VortexResult;
 use vortex_fsst::{FSST, FSSTArray};
 use vortex_session::registry::ReadContext;
 
+use super::bounds;
+use super::order::TypeSectionMap;
 use super::storage::{ChunkStarts, dict_child_chunk};
 use super::term_dict::{CodeSpace, TermDictionary};
 use super::windows::{ResidentWindows, WindowSink, Windows};
@@ -117,6 +118,10 @@ pub(crate) struct SpilledDictionary {
     dtypes: SpilledDtypes,
     starts: ChunkStarts,
     bracketed_iris: bool,
+    /// The terms' sections, the first term at code 0.
+    sections: TypeSectionMap,
+    /// Each window's first and last term, as its builder recorded them.
+    bounds: Vec<(Box<str>, Box<str>)>,
     code_space: CodeSpace,
     /// What keeps the file: the build's spill directory guard.
     _keep: Arc<dyn Any + Send + Sync>,
@@ -161,6 +166,8 @@ impl SpilledDictionary {
             code_space: CodeSpace::new(starts.len()),
             starts,
             bracketed_iris: built.bracketed_iris,
+            sections: built.sections,
+            bounds: built.bounds,
             _keep: keep,
         })
     }
@@ -172,11 +179,6 @@ impl SpilledDictionary {
     /// The code of the term at `rank`.
     pub(crate) fn code_at(&self, rank: usize) -> TermCode {
         self.code_space.code_at(rank)
-    }
-
-    /// The length every window but the last holds, and the last at most.
-    pub(crate) fn uniform_window(&self) -> Option<NonZeroUsize> {
-        self.starts.window()
     }
 
     /// Window `w`, read and decoded.
@@ -208,10 +210,17 @@ impl SpilledDictionary {
     /// the windows back one at a time.
     pub(crate) fn to_write(self: &Arc<Self>) -> Result<NativeComponentWrite> {
         TermDictionary::write_component(
+            &self.sections,
             self.bracketed_iris,
-            self.uniform_window(),
             Arc::new(SpilledWindowsSource(Arc::clone(self))),
         )
+    }
+
+    /// This dictionary's window bounds as the root's optional
+    /// `dictionary:windows` component, as a [`TermDictionary`] of the same
+    /// windows writes them.
+    pub(crate) fn to_bounds_write(&self) -> Result<NativeComponentWrite> {
+        bounds::to_write(self.bounds.iter().map(|(first, last)| (&**first, &**last)))
     }
 
     /// The resident dictionary of the same windows.
@@ -223,6 +232,8 @@ impl SpilledDictionary {
         let built = Windows {
             lens: self.windows.iter().map(|w| w.terms).collect(),
             bracketed_iris: self.bracketed_iris,
+            sections: self.sections.clone(),
+            bounds: self.bounds.clone(),
         };
         TermDictionary::from_windows(windows, built)
     }
@@ -299,7 +310,31 @@ mod tests {
         assert_eq!(chunks, chunks_of(&from_resident).await);
         // Twice: the writer may open a source again.
         assert_eq!(chunks_of(&from_spilled).await, chunks);
-        assert_eq!(spilled.uniform_window(), resident.uniform_window());
+    }
+
+    /// A spilled dictionary writes the window bounds the resident one
+    /// writes: each window's first and last term.
+    #[tokio::test]
+    async fn a_spilled_dictionary_writes_the_window_bounds_the_resident_one_writes() {
+        use crate::store::layouts::dictionary::bounds::testing::rows_of;
+
+        let terms = sorted_terms(11);
+        let (resident, spilled) = both(&terms, 4);
+        let (from_resident, from_spilled) = (
+            resident.to_bounds_write().unwrap(),
+            spilled.to_bounds_write().unwrap(),
+        );
+        assert_eq!(from_spilled.descriptor, from_resident.descriptor);
+        let rows = rows_of(&from_spilled).await;
+        let want: Vec<(String, String)> = [(0, 3), (4, 7), (8, 10)]
+            .map(|(first, last)| (terms[first].clone(), terms[last].clone()))
+            .into();
+        assert_eq!(rows, want);
+        assert_eq!(rows_of(&from_resident).await, want);
+        assert_eq!(
+            chunks_of(&from_spilled).await,
+            chunks_of(&from_resident).await
+        );
     }
 
     /// Whatever its terms' lengths, in runs, of one length or of one length
@@ -330,7 +365,10 @@ mod tests {
         assert_eq!(back.len(), resident.len());
         assert_eq!(spilled.len(), resident.len());
         assert_eq!(back.bracketed_iris(), resident.bracketed_iris());
-        assert_eq!(back.uniform_window(), resident.uniform_window());
+        let windows = |d: &TermDictionary| -> Vec<usize> {
+            d.term_chunks().iter().map(|chunk| chunk.len()).collect()
+        };
+        assert_eq!(windows(&back), windows(&resident));
         for (rank, term) in terms.iter().enumerate() {
             let code = resident.code_at(rank);
             assert_eq!(spilled.code_at(rank), code);

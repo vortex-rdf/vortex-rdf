@@ -1,5 +1,5 @@
 //! A closed batch's quad runs rewritten in global ranks (#224). A batch
-//! spilled its runs as its own term ids, sorted in its terms' byte order;
+//! spilled its runs as its own term ids, sorted in its terms' order;
 //! once the term merge has ranked every batch's terms
 //! ([`merge_terms`](super::term_merge::merge_terms)), each id maps to its
 //! term's global rank through the batch's id → rank table (`rank_of_{b}.bin`)

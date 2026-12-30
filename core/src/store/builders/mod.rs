@@ -213,6 +213,16 @@ impl BuiltDict {
         }
     }
 
+    /// The root's `dictionary:windows` component: the bounds of the
+    /// windows [`to_write`](Self::to_write) writes.
+    pub(crate) fn to_bounds_write(&self) -> Result<crate::io::container::NativeComponentWrite> {
+        match self {
+            BuiltDict::Resident(dict) => dict.to_bounds_write(),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            BuiltDict::Spilled(dict) => dict.to_bounds_write(),
+        }
+    }
+
     /// The dictionary in memory: a spilled one read back.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn into_resident(self) -> Result<Arc<TermDictionary>> {
@@ -378,7 +388,9 @@ pub(crate) fn build_components(
 /// dtypes survive). The in-memory builder runs it under the string layouts.
 /// `raws` must be SPOG-sorted with each quad once (as the in-memory
 /// builder's sort hands them over): the `s` column is
-/// stamped sorted and the index children are numbered by these rows.
+/// stamped sorted and the index children are numbered by these rows. Under
+/// the Dictionary layout the rows are sorted again, by code: a Dictionary
+/// store's row order is its dictionary's order of the terms.
 pub(crate) fn build_parts_from_raws(
     raws: &[RawQuad],
     strategy: LayoutStrategy,
@@ -391,7 +403,9 @@ pub(crate) fn build_parts_from_raws(
     match strategy {
         LayoutStrategy::Dictionary => {
             let (dict, code_map) = TermDictionary::from_quads_with_map(raws)?;
-            let codes = dictionary::encode_quads(raws, &code_map)?;
+            // The rows of a Dictionary store sort by code, the dictionary's
+            // order of their terms, not by spelling as `raws` do.
+            let codes = dictionary::encode_quads(raws, &code_map)?.sorted();
             dictionary::ingest::parts_of_codes(dict, &codes, indexes)
         }
         strategy => Ok(BuiltArray {

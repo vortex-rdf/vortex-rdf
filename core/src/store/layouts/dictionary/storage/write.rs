@@ -1,37 +1,50 @@
 //! A resident [`TermDictionary`] written as the root's `dictionary`
-//! component: its held chunks verbatim, one flat leaf each.
+//! component, its held chunks verbatim, one flat leaf each, and as the
+//! `dictionary:windows` component beside it, each chunk's first and last
+//! term.
 
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use vortex_array::ArrayRef;
 
 use crate::error::{Result, VortexRdfError};
+use crate::store::array::trusted_str;
 
+use super::super::bounds;
+use super::super::order::TypeSectionMap;
 use super::super::term_dict::TermDictionary;
+use super::super::window_search::WindowBounds as _;
 use super::dict_child_chunk;
 
 impl TermDictionary {
     /// This dictionary as the root's required `dictionary` component: the
     /// chunks of [`child_chunks`](Self::child_chunks), each written verbatim
-    /// as one flat leaf, with one zone per window when the windows are
-    /// uniform ([`uniform_window`](Self::uniform_window)).
+    /// as one flat leaf.
     pub(crate) fn to_write(&self) -> Result<crate::io::container::NativeComponentWrite> {
         let source = crate::io::container::BufferedComponentSource::try_new(self.child_chunks()?)?;
-        Self::write_component(
-            self.bracketed_iris(),
-            self.uniform_window(),
-            Arc::new(source),
-        )
+        Self::write_component(self.sections(), self.bracketed_iris(), Arc::new(source))
     }
 
-    /// The `dictionary` component of the chunks `source` gives: the
-    /// descriptor and strategy every dictionary, resident or spilled
+    /// This dictionary's window bounds as the root's optional
+    /// `dictionary:windows` component: each held chunk's first and last
+    /// term, a row a chunk, so a row a leaf of
+    /// [`to_write`](Self::to_write)'s term column. A dictionary of no terms
+    /// writes no row.
+    pub(crate) fn to_bounds_write(&self) -> Result<crate::io::container::NativeComponentWrite> {
+        bounds::to_write((0..self.terms.window_count()).map(|w| {
+            let (first, last) = self.terms.bounds(w);
+            (trusted_str(first), trusted_str(last))
+        }))
+    }
+
+    /// The `dictionary` component of the chunks `source` gives, whose terms
+    /// fall in `sections`: the descriptor and strategy every dictionary,
+    /// resident or spilled
     /// ([`SpilledDictionary`](super::super::spilled::SpilledDictionary)), is
     /// written with.
     pub(crate) fn write_component(
+        sections: &TypeSectionMap,
         bracketed_iris: bool,
-        uniform_window: Option<NonZeroUsize>,
         source: Arc<dyn crate::io::container::NativeComponentSource>,
     ) -> Result<crate::io::container::NativeComponentWrite> {
         use crate::io::container::{
@@ -47,10 +60,12 @@ impl TermDictionary {
                 required: true,
                 sorted: true,
                 bracketed_iris,
+                sections: Some(sections.to_wire()),
                 dtype: source.dtype().clone(),
+                rules: Default::default(),
             },
             source,
-            container::dict_child_strategy(uniform_window),
+            container::dict_child_strategy(),
         )
         .map_err(VortexRdfError::Vortex)
     }
@@ -66,14 +81,5 @@ impl TermDictionary {
             .iter()
             .map(|chunk| dict_child_chunk(chunk.array()))
             .collect()
-    }
-
-    /// The length every held chunk but the last fills, and the last at most:
-    /// the zone length the child is written with, one zone per leaf. `None`
-    /// for chunks of uneven length (adopted from a foreign file), which are
-    /// written without a zone map. A single chunk is its own window; an empty
-    /// dictionary has none.
-    pub(crate) fn uniform_window(&self) -> Option<NonZeroUsize> {
-        self.terms.starts.window()
     }
 }

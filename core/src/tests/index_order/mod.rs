@@ -168,3 +168,19 @@ fn posg_quads(quads: &[Quad]) -> Vec<[String; 4]> {
     rows.sort_by(|a, b| (&a[1], &a[2], &a[0], &a[3]).cmp(&(&b[1], &b[2], &b[0], &b[3])));
     rows
 }
+
+/// The quads of `quads` in `index:posg`'s order over their codes, (p, o, s,
+/// g), each term at its place in the dictionary's order: a served `?p??`
+/// view's order on a Dictionary store.
+fn posg_coded_quads(quads: &[Quad]) -> Vec<[String; 4]> {
+    use crate::store::layouts::dictionary::order::cmp_terms;
+    let mut rows: Vec<[String; 4]> = quads.iter().map(spellings).collect();
+    rows.sort_by(|a, b| {
+        [1, 2, 0, 3]
+            .into_iter()
+            .map(|column| cmp_terms(&a[column], &b[column]))
+            .find(|order| order.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    rows
+}

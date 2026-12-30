@@ -1,0 +1,345 @@
+//! The key a dictionary's terms are sorted by: a term's class, its section
+//! (a language tag or a datatype), whether it has a value, the value, and
+//! its spelling. The key is read off the spelling alone, so both builds and
+//! every lookup compute the same one.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+
+use serde::{Deserialize, Serialize};
+
+use crate::common::vocab::{XSD, XSD_STRING};
+use crate::store::layouts::dictionary::predicates::{
+    Kind, LiteralView, NumericType, NumericValue, numeric_type, numeric_value, spelled_number,
+};
+
+use super::sections::ValueColumn;
+
+/// The classes of a dictionary's terms, in code order. A class holds one
+/// section, or one per language tag or datatype.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+#[repr(u8)]
+pub enum TermClass {
+    /// The default graph's empty spelling.
+    DefaultGraph = 0,
+    /// Plain literals and `xsd:string` ones, by lexical form.
+    String = 1,
+    /// Language-tagged literals, a section per tag as spelled, by lexical
+    /// form.
+    LangString = 2,
+    /// `xsd:boolean`, by value.
+    Boolean = 3,
+    /// The XSD numeric datatypes, a section each, by value.
+    Numeric = 4,
+    /// `xsd:date` and `xsd:dateTime`, a section each.
+    Temporal = 5,
+    /// Every other datatype, a section each, by the number its text spells.
+    Datatype = 6,
+    /// A literal that does not split into a lexical form and a suffix.
+    Malformed = 7,
+    /// IRIs, by the text between the brackets.
+    Iri = 8,
+    /// Blank nodes (`_:`), by label.
+    Blank = 9,
+    /// Any other spelling, which no dictionary this crate builds holds: a
+    /// `_` with no colon is one.
+    Foreign = 10,
+}
+
+impl TermClass {
+    /// Every class, in code order.
+    pub(crate) const ALL: [TermClass; 11] = [
+        TermClass::DefaultGraph,
+        TermClass::String,
+        TermClass::LangString,
+        TermClass::Boolean,
+        TermClass::Numeric,
+        TermClass::Temporal,
+        TermClass::Datatype,
+        TermClass::Malformed,
+        TermClass::Iri,
+        TermClass::Blank,
+        TermClass::Foreign,
+    ];
+
+    /// The kind of the spellings of this class: a literal's by its quote,
+    /// an IRI's by its bracket, a blank node's by `_:`.
+    pub(crate) fn kind(self) -> Kind {
+        match self {
+            TermClass::String
+            | TermClass::LangString
+            | TermClass::Boolean
+            | TermClass::Numeric
+            | TermClass::Temporal
+            | TermClass::Datatype
+            | TermClass::Malformed => Kind::Literal,
+            TermClass::Iri => Kind::Iri,
+            TermClass::Blank => Kind::Blank,
+            TermClass::DefaultGraph | TermClass::Foreign => Kind::Other,
+        }
+    }
+}
+
+/// A valued term's value, as its value column holds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum TermValue {
+    /// An `xsd:boolean`.
+    Boolean(bool),
+    /// A value of one of the 13 XSD integer types, within 64 bits.
+    Int(i64),
+    /// An `xsd:decimal` in units of 10^-18, below 10^38 in magnitude.
+    Decimal(i128),
+    /// An `xsd:float`, finite.
+    Float(f32),
+    /// An `xsd:double`, finite.
+    Double(f64),
+    /// The finite number the text of a literal of another datatype spells.
+    Number(f64),
+}
+
+impl TermValue {
+    /// Bits that order as the values of one type do, `-0.0` as the `0.0` it
+    /// equals.
+    pub(crate) fn order_bits(self) -> u128 {
+        const SIGN_64: u64 = 1 << 63;
+        let double = |value: f64| {
+            let bits = (value + 0.0).to_bits();
+            u128::from(if bits & SIGN_64 == 0 {
+                bits | SIGN_64
+            } else {
+                !bits
+            })
+        };
+        match self {
+            TermValue::Boolean(value) => u128::from(value),
+            TermValue::Int(value) => u128::from(value as u64 ^ SIGN_64),
+            TermValue::Decimal(value) => value as u128 ^ (1 << 127),
+            // A float widens to a double exactly, and in order.
+            TermValue::Float(value) => double(f64::from(value)),
+            TermValue::Double(value) | TermValue::Number(value) => double(value),
+        }
+    }
+}
+
+/// Where a term stands in its section.
+#[derive(Debug)]
+pub(super) enum Rank<'a> {
+    /// In the valued part of a section sorted by value.
+    Value(TermValue),
+    /// In the valued part of a section sorted by text: `raw` as spelled,
+    /// from the spelling's second byte, and `text` with its escapes decoded.
+    Text { raw: &'a str, text: Cow<'a, str> },
+    /// In the tail, sorted by spelling.
+    Tail,
+}
+
+/// A term's place in the order, read off its spelling.
+#[derive(Debug)]
+pub(crate) struct TermKey<'a> {
+    class: TermClass,
+    /// The language tag or the datatype IRI that names the term's section,
+    /// empty in a class of one section.
+    label: &'a str,
+    rank: Rank<'a>,
+    spelling: &'a str,
+}
+
+impl<'a> TermKey<'a> {
+    /// The key of `spelling`.
+    pub(crate) fn of(spelling: &'a str) -> Self {
+        let of = |class, rank| Self {
+            class,
+            label: "",
+            rank,
+            spelling,
+        };
+        // The text of an IRI or a blank node starts at the second byte, as
+        // a literal's lexical form does.
+        let text = |raw: &'a str| Rank::Text {
+            raw,
+            text: Cow::Borrowed(raw),
+        };
+        match spelling.as_bytes().first() {
+            None => of(TermClass::DefaultGraph, Rank::Tail),
+            Some(b'"') => Self::of_literal(spelling),
+            Some(b'<') => {
+                let inside = &spelling[1..];
+                of(
+                    TermClass::Iri,
+                    text(inside.strip_suffix('>').unwrap_or(inside)),
+                )
+            }
+            // `_:label`: past the underscore, labels order as the texts do.
+            Some(b'_') if spelling.as_bytes().get(1) == Some(&b':') => {
+                of(TermClass::Blank, text(&spelling[1..]))
+            }
+            Some(_) => of(TermClass::Foreign, Rank::Tail),
+        }
+    }
+
+    /// The key of a spelling that starts with a quote.
+    fn of_literal(spelling: &'a str) -> Self {
+        let of = |class, label, rank| Self {
+            class,
+            label,
+            rank,
+            spelling,
+        };
+        let Some(lit) = LiteralView::parse(spelling) else {
+            return of(TermClass::Malformed, "", Rank::Tail);
+        };
+        let text = |lit: &LiteralView<'a>| match lit.lexical() {
+            Some(text) => Rank::Text {
+                raw: lit.raw_lexical,
+                text,
+            },
+            None => Rank::Tail,
+        };
+        let value = |value: Option<TermValue>| value.map_or(Rank::Tail, Rank::Value);
+        let datatype = match (lit.lang, lit.datatype) {
+            (Some(tag), _) => return of(TermClass::LangString, tag, text(&lit)),
+            (None, None) => return of(TermClass::String, "", text(&lit)),
+            (None, Some(datatype)) if datatype == XSD_STRING => {
+                return of(TermClass::String, "", text(&lit));
+            }
+            (None, Some(datatype)) => datatype,
+        };
+        if numeric_type(datatype).is_some() {
+            let held = numeric_value(&lit).map(|held| match held {
+                NumericValue::Int(v) => TermValue::Int(v),
+                NumericValue::Decimal(v) => TermValue::Decimal(v),
+                NumericValue::Float(v) => TermValue::Float(v),
+                NumericValue::Double(v) => TermValue::Double(v),
+            });
+            return of(TermClass::Numeric, datatype, value(held));
+        }
+        match datatype.strip_prefix(XSD) {
+            Some("boolean") => {
+                let truth = match lit.lexical().as_deref() {
+                    Some("true" | "1") => Some(true),
+                    Some("false" | "0") => Some(false),
+                    _ => None,
+                };
+                of(
+                    TermClass::Boolean,
+                    datatype,
+                    value(truth.map(TermValue::Boolean)),
+                )
+            }
+            Some("date" | "dateTime") => of(TermClass::Temporal, datatype, Rank::Tail),
+            _ => {
+                let number = lit.lexical().and_then(|text| spelled_number(&text));
+                of(
+                    TermClass::Datatype,
+                    datatype,
+                    value(number.map(TermValue::Number)),
+                )
+            }
+        }
+    }
+
+    /// The term's class.
+    pub(crate) fn class(&self) -> TermClass {
+        self.class
+    }
+
+    /// The language tag or the datatype IRI that names the term's section,
+    /// as spelled; empty in a class of one section.
+    pub(crate) fn label(&self) -> &'a str {
+        self.label
+    }
+
+    /// The value column of the term's section, whether or not the term has
+    /// a value in it.
+    pub(crate) fn column(&self) -> Option<ValueColumn> {
+        match self.class {
+            TermClass::Boolean => Some(ValueColumn::Boolean),
+            TermClass::Numeric => numeric_type(self.label).map(|ty| match ty {
+                NumericType::Int => ValueColumn::Int,
+                NumericType::Decimal => ValueColumn::Decimal,
+                NumericType::Float => ValueColumn::Float,
+                NumericType::Double => ValueColumn::Double,
+            }),
+            TermClass::Datatype => Some(ValueColumn::Number),
+            _ => None,
+        }
+    }
+
+    /// The spelling the key was read off.
+    pub(crate) fn spelling(&self) -> &'a str {
+        self.spelling
+    }
+
+    /// Where the term stands in its section.
+    pub(super) fn rank(&self) -> &Rank<'a> {
+        &self.rank
+    }
+
+    /// Whether the term is in its section's valued part, not in its tail.
+    pub(crate) fn valued(&self) -> bool {
+        !matches!(self.rank, Rank::Tail)
+    }
+
+    /// The value the term's value column holds for it; `None` in a tail and
+    /// in a section sorted by text.
+    pub(crate) fn value(&self) -> Option<TermValue> {
+        match self.rank {
+            Rank::Value(value) => Some(value),
+            Rank::Text { .. } | Rank::Tail => None,
+        }
+    }
+}
+
+impl Rank<'_> {
+    /// The order inside one section: its valued terms by value or by text,
+    /// then its tail. A section's valued terms are all of one variant.
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Rank::Value(a), Rank::Value(b)) => a.order_bits().cmp(&b.order_bits()),
+            (Rank::Text { text: a, .. }, Rank::Text { text: b, .. }) => {
+                a.as_bytes().cmp(b.as_bytes())
+            }
+            (Rank::Tail, Rank::Tail) => Ordering::Equal,
+            (Rank::Tail, _) => Ordering::Greater,
+            (_, Rank::Tail) => Ordering::Less,
+            (Rank::Value(_), Rank::Text { .. }) => Ordering::Less,
+            (Rank::Text { .. }, Rank::Value(_)) => Ordering::Greater,
+        }
+    }
+}
+
+impl Ord for TermKey<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.class
+            .cmp(&other.class)
+            .then_with(|| self.label.as_bytes().cmp(other.label.as_bytes()))
+            .then_with(|| self.rank.cmp(&other.rank))
+            .then_with(|| self.spelling.as_bytes().cmp(other.spelling.as_bytes()))
+    }
+}
+
+impl PartialOrd for TermKey<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for TermKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for TermKey<'_> {}
+
+/// `a` against `b` in the order. Each call reads both keys: a sort keeps a
+/// key per term instead.
+pub(crate) fn cmp_terms(a: &str, b: &str) -> Ordering {
+    TermKey::of(a).cmp(&TermKey::of(b))
+}
+
+#[cfg(test)]
+mod tests;

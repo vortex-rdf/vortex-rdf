@@ -35,18 +35,30 @@ pub(crate) const QUAD_SOURCE_CHILD: usize = 0;
 pub(crate) const QUAD_SOURCE_NAME: &str = "quad-source";
 /// Component name of the term dictionary child.
 pub(crate) const DICT_COMPONENT_NAME: &str = "dictionary";
-/// Implementation slug of the dictionary child: the lexicographically sorted
-/// term column, FSST-compressed as held.
+/// Implementation slug of the dictionary child: the sorted term column,
+/// FSST-compressed as held.
 pub(crate) const DICT_IMPLEMENTATION: &str = "sorted-terms-fsst-v1";
-/// Version of the dictionary child: the one this crate writes and the newest
-/// it reads. Its term column carries exact per-window
-/// `vortex.min()`/`vortex.max()` zone maps exactly when the windows are
-/// uniform (chunks of uneven length, adopted from a foreign file, have no
-/// uniform zone); without them, as in a version-1 child, readers read a
-/// window's bounds from its leaf. A child of a newer version is refused at
-/// open (`classify_component`): a newer writer may lay it out in a way this
-/// reader would misread without noticing.
-pub(crate) const DICT_VERSION: u32 = 2;
+/// Version of the dictionary child: the one this crate writes and the only
+/// one it reads. Its terms are sorted by type and then by value, and its
+/// descriptor holds the type section map (`sections`), by which a reader
+/// finds a term's codes. A child of any other version is refused at open
+/// (`classify_component`): an earlier one sorts its terms by spelling, so
+/// every search of it would miss, and a newer writer may lay it out in a
+/// way this reader would misread without noticing.
+pub(crate) const DICT_VERSION: u32 = 3;
+/// Component name of the dictionary's window bounds: the first and last
+/// term of each window of the dictionary child's term column, one row per
+/// window ([`bounds`](crate::store::layouts::dictionary::bounds)). Optional,
+/// so a reader that does not know it skips it and reads each window's two
+/// terms from the window.
+pub(crate) const DICT_BOUNDS_NAME: &str = "dictionary:windows";
+/// Implementation slug of the dictionary's window bounds.
+pub(crate) const DICT_BOUNDS_IMPLEMENTATION: &str = "window-bounds";
+/// Version of the dictionary's window bounds: the one this crate writes and
+/// the newest it reads. A component of a newer version is skipped, not
+/// refused: a store without bounds opens as one with them does, reading
+/// what they would spare.
+pub(crate) const DICT_BOUNDS_VERSION: u32 = 1;
 /// Version of an index child: the one this crate writes and the newest it
 /// reads. A child of a newer version is refused at open
 /// (`classify_component`), like a newer dictionary child.
@@ -82,7 +94,7 @@ pub(crate) use layout::{
 pub(crate) use sources::default_child_strategy;
 pub(crate) use sources::{
     BufferedComponentSource, NativeComponentSource, NativeComponentWrite, child_strategy,
-    dict_child_strategy,
+    dict_bounds_strategy, dict_child_strategy,
 };
 #[cfg(test)]
 pub(crate) use sources::{ONE_MEG, child_strategy_with, id_fields};
@@ -94,6 +106,7 @@ mod tests {
     use super::wire::{decode_store_metadata, encode_store_metadata};
     use super::*;
     use crate::session::VORTEX_SESSION;
+    use crate::store::layouts::dictionary::TypeSectionMap;
     use crate::store::layouts::dictionary::storage::COL_DICT_TERM;
     use vortex_array::IntoArray;
     use vortex_array::arrays::{StructArray, VarBinViewArray};
@@ -134,7 +147,9 @@ mod tests {
             required: true,
             sorted: true,
             bracketed_iris: false,
+            sections: None,
             dtype,
+            rules: Default::default(),
         }
     }
 
@@ -160,7 +175,9 @@ mod tests {
             required: false,
             sorted: true,
             bracketed_iris: false,
+            sections: None,
             dtype: quad_chunk(0, 1).dtype().clone(),
+            rules: Default::default(),
         };
         let bytes = encode_store_metadata(true, &[dict.clone(), index.clone()]).unwrap();
         let decoded = decode_store_metadata(&bytes).unwrap();
@@ -174,7 +191,8 @@ mod tests {
     /// index child, and of a bare store: every reader depends on them. A
     /// component without `sorted`, under a root without `quads_sorted`,
     /// decodes both as `false`. A dictionary's `bracketed_iris` is written
-    /// only when set, and decodes as `false` when absent.
+    /// only when set, and decodes as `false` when absent; its type sections
+    /// are written when the descriptor holds them.
     #[test]
     fn metadata_json_is_pinned() {
         use crate::store::indexes::COL_RID;
@@ -192,6 +210,7 @@ mod tests {
             required: false,
             sorted: true,
             bracketed_iris: false,
+            sections: None,
             dtype: DType::Struct(
                 StructFields::new(
                     PRIMARY_COLUMNS
@@ -204,6 +223,7 @@ mod tests {
                 ),
                 Nullability::NonNullable,
             ),
+            rules: Default::default(),
         };
         let bytes = encode_store_metadata(true, &[dict.clone(), index]).unwrap();
         assert_eq!(
@@ -211,7 +231,7 @@ mod tests {
             concat!(
                 r#"{"version":1,"quads_sorted":true,"components":["#,
                 r#"{"name":"dictionary","role":"dictionary","implementation":"sorted-terms-fsst-v1","#,
-                r#""version":2,"required":true,"sorted":true,"#,
+                r#""version":3,"required":true,"sorted":true,"#,
                 r#""fields":[{"name":"_dict_term","kind":"utf8"}]},"#,
                 r#"{"name":"index:posg","role":"index","implementation":"secondary-by-copy/posg","#,
                 r#""version":1,"required":false,"sorted":true,"#,
@@ -234,7 +254,7 @@ mod tests {
             concat!(
                 r#"{"version":1,"quads_sorted":true,"components":["#,
                 r#"{"name":"dictionary","role":"dictionary","implementation":"sorted-terms-fsst-v1","#,
-                r#""version":2,"required":true,"sorted":true,"bracketed_iris":true,"#,
+                r#""version":3,"required":true,"sorted":true,"bracketed_iris":true,"#,
                 r#""fields":[{"name":"_dict_term","kind":"utf8"}]}]}"#,
             )
         );
@@ -243,9 +263,33 @@ mod tests {
             (true, vec![bracketed])
         );
 
+        // A dictionary's type sections follow its provenance.
+        let terms = ["\"a\"", "\"b\"@en", "<x>", "<y>"];
+        let sectioned = StoreComponentDescriptor {
+            sections: Some(TypeSectionMap::of_terms(terms, 0).unwrap().to_wire()),
+            ..dict.clone()
+        };
+        let bytes = encode_store_metadata(true, std::slice::from_ref(&sectioned)).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&bytes).unwrap(),
+            concat!(
+                r#"{"version":1,"quads_sorted":true,"components":["#,
+                r#"{"name":"dictionary","role":"dictionary","implementation":"sorted-terms-fsst-v1","#,
+                r#""version":3,"required":true,"sorted":true,"#,
+                r#""sections":{"runs":[{"class":"string","count":1},"#,
+                r#"{"class":"lang-string","count":1},{"class":"iri","count":1}],"#,
+                r#""labels":["","en",""],"sizes":[1,1,2],"tails":[0,0,0]},"#,
+                r#""fields":[{"name":"_dict_term","kind":"utf8"}]}]}"#,
+            )
+        );
+        assert_eq!(
+            decode_store_metadata(&bytes).unwrap(),
+            (true, vec![sectioned])
+        );
+
         let unstamped = concat!(
             r#"{"version":1,"components":[{"name":"dictionary","role":"dictionary","#,
-            r#""implementation":"sorted-terms-fsst-v1","version":2,"required":true,"#,
+            r#""implementation":"sorted-terms-fsst-v1","version":3,"required":true,"#,
             r#""fields":[{"name":"_dict_term","kind":"utf8"}]}]}"#,
         );
         let unsorted_dict = StoreComponentDescriptor {
@@ -256,6 +300,206 @@ mod tests {
             decode_store_metadata(unstamped.as_bytes()).unwrap(),
             (false, vec![unsorted_dict])
         );
+    }
+
+    /// A dictionary child's dtype with every value column beside its terms,
+    /// the decimal column at `precision` and `scale`.
+    fn valued_dict_dtype(precision: u8, scale: i8) -> DType {
+        use vortex_array::dtype::{DecimalDType, PType, StructFields};
+
+        let nullable = Nullability::Nullable;
+        DType::Struct(
+            StructFields::new(
+                [
+                    COL_DICT_TERM,
+                    "boolean",
+                    "int",
+                    "decimal",
+                    "float",
+                    "double",
+                    "number",
+                ]
+                .into(),
+                vec![
+                    DType::Utf8(Nullability::NonNullable),
+                    DType::Bool(nullable),
+                    DType::Primitive(PType::I64, nullable),
+                    DType::Decimal(DecimalDType::new(precision, scale), nullable),
+                    DType::Primitive(PType::F32, nullable),
+                    DType::Primitive(PType::F64, nullable),
+                    DType::Primitive(PType::F64, nullable),
+                ],
+            ),
+            Nullability::NonNullable,
+        )
+    }
+
+    /// A rule for each of `fields`, by name.
+    fn rules(fields: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        fields
+            .iter()
+            .map(|&(field, rule)| (field.to_owned(), rule.to_owned()))
+            .collect()
+    }
+
+    /// A dictionary's value columns are nullable fields beside its terms.
+    /// Each is written with its kind and the rule its values follow, a
+    /// decimal with its precision and scale too; a field without a rule
+    /// writes none.
+    #[test]
+    fn value_columns_are_written_with_their_kinds_and_rules() {
+        let descriptor = StoreComponentDescriptor {
+            rules: rules(&[
+                ("boolean", "xsd-boolean"),
+                ("int", "xsd-integer"),
+                ("decimal", "xsd-decimal"),
+                ("float", "xsd-float"),
+                ("double", "xsd-double"),
+                ("number", "spelled-number"),
+            ]),
+            ..dict_descriptor(valued_dict_dtype(9, 2))
+        };
+        assert!(descriptor.validate().is_ok());
+        let bytes = encode_store_metadata(true, std::slice::from_ref(&descriptor)).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&bytes).unwrap(),
+            concat!(
+                r#"{"version":1,"quads_sorted":true,"components":["#,
+                r#"{"name":"dictionary","role":"dictionary","implementation":"sorted-terms-fsst-v1","#,
+                r#""version":3,"required":true,"sorted":true,"#,
+                r#""fields":[{"name":"_dict_term","kind":"utf8"},"#,
+                r#"{"name":"boolean","kind":"nullable-bool","rule":"xsd-boolean"},"#,
+                r#"{"name":"int","kind":"nullable-i64","rule":"xsd-integer"},"#,
+                r#"{"name":"decimal","kind":"nullable-decimal","precision":9,"scale":2,"#,
+                r#""rule":"xsd-decimal"},"#,
+                r#"{"name":"float","kind":"nullable-f32","rule":"xsd-float"},"#,
+                r#"{"name":"double","kind":"nullable-f64","rule":"xsd-double"},"#,
+                r#"{"name":"number","kind":"nullable-f64","rule":"spelled-number"}]}]}"#,
+            )
+        );
+        assert_eq!(
+            decode_store_metadata(&bytes).unwrap(),
+            (true, vec![descriptor])
+        );
+    }
+
+    /// A rule is of one of the descriptor's fields, and is not empty: any
+    /// other is refused when the descriptor is validated, written or read.
+    #[test]
+    fn a_rule_is_of_one_of_the_fields() {
+        let valid = dict_descriptor(valued_dict_dtype(9, 2));
+        for (case, field, rule) in [
+            ("a rule of no field", "date", "xsd-date"),
+            ("an empty rule", "int", ""),
+        ] {
+            let refused = StoreComponentDescriptor {
+                rules: rules(&[(field, rule)]),
+                ..valid.clone()
+            };
+            assert!(refused.validate().is_err(), "{case}");
+            assert!(encode_store_metadata(true, &[refused]).is_err(), "{case}");
+        }
+        let read = |field: &str| {
+            let json = format!(
+                concat!(
+                    r#"{{"version":1,"components":[{{"name":"dictionary","role":"dictionary","#,
+                    r#""implementation":"sorted-terms-fsst-v1","version":3,"required":true,"#,
+                    r#""fields":[{{"name":"_dict_term","kind":"utf8"}},{}]}}]}}"#,
+                ),
+                field
+            );
+            decode_store_metadata(json.as_bytes())
+        };
+        assert!(read(r#"{"name":"int","kind":"nullable-i64","rule":"xsd-integer"}"#).is_ok());
+        assert!(
+            read(r#"{"name":"int","kind":"nullable-i64","rule":""}"#).is_err(),
+            "an empty rule"
+        );
+    }
+
+    /// A decimal field gives a precision and a scale Vortex takes, and no
+    /// other kind gives either.
+    #[test]
+    fn a_decimal_field_gives_its_precision_and_scale() {
+        let read = |field: &str| {
+            let json = format!(
+                concat!(
+                    r#"{{"version":1,"components":[{{"name":"dictionary","role":"dictionary","#,
+                    r#""implementation":"sorted-terms-fsst-v1","version":3,"required":true,"#,
+                    r#""fields":[{{"name":"_dict_term","kind":"utf8"}},{}]}}]}}"#,
+                ),
+                field
+            );
+            decode_store_metadata(json.as_bytes())
+        };
+        let (_, read_back) =
+            read(r#"{"name":"decimal","kind":"nullable-decimal","precision":38,"scale":18}"#)
+                .unwrap();
+        let fields = read_back[0].dtype.as_struct_fields_opt().unwrap();
+        assert_eq!(
+            fields.field("decimal"),
+            Some(DType::Decimal(
+                vortex_array::dtype::DecimalDType::new(38, 18),
+                Nullability::Nullable
+            ))
+        );
+        for refused in [
+            r#"{"name":"decimal","kind":"nullable-decimal"}"#,
+            r#"{"name":"decimal","kind":"nullable-decimal","precision":9}"#,
+            r#"{"name":"decimal","kind":"nullable-decimal","scale":2}"#,
+            r#"{"name":"decimal","kind":"nullable-decimal","precision":0,"scale":0}"#,
+            r#"{"name":"decimal","kind":"nullable-decimal","precision":3,"scale":4}"#,
+            r#"{"name":"decimal","kind":"nullable-decimal","precision":77,"scale":2}"#,
+            r#"{"name":"int","kind":"nullable-i64","precision":9,"scale":2}"#,
+            r#"{"name":"int","kind":"nullable-i64","scale":2}"#,
+        ] {
+            assert!(read(refused).is_err(), "{refused}");
+        }
+    }
+
+    /// A field outside the vocabulary is refused: a nullable form of a kind
+    /// that has none, and a non-nullable form of a nullable kind.
+    #[test]
+    fn descriptor_rejects_fields_outside_the_vocabulary() {
+        use vortex_array::dtype::{DecimalDType, PType, StructFields};
+
+        let (non_null, nullable) = (Nullability::NonNullable, Nullability::Nullable);
+        for (case, field) in [
+            ("a nullable utf8", DType::Utf8(nullable)),
+            ("a nullable u64", DType::Primitive(PType::U64, nullable)),
+            ("a non-nullable bool", DType::Bool(non_null)),
+            ("a non-nullable i64", DType::Primitive(PType::I64, non_null)),
+            ("a non-nullable f64", DType::Primitive(PType::F64, non_null)),
+            (
+                "a non-nullable decimal",
+                DType::Decimal(DecimalDType::new(9, 2), non_null),
+            ),
+        ] {
+            let dtype = DType::Struct(
+                StructFields::new(
+                    [COL_DICT_TERM, "other"].into(),
+                    vec![DType::Utf8(non_null), field],
+                ),
+                non_null,
+            );
+            assert!(dict_descriptor(dtype).validate().is_err(), "{case}");
+        }
+    }
+
+    /// A column is found by its name, so no two fields share one.
+    #[test]
+    fn descriptor_rejects_two_fields_of_one_name() {
+        use vortex_array::dtype::{PType, StructFields};
+
+        let int = DType::Primitive(PType::I64, Nullability::Nullable);
+        let dtype = DType::Struct(
+            StructFields::new(
+                [COL_DICT_TERM, "int", "int"].into(),
+                vec![DType::Utf8(Nullability::NonNullable), int.clone(), int],
+            ),
+            Nullability::NonNullable,
+        );
+        assert!(dict_descriptor(dtype).validate().is_err());
     }
 
     #[test]
@@ -545,7 +789,9 @@ mod tests {
                     required: false,
                     sorted: false,
                     bracketed_iris: false,
+                    sections: None,
                     dtype: inner.dtype().clone(),
+                    rules: Default::default(),
                 };
                 let source = LoggedSource {
                     name,

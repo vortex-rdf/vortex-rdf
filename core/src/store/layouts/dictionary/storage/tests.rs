@@ -1,9 +1,17 @@
 use super::*;
+use crate::store::layouts::dictionary::TypeSectionMap;
+use crate::store::layouts::dictionary::order::cmp_terms;
 use crate::store::schema::TermCode;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::dtype::{DType, NativePType, Nullability, PType};
 use vortex_array::validity::Validity;
 use vortex_layout::layouts::zoned::Zoned;
+
+/// The type section map of `terms`, which are in the dictionary's order:
+/// what a child's descriptor holds beside chunks adopted from it.
+fn sections_of(terms: &[String]) -> TypeSectionMap {
+    TypeSectionMap::of_terms(terms.iter().map(String::as_str), 0).unwrap()
+}
 
 /// 32-bit code offsets are the very buffer of the array's offsets child:
 /// viewed, not copied.
@@ -37,6 +45,33 @@ fn thirty_two_bit_offsets_are_viewed_not_copied() {
             child.as_slice::<i32>().as_ptr() as usize
         );
         assert_eq!(chunk.offsets_addr(), Some(fsst.offsets.as_ptr() as usize));
+    }
+}
+
+/// A dictionary built from windows holds each chunk's first and last term
+/// as its builder recorded them: it decodes no term to learn them.
+#[test]
+fn a_built_dictionary_holds_the_bounds_its_builder_recorded() {
+    use crate::observe::{Event, Recorder};
+
+    let terms: Vec<String> = (0..300)
+        .map(|i| format!("<http://example.org/term/{i:04}>"))
+        .collect();
+    let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+    let rec = Recorder::start();
+    let dict = TermDictionary::compress_windowed(plain, 100).unwrap();
+    assert_eq!(
+        rec.count(&Event::TermDecompressed),
+        0,
+        "the build decodes no term"
+    );
+    assert_eq!(dict.terms.window_count(), 3);
+    for w in 0..3 {
+        assert_eq!(
+            dict.terms.bounds(w),
+            (terms[w * 100].as_bytes(), terms[w * 100 + 99].as_bytes()),
+            "window {w}"
+        );
     }
 }
 
@@ -228,12 +263,12 @@ fn scratch_grows_to_terms_far_longer_than_the_first() {
                 Some(i as TermCode),
                 "window {window}"
             );
-            assert_eq!(dict.lower_bound(term.as_bytes()), i as TermCode);
+            assert_eq!(dict.lower_bound(term), i as TermCode);
             assert_eq!(dict.decode(i as TermCode).as_deref(), Some(term.as_str()));
         }
         let past_the_longest = format!("{}~", terms[9]);
         assert_eq!(dict.encode_exact(&past_the_longest), None);
-        assert_eq!(dict.lower_bound(past_the_longest.as_bytes()), 10);
+        assert_eq!(dict.lower_bound(&past_the_longest), 10);
     }
 }
 
@@ -323,7 +358,8 @@ fn windows_sharing_one_table_read_alike() {
                 .into_array()
         })
         .collect();
-    let old = TermDictionary::from_term_chunks(windows, &mut ctx, true).unwrap();
+    let old =
+        TermDictionary::from_term_chunks(windows, &mut ctx, sections_of(&terms), true).unwrap();
     assert_eq!(old.terms.chunks.len(), 1_000usize.div_ceil(64));
     let built = TermDictionary::compress_windowed(plain, 64).unwrap();
     for (i, term) in terms.iter().enumerate() {
@@ -346,8 +382,13 @@ fn plaintext_terms_adopt_canonical() {
     let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
     let mut ctx = VORTEX_SESSION.create_execution_ctx();
 
-    let single =
-        TermDictionary::from_term_chunks(vec![plain.clone().into_array()], &mut ctx, true).unwrap();
+    let single = TermDictionary::from_term_chunks(
+        vec![plain.clone().into_array()],
+        &mut ctx,
+        sections_of(&terms),
+        true,
+    )
+    .unwrap();
     assert!(matches!(single.terms.chunks[..], [TermChunk::Canonical(_)]));
     // A canonical chunk has no FSST code offsets to point at.
     assert_eq!(single.terms.chunks[0].offsets_addr(), None);
@@ -357,7 +398,8 @@ fn plaintext_terms_adopt_canonical() {
         column.slice(0..120).unwrap(),
         column.slice(120..300).unwrap(),
     ];
-    let chunked = TermDictionary::from_term_chunks(pieces, &mut ctx, true).unwrap();
+    let chunked =
+        TermDictionary::from_term_chunks(pieces, &mut ctx, sections_of(&terms), true).unwrap();
     let c = &chunked.terms;
     assert_eq!(c.chunks.len(), 2);
     assert_eq!((c.starts.span(0), c.starts.span(1)), (0..120, 120..300));
@@ -420,10 +462,53 @@ fn chunk_starts_find_the_chunk_holding_an_index() {
     }
 }
 
-/// Chunks that are not one uniform window (adopted from a foreign file)
-/// are written without zone maps, and read back unchanged.
+/// A dictionary writes each of its windows' first and last term, in window
+/// order: the last window's, shorter, too. One of no terms writes no row.
 #[tokio::test]
-async fn non_uniform_chunks_write_without_zone_maps() {
+async fn a_dictionary_writes_its_windows_bounds() {
+    use crate::store::layouts::dictionary::bounds::testing::rows_of;
+
+    let terms: Vec<String> = (0..250)
+        .map(|i| format!("<http://example.org/term/{i:04}>"))
+        .collect();
+    let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+    let d = TermDictionary::compress_windowed(plain, 100).unwrap();
+
+    let rows = rows_of(&d.to_bounds_write().unwrap()).await;
+
+    let want: Vec<(String, String)> = [(0, 99), (100, 199), (200, 249)]
+        .map(|(first, last)| (terms[first].clone(), terms[last].clone()))
+        .into();
+    assert_eq!(rows, want);
+    let none = TermDictionary::empty().to_bounds_write().unwrap();
+    assert_eq!(rows_of(&none).await, []);
+}
+
+/// The term column is written without zone maps, whatever its windows: its
+/// terms are not in byte order, so a window's least and greatest bytes bound
+/// no search, and its bounds are written beside the child instead.
+#[tokio::test]
+async fn the_term_column_is_written_without_zone_maps() {
+    let terms: Vec<String> = (0..300)
+        .map(|i| format!("<http://example.org/plain/{i:04}>"))
+        .collect();
+    let windowed = TermDictionary::compress_windowed(
+        VarBinViewArray::from_iter_str(terms.iter().map(String::as_str)),
+        100,
+    )
+    .unwrap();
+    assert_eq!(windowed.terms.chunks.len(), 3);
+
+    let native =
+        crate::tests::open_native_bytes(crate::tests::write_dict_only_store(&windowed).await);
+
+    assert!(!crate::tests::dict_term_column(&native).is::<Zoned>());
+}
+
+/// Chunks that are not one uniform window (adopted from a foreign file)
+/// are written as they are held, and read back unchanged.
+#[tokio::test]
+async fn non_uniform_chunks_write_as_held() {
     let terms: Vec<String> = (0..300)
         .map(|i| format!("<http://example.org/plain/{i:04}>"))
         .collect();
@@ -433,14 +518,7 @@ async fn non_uniform_chunks_write_without_zone_maps() {
         column.slice(0..120).unwrap(),
         column.slice(120..300).unwrap(),
     ];
-    let d = TermDictionary::from_term_chunks(pieces, &mut ctx, true).unwrap();
-    assert_eq!(d.uniform_window(), None);
-    let windowed = TermDictionary::compress_windowed(
-        VarBinViewArray::from_iter_str(terms.iter().map(String::as_str)),
-        100,
-    )
-    .unwrap();
-    assert_eq!(windowed.uniform_window(), std::num::NonZeroUsize::new(100));
+    let d = TermDictionary::from_term_chunks(pieces, &mut ctx, sections_of(&terms), true).unwrap();
     let bytes = crate::tests::write_dict_only_store(&d).await;
     let reread = crate::store::VortexRdfStore::from_bytes(&bytes)
         .await
@@ -452,15 +530,19 @@ async fn non_uniform_chunks_write_without_zone_maps() {
             Some(term.as_str())
         );
     }
-    // And the term column carries no zone-map node at all.
+    // Its two chunks are the child's two leaves, their bounds beside it.
     let native = crate::tests::open_native_bytes(bytes);
-    assert!(!crate::tests::dict_term_column(&native).is::<Zoned>());
+    let fbd = crate::store::layouts::dictionary::file_backed::FileBackedDict::open(&native)
+        .await
+        .unwrap()
+        .expect("a chunked child is point-readable");
+    assert_eq!(fbd.debug_window_count(), 2);
 }
 
-/// A dictionary child without zone maps — what chunks of uneven length
-/// write — opens file-backed and point-reads across its chunk leaves.
+/// A dictionary child of chunks of uneven length opens file-backed and
+/// point-reads across its chunk leaves.
 #[tokio::test]
-async fn unzoned_dict_child_point_reads_file_backed() {
+async fn uneven_dict_child_point_reads_file_backed() {
     use crate::store::layouts::dictionary::file_backed::{self, FileBackedDict};
     use crate::store::persist::native_file::NativeStoreFile;
     use vortex_buffer::ByteBuffer;
@@ -475,19 +557,17 @@ async fn unzoned_dict_child_point_reads_file_backed() {
         column.slice(0..120).unwrap(),
         column.slice(120..300).unwrap(),
     ];
-    let d = TermDictionary::from_term_chunks(pieces, &mut ctx, true).unwrap();
-    assert_eq!(d.uniform_window(), None);
+    let d = TermDictionary::from_term_chunks(pieces, &mut ctx, sections_of(&terms), true).unwrap();
     let bytes = crate::tests::write_dict_only_store(&d).await;
     let file = VORTEX_SESSION
         .open_options()
         .open_buffer(ByteBuffer::from(bytes))
         .unwrap();
     let native = NativeStoreFile::try_new(file).unwrap();
-    assert!(!crate::tests::dict_term_column(&native).is::<Zoned>());
     let fbd = FileBackedDict::open(&native)
         .await
         .unwrap()
-        .expect("an unzoned chunked child is point-readable");
+        .expect("a chunked child of uneven chunks is point-readable");
     for (i, term) in terms.iter().enumerate() {
         assert_eq!(
             fbd.encode_exact(term).await.unwrap(),
@@ -535,7 +615,7 @@ fn a_build_records_whether_its_iris_are_bracketed() {
     let build = |extra: &[&str]| {
         let mut terms = vec!["", "\"a\"", ";", "<>", "<http://ex.org/a>", "=", "_:b0"];
         terms.extend_from_slice(extra);
-        terms.sort_unstable();
+        terms.sort_unstable_by(|a, b| cmp_terms(a, b));
         TermDictionary::compress_windowed(VarBinViewArray::from_iter_str(terms), 2).unwrap()
     };
     assert!(build(&[]).bracketed_iris());

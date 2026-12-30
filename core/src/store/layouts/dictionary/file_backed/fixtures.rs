@@ -46,6 +46,20 @@ impl SegmentSource for FailingSource {
     }
 }
 
+/// A segment source over another that counts the reads asked of it.
+pub(super) struct CountingSource {
+    pub(super) inner: Arc<dyn SegmentSource>,
+    pub(super) reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SegmentSource for CountingSource {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.request(id)
+    }
+}
+
 /// `terms` (sorted, unique) compressed in windows of `window` terms and
 /// written as a store's dictionary child: the opened file and the
 /// resident dictionary they were written from.
