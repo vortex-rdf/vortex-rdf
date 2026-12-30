@@ -10,6 +10,24 @@ use vortex_layout::layouts::zoned::Zoned;
 
 // ─── File-backed dictionary ────────────────────────────────────────────
 
+/// A dictionary reader's reads are `Send`, so a binding layer can await
+/// one on its runtime's workers.
+#[test]
+fn dictionary_reads_are_send() {
+    fn assert_send<T: Send>(_: &T) {}
+    fn check(reader: &crate::store::DictReader, predicate: &TermPredicate) {
+        assert_send(&reader.filter_codes(predicate, &[]));
+        assert_send(&reader.filter_ranges(predicate));
+        assert_send(&reader.encode(""));
+        assert_send(&reader.encode_many(&[]));
+        assert_send(&reader.lower_bound(""));
+        assert_send(&reader.prefix_range(""));
+        assert_send(&reader.decode(0));
+        assert_send(&reader.decode_many(&[]));
+    }
+    let _ = check;
+}
+
 /// A file-backed dictionary's shared reads equal the resident open's, whole
 /// and index-served: each chunk's distinct codes resolve through one
 /// dictionary scan into shared strings, and the chunk decodes against them.

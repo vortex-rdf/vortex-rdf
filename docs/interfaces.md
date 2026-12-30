@@ -17,9 +17,9 @@ tests pin each interface
 |---|---|
 | Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L78), [`code_chunks`](../core/src/store/read/chunks.rs#L125) |
 | Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L202), [`index_components`](../core/src/store/read/metadata.rs#L315), [`partitions`](../core/src/store/query/partitions.rs#L29) |
-| Term ↔ code, term predicates, the order of the codes (kind ranges, type sections), the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L260) (from [`dict_reader`](../core/src/store/mod.rs#L182)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
+| Term ↔ code, term predicates, the order of the codes (kind ranges, type sections), the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L289) (from [`dict_reader`](../core/src/store/mod.rs#L182)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
-| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L189), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L284) |
+| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L189), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L313) |
 | A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L83) ([§6](#6-a-store-file-through-vortexs-reader)) |
 | The Vortex types those calls take and return | core's re-export of Vortex, [`vortex`](../core/src/lib.rs#L99) |
 
@@ -274,8 +274,9 @@ an engine reads one per worker through its chunk streams.
 ## 4. Narrowing natively
 
 Everything in [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern)
-is the engine's pushdown vocabulary: `keep`/`keep_many` (a code set or range
-per column, a list planned together: settled first by the view's bounds,
+is the engine's pushdown vocabulary: `keep`/`keep_many` (a code set, a range
+or several ranges per column, a list planned together: settled first by the
+view's bounds,
 then run in column order, whatever order it is given in; each keep
 searched or located through the store's sorted runs and
 probes, else tested in one pass over the view's rows that waits for its
@@ -286,7 +287,8 @@ same way, but for a search of consecutive codes, taken as the range they
 fill), `window`/`size_capped`/`exists` (`LIMIT`, `OFFSET`, `ASK` without
 reading past the answer), `count_many` (a batch of probes counted;
 `run_probe`/`count_probe` for one), and the dictionary handle's
-`encode_many`, `prefix_range`, `filter_codes`, `kind_ranges` and `sections`.
+`encode_many`, `prefix_range`, `filter_codes`, `filter_ranges`,
+`kind_ranges` and `sections`.
 `encode_many` looks its terms up in the dictionary's order, each search
 bounded to its term's section and running only past the one before, and
 reads each window of a file-backed dictionary once for all the terms it
@@ -301,11 +303,24 @@ conjuncts on one variable, such as the two bounds of a range, is one
 predicate (`TermPredicate::All`; Python's `filter_codes_all` and Java's
 `TermDictionary.filterCodesAll` over `TermPredicate`s), which reads each
 candidate once for all of them.
+`filter_ranges(predicate)` answers for the whole dictionary, with no
+candidates: `FilterRanges`, the code ranges whose terms pass (`passed`) and
+those the dictionary's order leaves undecided (`undecided`), each list
+ascending with a code between any two of its ranges; every other code
+fails. A kind, a datatype or a language tag passes whole type sections, a
+numeric comparison one range of each numeric section, found by searching
+the section's value column, and a `STR()` prefix the one range of its IRIs
+([matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle)).
+An engine keeps `passed` as one keep (`Keep::ranges`, on the rows of any
+run, in the run's order) before it holds a candidate, and asks
+`filter_codes` only about the codes its rows hold in `undecided`. The
+bindings offer `filter_codes` alone.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
-term-level constraints into `keep`s (a `VALUES` block, the codes a
-predicate's `filter_codes` passes, a namespace's `prefix_range`, a
-language tag's or a datatype's section off `sections`), apply
+term-level constraints into `keep`s (a `VALUES` block, the ranges a
+predicate's `filter_ranges` passes or the codes its `filter_codes` does, a
+namespace's `prefix_range`, a language tag's or a datatype's section off
+`sections`), apply
 `window` for `LIMIT`/`OFFSET` (the keeps a pass answers wait for it, and run
 only as far as its last row), and read the resulting view's chunks
 ([§1](#1-rows-as-columns-without-arrow)), filtering only what is left.
@@ -362,7 +377,9 @@ pattern binds keeps the run
 or none of it, by the bound code; one on the slot the run is sorted by
 (the key after its bound prefix: `o` of `s p ? ?`, `s` of `? p o ?` in
 `index:posg`) narrows the run by binary search, a range, a set of one
-code or a set of consecutive codes (the range it fills) wholly; a range on
+code or a set of consecutive codes (the range it fills) wholly, and several
+ranges to their span, from the first one's first code to the last one's
+end, tested on it; a range on
 `s` of another run, over a quad table sorted by
 subject, which holds the range's rows as one run of its own, is found there
 by two binary searches: a reference run, whose row ids ascend, is cut by two
@@ -401,7 +418,8 @@ looks a keep's rows
 up for less than the run's test costs: a keep on the slot the run is
 sorted by, or on the subject of a reference run that does not cut it out
 (above), whose rows come in the quad table's order, which it searches (a
-set code by code, a range by its bounds), past 64 rows of the run a
+set code by code, a range by its bounds, several ranges by the bounds of
+each, two searches a range), past 64 rows of the run a
 search (`SEARCHED_TEST_ROWS`), a set of consecutive codes on the slot the
 run is sorted by not weighed where the run's search applies it whole, as
 the range it fills; and a set of subjects, which it locates in the
@@ -424,7 +442,8 @@ over a run whose rows it leaves pending, and its checks of the rows they
 find cost less than the run's test of the rows the set spans: 2,048 rows
 of that test, 64 a code and 3 a row found (`copy_gap_declines`), and only
 where those searches cost less than a pass over the view at 160 rows of
-it a code. The rows found are the predicate's rows an object on
+it a code; several ranges there, whose rows no count tells before they are
+searched, are tested on their span. The rows found are the predicate's rows an object on
 `index:posg`'s runs sorted by object; else the fewer rows either end code
 of the set holds, a code, which overstates a set whose other codes hold
 far fewer rows than its ends (the run then tests the span where that
@@ -577,7 +596,7 @@ count and scan to child 0
 ([file-format.md §3](./file-format.md#3-the-store-root-vortex-rdfstorev2)),
 so a scan reads `{s, p, o, g}` in base row order, `UInt64` codes under the
 Dictionary layout, which the
-[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L260) decodes.
+[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L289) decodes.
 That is the file's base alone: a view's narrowing lives in the store, and
 its rows come out through the streams of
 [§1](#1-rows-as-columns-without-arrow). An engine on vortex's DataFusion
@@ -596,6 +615,6 @@ integration can register the file through vortex's own data source over it
 | `partitions` | [`core/src/store/query/partitions.rs`](../core/src/store/query/partitions.rs) |
 | The scan driver of a file view's reads | [`core/src/store/scan/file_scans.rs`](../core/src/store/scan/file_scans.rs) |
 | `RowSelection::split` | [`core/src/store/view/selection/rows.rs`](../core/src/store/view/selection/rows.rs) |
-| `DictReader`, `DictSnapshot`, `dictionary_id`, `filter_codes` | [`core/src/store/layouts/dictionary/handles.rs`](../core/src/store/layouts/dictionary/handles.rs), [`term_dict.rs`](../core/src/store/layouts/dictionary/term_dict.rs), [`file_backed/mod.rs`](../core/src/store/layouts/dictionary/file_backed/mod.rs) |
+| `DictReader`, `DictSnapshot`, `dictionary_id`, `filter_codes`, `filter_ranges` (`FilterRanges`) | [`core/src/store/layouts/dictionary/handles.rs`](../core/src/store/layouts/dictionary/handles.rs), [`verdicts.rs`](../core/src/store/layouts/dictionary/verdicts.rs), [`term_dict.rs`](../core/src/store/layouts/dictionary/term_dict.rs), [`file_backed/mod.rs`](../core/src/store/layouts/dictionary/file_backed/mod.rs), [`file_backed/values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs) |
 | `vortex_session` | [`core/src/lib.rs`](../core/src/lib.rs) |
 | The interfaces' tests | [`core/src/tests/chunks.rs`](../core/src/tests/chunks.rs), [`metadata.rs`](../core/src/tests/metadata.rs), [`mapping.rs`](../core/src/tests/mapping.rs) |

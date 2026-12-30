@@ -74,8 +74,9 @@ type KeptCase = (&'static str, Probe, Vec<(QuadColumn, Keep)>);
 /// holding one of them (two passes), a subject range beside the dense
 /// objects in either order (a keep searched or located beside a pass), and
 /// every object (a keep admitting every row, which the column's bounds
-/// settle with zones on); and every row kept to the dense objects (an exact
-/// selection).
+/// settle with zones on); every row kept to the dense objects (an exact
+/// selection); and `p0`'s rows kept to several ranges of objects, and to
+/// several ranges of subjects beside the dense objects.
 fn kept_cases(all: &[[TermCode; 4]]) -> Vec<KeptCase> {
     let p0 = Probe::from(CodePattern::new(None, Some(all[0][1]), None, None));
     let every = Probe::from(CodePattern::new(None, None, None, None));
@@ -88,6 +89,12 @@ fn kept_cases(all: &[[TermCode; 4]]) -> Vec<KeptCase> {
     let from_o2 = (QuadColumn::O, Keep::range(all[2][2]..all[3][2] + 1));
     let subjects = (QuadColumn::S, Keep::range(all[100][0]..all[20_000][0]));
     let admits_all = (QuadColumn::O, Keep::set(all[..50].iter().map(|row| row[2])));
+    // `"o10"` to `"o13"`, and `"o2"` to `"o3"`.
+    let object_ranges = Keep::ranges([all[10][2]..all[13][2] + 1, all[2][2]..all[3][2] + 1]);
+    let subject_ranges = Keep::ranges([all[100][0]..all[200][0], all[10_000][0]..all[20_000][0]]);
+    for keep in [&object_ranges, &subject_ranges] {
+        assert!(matches!(keep, Keep::Ranges(_)), "{keep:?}");
+    }
     vec![
         ("a: a sparse object", p0.clone(), vec![sparse]),
         ("b: dense objects", p0.clone(), vec![dense.clone()]),
@@ -103,8 +110,18 @@ fn kept_cases(all: &[[TermCode; 4]]) -> Vec<KeptCase> {
             p0.clone(),
             vec![dense.clone(), subjects],
         ),
-        ("f: every object", p0, vec![admits_all]),
-        ("g: every row", every, vec![dense]),
+        ("f: every object", p0.clone(), vec![admits_all]),
+        ("g: every row", every, vec![dense.clone()]),
+        (
+            "h: several ranges of objects",
+            p0.clone(),
+            vec![(QuadColumn::O, object_ranges)],
+        ),
+        (
+            "i: several ranges of subjects, then objects",
+            p0,
+            vec![(QuadColumn::S, subject_ranges), dense],
+        ),
     ]
 }
 

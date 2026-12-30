@@ -1609,15 +1609,20 @@ batch form in [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs
 ### 15.1 `keep` — a code set or range per column
 
 `keep(column, &Keep)` narrows a Dictionary-layout view to the rows whose
-code in `column` the keep admits — `Keep::Set` (ascending, unique) or
-`Keep::Range(lo, hi)`.
+code in `column` the keep admits — `Keep::Set` (ascending, unique),
+`Keep::Range(lo, hi)` or `Keep::Ranges`, several ascending ranges with a
+code between any two
+([`Keep::ranges`](../core/src/store/query/keep/codes.rs#L99), below).
 Codes rank the dictionary's terms by type and then by value
 ([file-format.md §5.1](file-format.md#51-the-order)), so a term kind
 (literals, IRIs, blank nodes), the literals of one language tag or of one
 datatype (`DictReader::sections`) and an IRI namespace
-(`DictReader::prefix_range`) are each one range, and the passed codes of a
-predicate evaluated
-over candidates (`DictReader::filter_codes`) are a set. The keep is applied
+(`DictReader::prefix_range`) are each one range, the codes a predicate
+passes over the whole dictionary (`DictReader::filter_ranges`,
+[§15.4](#154-predicates-and-the-dictionary-handle)) are several ranges, a
+numeric comparison's one in each numeric type's section, and the passed
+codes of a predicate evaluated over candidates
+(`DictReader::filter_codes`) are a set. The keep is applied
 *after* the pattern, never through the pattern compiler. A served view (a
 `secondary-by-copy` index's match, or a window, keep, partition or chained
 match of one) keeps the admitted rows in its index's order and stays served
@@ -1645,20 +1650,45 @@ subject-sorted in-memory run's first and last subjects (its `code_bounds`,
 [interfaces §3](interfaces.md#3-what-a-view-promises-before-it-is-read)),
 else the column's **whole bounds**, the exact smallest and largest code a
 file's footer or an in-memory base's zone maps keep
-([`settled_by_bounds`](../core/src/store/query/keep/zones.rs#L198)). Bounds
+([`settled_by_bounds`](../core/src/store/query/keep/zones.rs#L199)). Bounds
 holding none of its codes (a range that misses them, a set whose every code
 lies outside them) answer the empty view; bounds holding only its codes (a
 range that covers them, a set holding every code from the smallest to the
 largest) the view as it is; neither reads a row. A keep and a zone's bounds
 are settled by one rule, `x = c`'s generalized to a set or a range of codes
-([`ZoneCodes::on_bounds`](../core/src/zone_stats/codes.rs#L47)). With zones
+([`ZoneCodes::on_bounds`](../core/src/zone_stats/codes.rs#L55)). With zones
 off (`VORTEX_RDF_ZONES=0`) the whole bounds only refute: a keep they hold
 whole goes on below, where the view's own settle it as a pinned code does.
 A list of keeps, `keep_many`'s or a probe's ([§15.3](#153-batches)), is
 settled whole before any of its keeps runs
-([`settled_keeps`](../core/src/store/query/keep/zones.rs#L218)): one the
+([`settled_keeps`](../core/src/store/query/keep/zones.rs#L219)): one the
 bounds hold none of answers the empty view before any other keep is looked
 up or passed, and one they hold whole is dropped.
+
+Several ranges are one keep on every way below, so the ranges a predicate
+passes ([§15.4](#154-predicates-and-the-dictionary-handle)) keep a
+column's rows in one read, in the order of the run they are read from.
+`Keep::ranges` takes them in any order, joins those that overlap or abut
+and drops one of no code; one range is kept as `Keep::Range`, and ranges
+of one or two codes each as the set of their codes, which a search finds a
+code at a time where a range takes two searches. Bounds, a view's or a
+zone's, settle them as they settle a range: bounds inside one range hold
+only its codes, and bounds between two ranges, or outside them all, hold
+none. Where a way below searches a sorted column for a range, it searches
+each range in turn, two searches a range, each from the run before it, and
+where a rule counts a set's codes it counts two a range
+([`Keep::searched_codes`](../core/src/store/query/keep/codes.rs#L205)). A
+located run narrows to the ranges' span on the
+slot it sorts, from the first one's first code to the last one's end, and
+tests them on it, or leaves them to the general match where their searches
+cost less than that test, as a set's do
+([interfaces.md §4](./interfaces.md#4-narrowing-natively)); a listing reads
+a slice a range
+([§15.5](#155-a-set-or-range-listed-from-its-slots-own-index)). The
+subjects of a served view whose run sorts another key first, which a set
+locates in the base and one range moves its run to, wait for the pass as
+several ranges. A row is tested against the ranges' span first, then by a
+binary search of their bounds.
 
 | Keep on | How |
 |---|---|
@@ -1675,13 +1705,13 @@ Any other view is narrowed in the first way that applies:
 |---|---|---|
 | either | `s` of a by-reference index's whole run whose ids the match left pending and whose match names its pattern ([§10](#10-chained-matches): built for its rows or a probe's keeps, the run at least 1,024 rows wide), as `?p??` by `index:ref-p` or `??o?` by `index:ref-o` leave, a bound graph too (in memory checked inside the run, on file the run narrowed to its rows of the graph): a set of at most 64 codes plus one per 128 rows of the run, and where the pattern pins a column past the predicate (the object of `??o?`, a graph) whose subjects hold at most 2,730 rows plus one per 3 rows of the run | located in the base as a served view's whole run is (above): each subject's run and the pattern's predicate inside it by binary search, a column pinned past the predicate read off the base at those rows ([`located_keep`](../core/src/store/query/keep/subjects.rs#L80)). None of the run's ids is read; the kept view is an exact selection in base order |
 | either | `p`, `o` or `g` of the same by-reference run (its pattern binding no subject, whose run may be the subject-sorted base's own), or a range on its `s` over a base sorted by subject, but for a slot its pattern binds, which the code its match resolved settles when called (above), and for a file run of at most `POINT_KEEP_MAX_ROWS` (4,096) rows: its ids are read and the point reads below keep it when called, where a waiting keep would walk the run again for every window (one they decline waits, its reads passing over the ids read where the run would test every keep at every row), and for a range on its `s` once a read of the view or a clone has sorted its ids, which a binary search of them keeps when called, as the rows below keep it ([`ids_read`](../core/src/store/query/keep/reference.rs#L127)) | waits on the view, none of the run's ids read, and a read runs the waiting keeps on the pattern's located run, found by the codes its match resolved, as a probe's keeps run ([§15.3](#153-batches)): a subject range cutting the run by two searches to the positions listing the range's rows, the rows of the base holding them, a set or range on the other reference slot listed from that slot's own index where its codes (a wide range's two searches) and rows cost less than the run's test, any other tested at the run's rows as its blocks are read. A window or capped count walks the run only to its last row. A count of subject ranges that leave the cut run nothing to check or test is the cut's length, no row id read, the cut kept for the view and its clones: a later count is its length, and a later read starts from it, the run neither located nor cut again ([`pattern_counted`](../core/src/store/query/keep/reference.rs#L206)). A read of every row takes the run only where it lists a set or range, a subject range cuts it, or it tests nothing at its rows by row id, neither a keep nor a bound slot, and otherwise passes over the run's ids, on either backend: testing every row of the run by id costs more (about 1.6 times, measured in memory on a 200,000-row run). Where no keep is a set or range on `p` or `o`, the read passes before the pattern's codes or run are looked up, and otherwise once the run has weighed its keeps, before it sets up their test. Where the run declines its keeps for the general match, they run as the rows below run them, the ids read first, and no later read of the view or its clones asks the run again ([`pattern_kept`](../core/src/store/query/keep/reference.rs#L146)). The kept view is an exact selection in base order |
-| memory | a residual compare left pending ([§6.3](#63-residual-column-filtering)) whose rows still to compare take either shape below | the binary search below, over those rows, a set's searches priced as bounded ones whichever search runs, against a pass over every row still to compare: the compare stays pending over the rows it admits, compared at once where they fit one piece; a keep of any other shape compares it first when it runs (below), its zone checks (the last memory row) vetoing the zones holding none of its codes from the compare's own zone walk, which skips them where it goes zone by zone. The compare's rows stay as they are, so a compare of every row of the base still compares the whole base where it compares most of it, and it is narrowed only where the keep rules out a zone of its rows, else left the view's own, its matches shared by every clone ([`compare_narrowed_by_zones`](../core/src/store/query/keep/zones.rs#L142)) |
+| memory | a residual compare left pending ([§6.3](#63-residual-column-filtering)) whose rows still to compare take either shape below | the binary search below, over those rows, a set's searches priced as bounded ones whichever search runs, against a pass over every row still to compare: the compare stays pending over the rows it admits, compared at once where they fit one piece; a keep of any other shape compares it first when it runs (below), its zone checks (the last memory row) vetoing the zones holding none of its codes from the compare's own zone walk, which skips them where it goes zone by zone. The compare's rows stay as they are, so a compare of every row of the base still compares the whole base where it compares most of it, and it is narrowed only where the keep rules out a zone of its rows, else left the view's own, its matches shared by every clone ([`compare_narrowed_by_zones`](../core/src/store/query/keep/zones.rs#L143)) |
 | memory | the selection is a run of the sorted base that `column` orders — every earlier column of the `(s, p, o, g)` order is constant over it, as a subject-bound match leaves; every row of a base sorted by subject is one such run for a keep on `s` | binary search inside the run through the base's cached probe: two lower bounds for a range or a set of consecutive codes (the range it fills), one bounded sub-run per code for any other set whose searches cost less than the pass below, counted in probe reads (⌊log2 rows⌋ + 1 a code) against the pass's rows (one read a row up to 256 rows, else one per 16 rows decoded) and its fixed cost (64 reads, 384 when it decodes): the keep waiting on the view, then the pass set up at its first read. A run of every row is searched by the column's encoding instead, at the same price: its pass costs less a row than an id list's |
 | memory | `s` of a base sorted by it, over an id list (a predicate-bound match's rows, say) | binary search over the whole sorted column by its encoding (a set of consecutive codes as the range it fills), any other set's searches priced at 8 probe reads a code against the pass below, counted by its rows alone, the admitted runs then intersected with the ids: no selected row is read |
 | memory | a set or range on `p` or `o` that no row above answers, on a store with a copy whose key leads with the slot or with the slot's reference index | listed from that index ([§15.5](#155-a-set-or-range-listed-from-its-slots-own-index)): each code's run cut to the view's first to last row, or a range's one slice where its codes cost more, the runs merged by row id and intersected with the view's rows, where its codes and the rows they list cost no more than the pass below; a compare left pending stays pending over them ([`listed_keep`](../core/src/store/query/keep/listed.rs#L28)) |
-| memory | anything else | one pass over the selected rows of the column, run when a read of the view needs it (below), its zones classed first over a selection wider than a zone (8,192 rows), as the residual compare classes them ([§6.3](#63-residual-column-filtering)): the rows of a zone whose bounds, or recorded graphs, hold none of the keep's codes are skipped, those of a zone holding only its codes taken untested, and the rest passed: a run of rows (every row, or a range) a run of mixed zones at a time, so none of its rows is listed to be tested, an id list at once; the kept rows merged in base order ([`keep_by_zones`](../core/src/store/query/keep/zones.rs#L253)); with zones off the bounds alone skip zones and none is taken. The column is read in place from its canonical primitive when one is materialized; else a piece at a time (at most 65,536 rows of one chunk, a shared wrapper's source decoded, never its cache filled), a piece with more than 16 selected rows, at least one per 16 rows from its first to its last (per 8 in a run-end piece or a window of one), decoded and compared, any other's selected rows read through the cached probe in one batched read, as is a selection of at most `SCATTERED_POINT_READ_MAX_ROWS` (256) rows whole; a set of consecutive codes compares as the range it fills, any other set tests a bitmap over its span when dense (the span within 8 bits per member, or within 256 codes per selected row up to 2^23 codes), a binary search when sparse |
+| memory | anything else | one pass over the selected rows of the column, run when a read of the view needs it (below), its zones classed first over a selection wider than a zone (8,192 rows), as the residual compare classes them ([§6.3](#63-residual-column-filtering)): the rows of a zone whose bounds, or recorded graphs, hold none of the keep's codes are skipped, those of a zone holding only its codes taken untested, and the rest passed: a run of rows (every row, or a range) a run of mixed zones at a time, so none of its rows is listed to be tested, an id list at once; the kept rows merged in base order ([`keep_by_zones`](../core/src/store/query/keep/zones.rs#L254)); with zones off the bounds alone skip zones and none is taken. The column is read in place from its canonical primitive when one is materialized; else a piece at a time (at most 65,536 rows of one chunk, a shared wrapper's source decoded, never its cache filled), a piece with more than 16 selected rows, at least one per 16 rows from its first to its last (per 8 in a run-end piece or a window of one), decoded and compared, any other's selected rows read through the cached probe in one batched read, as is a selection of at most `SCATTERED_POINT_READ_MAX_ROWS` (256) rows whole; a set of consecutive codes compares as the range it fills, any other set tests a bitmap over its span when dense (the span within 8 bits per member, or within 256 codes per selected row up to 2^23 codes), a binary search when sparse |
 | file | `s` of a file sorted by it: a range or a set of consecutive codes (the range it fills), or any other set of at most one code per 16 selected rows or, if fewer, 64 codes plus one per 24 of the first 87,382 selected rows and one per 128 past them | located: the admitted rows are runs of the sorted column, found by binary search over its chunks' last values and then in a chunk through its probe, and intersected with the selection — no column is read, and a pending filter stays pending |
-| file | the selection is a run of a file sorted by `(s, p, o, g)` that `column` orders, as in memory, every earlier column known constant over it with no read: the run lies inside the rows a match located for a bound subject and the roles behind it that it narrowed the run by (`<hub> ? ?` kept on `p`, `<hub> <hp3> ?` on `o`), or it is every row and the footer's bounds hold one value a column: a range or a set of consecutive codes (the range it fills), or any other set of at most one code per 16 rows of the run or, if fewer, 64 codes plus one per 24 of its first 87,382 rows and one per 128 past them | searched: one bounded search per code inside the run through the column's chunk probes, which fetch only the leaves the searches cross (two lower bounds for a range or a set of consecutive codes), the runs intersected with the selection — no other column is read, and a pending filter stays pending ([`keep_sorted_run_file`](../core/src/store/query/keep/file.rs#L312)) |
+| file | the selection is a run of a file sorted by `(s, p, o, g)` that `column` orders, as in memory, every earlier column known constant over it with no read: the run lies inside the rows a match located for a bound subject and the roles behind it that it narrowed the run by (`<hub> ? ?` kept on `p`, `<hub> <hp3> ?` on `o`), or it is every row and the footer's bounds hold one value a column: a range or a set of consecutive codes (the range it fills), or any other set of at most one code per 16 rows of the run or, if fewer, 64 codes plus one per 24 of its first 87,382 rows and one per 128 past them | searched: one bounded search per code inside the run through the column's chunk probes, which fetch only the leaves the searches cross (two lower bounds for a range or a set of consecutive codes), the runs intersected with the selection — no other column is read, and a pending filter stays pending ([`keep_sorted_run_file`](../core/src/store/query/keep/file.rs#L309)) |
 | file | a selection of at most `POINT_KEEP_MAX_ROWS` (4,096) rows, at most one per `POINT_READ_ROWS` (256) rows of the splits holding them, as a keep after a located one leaves | point reads: a pending filter is checked at the rows first, as stage 5 checks it ([§7.3](#73-what-ends-up-on-the-view)), then the column is read at the rows that pass through its chunk probes and each tested ([`kept_point_ids`](../core/src/store/scan/file_reads.rs#L286)): no split is spawned, masked or decoded. A filter point reads cannot test, or a column without chunk probes, declines to the pass below |
 | file | a set or range on `p` or `o` that no row above answers | listed as in memory (above), a pending filter left pending over the rows listed |
 | file | a run of a file sorted by `(s, p, o, g)` as the search above takes, but an earlier column not known constant over it (the predicate of `<catalog> ? ?` kept on `o`) | searched as above once the column's first and last rows, read through its chunk probes, show it constant: two reads a column, made only where a pass is all that is left, so a keep the point reads or the listing above answer (`<hub> ? ?` kept on `o` with an index, the hub's predicates varying) reads none of them |
@@ -2038,22 +2068,67 @@ the store's spellings; the default graph's code names no term and is an
 `filter_codes(&TermPredicate, codes)` evaluates the predicate over the
 *candidate* codes a query produced — sorted and unique — and answers
 `(passed, undecided)`, both subsets of the candidates; a candidate in
-neither fails. A candidate whose kind range decides it is not read. Nor is
-an IRI under a `STR()` prefix — `str_prefix`, or `strstarts` with a plain
-string, with no `case` and no `>` in the prefix — when the dictionary
-records its IRIs bracketed (`bracketed_iris`,
-[file-format.md §3](file-format.md#3-the-store-root-vortex-rdfstorev2)):
-it passes exactly when its code is in the range of `<` and the prefix.
-Every other candidate's spelling is read and evaluated; an `xsd:integer`
-spelled with a sign at most and up to 18 digits is compared with an integer
-constant within 64 bits straight from its digits, without parsing the
-literal. No verdict is memoized. A conjunction (`TermPredicate::All`, built
-from predicates, never parsed) is one predicate: false when a member is,
-else undecided when a member is, else true. A candidate its members' kinds
-leave open is read once and evaluated member by member, stopping at the
-first that fails it, so a range such as `?x > 5 && ?x < 10` reads its
-candidates once rather than once per bound; no `STR()` prefix decides a
-conjunction's IRIs by their code range. Kinds:
+neither fails. The dictionary's order decides a candidate before any term
+is read, in the first way that applies
+([`verdicts.rs`](../core/src/store/layouts/dictionary/verdicts.rs)):
+
+- **Its type section.** A section holds the terms of one class and of one
+  language tag or datatype, split into the valued part and the tail
+  ([file-format.md §5.2](file-format.md#52-the-type-section-map)), so the
+  part a candidate is in gives the verdict wherever every term of the part
+  gets the same one: a kind, a datatype, a language tag or a `langMatches`
+  range for every term; a numeric comparison for every term that is no
+  number (an IRI or a blank node fails it, and passes `!=`; a literal of
+  no numeric datatype fails it, and is undecided under `!=`); a string test
+  for every term it reads no text of (an IRI or a blank node outside
+  `STR()`, a literal that is no string and whose lexical form decodes).
+- **Its code, among a numeric section's valued terms.** A section's valued
+  part ascends by value, so the values a comparison passes are one run of
+  its codes, or two under `!=`, and those it leaves undecided (an integer
+  from 2^53 on against a double, say) are runs of their own. The runs'
+  ends are found by binary searches of the section's value column
+  ([file-format.md §5.3](file-format.md#53-the-value-columns)), a few
+  values read however many candidates the section holds, and a candidate
+  takes the verdict of the run its code is in. Where the verdicts do not
+  ascend with the values (a decimal section holding fractions of more than
+  15 significant digits, against a float or a double), each candidate's
+  own value is read from the column and compared.
+- **Its code, among the IRIs.** A `STR()` prefix — `str_prefix`, or
+  `strstarts` with a plain string, with no `case` and no `>` in the prefix
+  — passes the one run of IRIs whose text starts with it, found by a
+  search of the terms, and fails the IRIs before and after, when the
+  dictionary records its IRIs bracketed (`bracketed_iris`,
+  [file-format.md §3](file-format.md#3-the-store-root-vortex-rdfstorev2)).
+
+Every other candidate's spelling is read and evaluated, each once: a
+numeric section's tail (a lexical form with no value in the column), and
+the terms a string test reads the text of. No verdict is memoized. A
+conjunction (`TermPredicate::All`, built from predicates, never parsed) is
+one predicate: false when a member is, else undecided when a member is,
+else true. Its members cut a section's codes one by one, so a range such
+as `?x > 5 && ?x < 10` passes the one run of codes between its bounds, and
+a candidate a member fails by its section or its code is never read; any
+other is read once and evaluated member by member, stopping at the first
+that fails it.
+
+`filter_ranges(&TermPredicate)` answers the same question for every code
+of the dictionary at once, with no candidate and no term read but the few
+a prefix's bounds are searched among
+([`FilterRanges`](../core/src/store/layouts/dictionary/verdicts.rs#L363)): the
+code ranges whose terms pass and the ranges left undecided, each list
+ascending with a code between any two of its ranges, and every other code
+failing. The passed ranges are the runs above with a true verdict: whole
+sections, a comparison's run in each numeric section, a prefix's IRIs. The
+undecided ones are the codes `filter_codes` reads a term or a value for,
+and those it leaves to the engine. An engine keeps its rows by the passed
+ranges (`Keep::ranges`,
+[§15.1](#151-keep--a-code-set-or-range-per-column)) and asks
+`filter_codes` only about the codes its rows hold in the undecided ranges.
+A file-backed dictionary reads, of a value column, only the leaves where a
+comparison's runs end, kept decoded in a cache of their own
+([file-format.md §5.4](file-format.md#54-how-it-is-stored)).
+
+Kinds:
 `is_literal`, `is_iri`, `is_blank`, `datatype`, `lang`,
 `lang_matches`, `num_*`, and the string kinds `str_prefix`,
 `contains`, `strstarts`, `strends`, `regex` with `TextOptions` (`case`,
@@ -2081,9 +2156,10 @@ type and value put it; `prefix_range(prefix)` is the range of a term kind
 which sort by their text. The literals spelled with a longer prefix are not
 one range, since literals sort by type and value: an `InvalidInput` error.
 A lookup first bounds its term to its section's part, read off the map, and
-searches there: a resident dictionary finds a term that has a value by the
-value, in its column, and decodes terms only among those of that value; a
-file-backed one searches by the terms, in the windows the part spans
+searches there: a term that has a value is found by the value, in its
+section's column, and terms are decompressed only among those of that
+value, to tell their spellings apart; any other term is searched by the
+terms, in the windows the part spans
 ([file-format.md §5.4](file-format.md#54-how-it-is-stored)).
 
 The `num_*` kinds follow SPARQL 1.1, which maps `<`, `<=`, `>`, `>=`, `=` and
@@ -2154,6 +2230,10 @@ than cutting it by binary search, since its row ids ascend only within each
 code; the merge sorts them. The questions below count the codes a listing
 searches where they count a set's: the range's codes, or 2 for its slice,
 asked first with the fewest searches any listing of the keep makes.
+Several ranges list a slice each, found and read as one range's slice is
+and merged by row id with the others: two searches a range, asked first
+with them all and again after each slice with the searches made and the
+rows listed so far.
 
 That order is the run's or view's own where it reads rows in row-id order:
 a quad-table run, a reference run and an unserved view, whatever the base.
@@ -2202,7 +2282,7 @@ row-id order: where each code's run ascends (a reference index's, or a
 copy's that ascends in base order) but the runs come out of row-id order,
 the listing leaves them as they come, with where each that the checks in
 place leave rows of ends
-([`listed_rows`](../core/src/store/query/located/listed/listing.rs#L464)).
+([`listed_rows`](../core/src/store/query/located/listed/listing.rs#L492)).
 Where it checks none of their rows in place, it leaves them unread in the
 index, every row of each run a row listed, and reads them into one list
 only for a read that needs it. A count with nothing left to check counts
@@ -2227,7 +2307,7 @@ is left unread in the index too where no row of it is checked in place or
 dropped outside a span. A count in memory that checks rows splits it into
 those runs, a search a run, where the range's codes hold 512 rows or more
 on average, and walks them in place
-([`split`](../core/src/store/query/located/listed/listing.rs#L656)). On
+([`split`](../core/src/store/query/located/listed/listing.rs#L684)). On
 file, and in memory over fewer rows a code, the count reads and merges the
 slice first, as any other read does: on file, each run, spread over the
 base, would read the leaves of the columns its rows are checked on, which
@@ -2265,7 +2345,7 @@ taken as one ascending run, unsorted, whatever their length.
 | The keep pass over a filter's splits | [`core/src/store/scan/file_keeps.rs`](../core/src/store/scan/file_keeps.rs) |
 | Wide in-memory compares spread over the cores (`spread_mask`, `spread_ids`, the process's thread budget) | [`core/src/store/scan/spread.rs`](../core/src/store/scan/spread.rs) |
 | Typed residual equality loops | [`core/src/store/scan/typed_eq.rs`](../core/src/store/scan/typed_eq.rs) |
-| What a keep admits (`Keep`) and the per-row test it compiles to (`KeepTest`) | [`core/src/store/query/keep/codes.rs`](../core/src/store/query/keep/codes.rs) |
+| What a keep admits (`Keep`, `CodeRanges`) and the per-row test it compiles to (`KeepTest`) | [`core/src/store/query/keep/codes.rs`](../core/src/store/query/keep/codes.rs) |
 | `Keep`, `keep` | [`core/src/store/query/keep/mod.rs`](../core/src/store/query/keep/mod.rs), [`memory/mod.rs`](../core/src/store/query/keep/memory/mod.rs), [`file.rs`](../core/src/store/query/keep/file.rs) |
 | A set listed from its slot's own index: the listing (`Listing`), a run's and a view's | [`core/src/store/query/located/listed.rs`](../core/src/store/query/located/listed.rs), [`listed/listing.rs`](../core/src/store/query/located/listed/listing.rs), [`keep/listed.rs`](../core/src/store/query/keep/listed.rs) |
 | `window` | [`core/src/store/query/window.rs`](../core/src/store/query/window.rs), [`window/file.rs`](../core/src/store/query/window/file.rs) |

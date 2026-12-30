@@ -80,6 +80,17 @@ async fn objects(store: &VortexRdfStore, ks: &[usize]) -> Keep {
     Keep::set(codes)
 }
 
+/// The keep of objects 1 to 3 and 7 to 9, as two ranges of codes: over
+/// [`zoned_quads`] it holds half of zones 0 and 3, all of zones 1 and 4, and
+/// no row of zones 2, 5 and 6.
+async fn object_ranges(store: &VortexRdfStore) -> Keep {
+    let (first, second) = (object(store, 1).await, object(store, 7).await);
+    assert_eq!(object(store, 9).await, first + 8, "the objects' codes");
+    let keep = Keep::ranges([first..first + 3, second..second + 3]);
+    assert!(matches!(keep, Keep::Ranges(_)), "{keep:?}");
+    keep
+}
+
 /// The rows of `store` kept by `keeps` in order, in base order.
 async fn kept_rows(store: &VortexRdfStore, keeps: &[(QuadColumn, Keep)]) -> Vec<[TermCode; 4]> {
     let mut view = store.clone();
@@ -117,8 +128,9 @@ fn keeps_settled(rec: &Recorder) -> Vec<bool> {
 /// A keep over every row answers as its rows do, zones on and off, in
 /// every residency: sets whose codes fill a zone, cross two zones or fill
 /// one and part of another, a range filling a zone and part of the next, a
-/// set of the first and the last zone's codes (the last zone short), and a
-/// keep on a column every zone holds both codes of.
+/// set of the first and the last zone's codes (the last zone short),
+/// several ranges that each fill a zone and half of another, and a keep on
+/// a column every zone holds both codes of.
 #[tokio::test]
 async fn zoned_keeps_answer_as_rows_do() {
     let (_dir, stores) = zoned_stores().await;
@@ -132,6 +144,7 @@ async fn zoned_keeps_answer_as_rows_do() {
             (QuadColumn::O, objects(store, &[2, 3, 5]).await),
             (QuadColumn::O, range),
             (QuadColumn::O, objects(store, &[1, 12]).await),
+            (QuadColumn::O, object_ranges(store).await),
             (QuadColumn::P, Keep::set([all[0][1]])),
         ];
         for keep in keeps {
@@ -191,6 +204,35 @@ async fn a_keep_skips_zones_it_rules_out_and_takes_zones_it_holds() {
         assert_eq!(
             keep_zone_rows(&rec),
             (skipped, zone, zone),
+            "{residency}: zones on"
+        );
+    }
+}
+
+/// A keep of several ranges is classed zone by zone as a set of its codes
+/// is: objects 1 to 3 and 7 to 9 skip the zones between and past the ranges
+/// (2, 5 and the short 6), take zones 1 and 4, which a range spans, whole,
+/// and test zones 0 and 3, which a range starts in; with zones off the
+/// bounds skip the same zones and every other is tested.
+#[tokio::test]
+async fn a_keep_of_several_ranges_skips_and_takes_zones() {
+    let (_dir, stores) = zoned_stores().await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let keeps = [(QuadColumn::O, object_ranges(store).await)];
+        let off = {
+            let _zones = ForcedZones::set(false);
+            let rec = Recorder::start();
+            assert_eq!(kept_rows(store, &keeps).await, admitted(&all, &keeps));
+            keep_zone_rows(&rec)
+        };
+        let skipped = (ROWS - 4 * ZONE_ROWS) as u64;
+        let zone = ZONE_ROWS as u64;
+        assert_eq!(off, (skipped, 0, 4 * zone), "{residency}: zones off");
+        let (_, rec) = zones_agree(residency, || kept_rows(store, &keeps)).await;
+        assert_eq!(
+            keep_zone_rows(&rec),
+            (skipped, 2 * zone, 2 * zone),
             "{residency}: zones on"
         );
     }

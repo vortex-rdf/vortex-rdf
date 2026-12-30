@@ -1,5 +1,6 @@
 use super::*;
 use crate::common::vocab::{RDF_LANG_STRING, XSD};
+use crate::store::layouts::dictionary::order::TermKey;
 
 fn p(kind: &str, arg: &str) -> TermPredicate {
     TermPredicate::parse(kind, arg).expect("valid predicate")
@@ -29,6 +30,44 @@ fn kind_predicates_follow_the_first_byte() {
     ] {
         assert_eq!(p(kind, "").eval(spelling), expect, "{kind} on {spelling:?}");
     }
+}
+
+/// A blank node is spelled `_:`: a `_` no colon follows is a spelling no
+/// dictionary of this crate holds, which the order puts past the blank
+/// nodes, and no predicate decides it.
+#[test]
+fn an_underscore_without_a_colon_is_no_blank_node() {
+    let predicates = [
+        p("is_blank", ""),
+        p("is_iri", ""),
+        p("is_literal", ""),
+        p("datatype", INT),
+        p("lang", ""),
+        p("lang_matches", "*"),
+        p("num_ne", "5"),
+        p("num_lt", "5"),
+        p("contains", "\"a\""),
+        TermPredicate::parse_with(
+            "str_prefix",
+            "",
+            &TextOptions {
+                as_str: true,
+                ..TextOptions::default()
+            },
+        )
+        .unwrap(),
+    ];
+    for spelling in ["_", "_a", "_a:b", "__:a", "_\u{e9}"] {
+        for predicate in &predicates {
+            assert_eq!(
+                predicate.eval(spelling),
+                Verdict::Unknown,
+                "{predicate} on {spelling:?}"
+            );
+        }
+    }
+    assert_eq!(p("is_blank", "").eval("_:"), Verdict::True);
+    assert_eq!(p("is_blank", "").eval("_:a"), Verdict::True);
 }
 
 #[test]
@@ -907,54 +946,12 @@ fn the_fast_path_agrees_with_the_general_one() {
     }
 }
 
-#[test]
-fn kind_verdicts_agree_with_eval() {
-    let kinds = KindRanges {
-        start: 0,
-        default_graph: Some(0),
-        literals: 1..3,
-        iris: 3..4,
-        blanks: 4..5,
-        len: 5,
-    };
-    let spellings = [
-        "",
-        "\"a\"",
-        "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-        "<http://x>",
-        "_:b",
-    ];
-    for (kind, arg) in [
-        ("is_iri", ""),
-        ("is_literal", ""),
-        ("is_blank", ""),
-        ("datatype", INT),
-        ("lang", "en"),
-        ("lang_matches", "*"),
-        ("num_lt", "5"),
-        ("num_ne", "5"),
-        ("str_prefix", "h"),
-        ("contains", "\"h\""),
-        ("strstarts", "\"h\""),
-        ("strends", "\"h\""),
-        ("regex", "h"),
-        ("regex", "(?=h)"),
-    ] {
-        let predicate = p(kind, arg);
-        for (code, spelling) in spellings.iter().enumerate() {
-            if let Some(verdict) = predicate.kind_verdict(kinds.kind_of_code(code as TermCode)) {
-                assert_eq!(verdict, predicate.eval(spelling), "{kind} on {spelling}");
-            }
-        }
-    }
-}
-
 /// Every spelling up to four characters over the characters that carry a
 /// term's structure — quotes, brackets, escapes, `@`, `^`, `_`, `:` and a
 /// multi-byte letter — which a foreign writer's dictionary may hold in
 /// any kind's range: no predicate panics on one, a string kind never
-/// passes one that is no term, and a verdict the kind alone gives is the
-/// one `eval` gives.
+/// passes one that is no term, and a verdict its part of its section gives
+/// is the one `eval` gives.
 #[test]
 fn malformed_spellings_never_panic() {
     let alphabet = ['"', '<', '>', '_', ':', '\\', '@', '^', 'é', 'a'];
@@ -1034,8 +1031,11 @@ fn malformed_spellings_never_panic() {
     for predicate in &predicates {
         for spelling in &spellings {
             let verdict = predicate.eval(spelling);
-            if let Some(by_kind) = predicate.kind_verdict(kind_of(spelling)) {
-                assert_eq!(by_kind, verdict, "{predicate} on {spelling:?}");
+            let key = TermKey::of(spelling);
+            if let PartVerdict::All(by_part) =
+                predicate.part_verdict(key.class(), key.label(), key.valued())
+            {
+                assert_eq!(by_part, verdict, "{predicate} on {spelling:?}");
             }
             if matches!(predicate, TermPredicate::Text(_))
                 && !spelling.starts_with('"')
@@ -1072,57 +1072,6 @@ fn malformed_spellings_never_panic() {
                 Verdict::False,
                 "{predicate} on {spelling:?}"
             );
-        }
-    }
-}
-
-#[test]
-fn as_str_kind_verdicts_agree_with_eval() {
-    let kinds = KindRanges {
-        start: 0,
-        default_graph: Some(0),
-        literals: 1..3,
-        iris: 3..4,
-        blanks: 4..5,
-        len: 5,
-    };
-    let spellings = [
-        "",
-        "\"a\"",
-        "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-        "<http://x>",
-        "_:b",
-    ];
-    for options in [
-        TextOptions {
-            as_str: true,
-            ..TextOptions::default()
-        },
-        TextOptions {
-            as_str: true,
-            case: Some(CaseMap::Lower),
-            ..TextOptions::default()
-        },
-    ] {
-        for (kind, arg) in [
-            ("str_prefix", "b"),
-            ("contains", "\"b\""),
-            ("strstarts", "\"b\""),
-            ("strends", "\"b\""),
-            ("regex", "b"),
-            ("regex", "(?=b)"),
-        ] {
-            let predicate = TermPredicate::parse_with(kind, arg, &options).unwrap();
-            for (code, spelling) in spellings.iter().enumerate() {
-                if let Some(verdict) = predicate.kind_verdict(kinds.kind_of_code(code as TermCode))
-                {
-                    assert_eq!(
-                        verdict,
-                        predicate.eval(spelling),
-                        "{kind} {options:?} on {spelling}"
-                    );
-                }
-            }
         }
     }
 }
@@ -1207,72 +1156,17 @@ fn all_is_the_three_valued_conjunction() {
     }
 }
 
+/// A conjunction names no prefix of its own, though its only member does:
+/// a `STR()` prefix's code range decides the member, not the conjunction.
 #[test]
-fn all_kind_verdicts_agree_with_eval() {
-    let kinds = KindRanges {
-        start: 0,
-        default_graph: Some(0),
-        literals: 1..3,
-        iris: 3..4,
-        blanks: 4..5,
-        len: 5,
-    };
-    let spellings = [
-        "",
-        "\"a\"",
-        "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-        "<http://x>",
-        "_:b",
-    ];
+fn a_conjunction_names_no_iri_prefix() {
     let as_str = TextOptions {
         as_str: true,
         ..TextOptions::default()
     };
     let prefix = TermPredicate::parse_with("str_prefix", "h", &as_str).unwrap();
-    let mut members = conjunction_members();
-    members.extend([prefix.clone(), p("is_blank", "")]);
-    for a in &members {
-        for b in &members {
-            let pair = TermPredicate::All(vec![a.clone(), b.clone()]);
-            for (code, spelling) in spellings.iter().enumerate() {
-                if let Some(verdict) = pair.kind_verdict(kinds.kind_of_code(code as TermCode)) {
-                    assert_eq!(verdict, pair.eval(spelling), "{pair} on {spelling}");
-                }
-            }
-        }
-    }
-    // A member failing a kind fails the conjunction there; members all
-    // decided by the kind decide it; any member reading the spelling reads
-    // it. A `STR()` prefix's code range decides no conjunction.
-    let all = |members: &[&TermPredicate]| {
-        TermPredicate::All(members.iter().map(|&m| m.clone()).collect())
-    };
-    let (num_lt, num_ne, is_iri) = (p("num_lt", "5"), p("num_ne", "5"), p("is_iri", ""));
-    for (conjunction, kind, want) in [
-        (
-            all(&[&is_iri, &num_lt]),
-            Kind::Literal,
-            Some(Verdict::False),
-        ),
-        (all(&[&num_ne, &is_iri]), Kind::Iri, Some(Verdict::True)),
-        (all(&[&num_ne, &num_lt]), Kind::Iri, Some(Verdict::False)),
-        (all(&[&is_iri, &prefix]), Kind::Iri, None),
-        (
-            all(&[&p("is_blank", ""), &prefix]),
-            Kind::Blank,
-            Some(Verdict::Unknown),
-        ),
-        (all(&[&num_lt]), Kind::Literal, None),
-        (all(&[]), Kind::Literal, Some(Verdict::True)),
-        (all(&[]), Kind::Other, Some(Verdict::Unknown)),
-    ] {
-        assert_eq!(
-            conjunction.kind_verdict(kind),
-            want,
-            "{conjunction} on {kind:?}"
-        );
-    }
-    assert_eq!(all(&[&prefix]).iri_prefix(), None);
+    assert_eq!(prefix.iri_prefix(), Some("h"));
+    assert_eq!(TermPredicate::All(vec![prefix]).iri_prefix(), None);
 }
 
 #[test]
@@ -1282,37 +1176,4 @@ fn all_displays_its_members() {
         pair.to_string(),
         format!("all(num_lt(\"10\"^^<{INT}>), is_iri)")
     );
-}
-
-#[test]
-fn code_kind_verdicts_are_each_codes_kind_verdict() {
-    // Every kind, the default graph's code and the gaps between the ranges.
-    let kinds = KindRanges {
-        start: 0,
-        default_graph: Some(0),
-        literals: 1..3,
-        iris: 4..6,
-        blanks: 7..8,
-        len: 9,
-    };
-    let as_str = TextOptions {
-        as_str: true,
-        ..TextOptions::default()
-    };
-    let mut predicates = conjunction_members();
-    predicates.extend([
-        TermPredicate::parse_with("str_prefix", "h", &as_str).unwrap(),
-        p("is_literal", ""),
-        p("is_blank", ""),
-    ]);
-    predicates.push(TermPredicate::All(predicates.clone()));
-    predicates.push(TermPredicate::All(vec![p("num_ne", "5"), p("lang", "en")]));
-    predicates.push(TermPredicate::All(vec![]));
-    for predicate in &predicates {
-        let verdict_of = predicate.code_kind_verdicts(&kinds);
-        for code in kinds.start..kinds.len {
-            let want = predicate.kind_verdict(kinds.kind_of_code(code));
-            assert_eq!(verdict_of(code), want, "{predicate} on code {code}");
-        }
-    }
 }

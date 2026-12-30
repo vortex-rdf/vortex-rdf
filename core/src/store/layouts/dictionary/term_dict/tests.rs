@@ -271,3 +271,50 @@ fn a_lookup_over_usual_terms_never_regrows_its_scratch() {
     }
     assert_eq!(rec.count(&Event::ScratchGrown { fresh: false }), 0);
 }
+
+/// `filter_codes` passes, fails and leaves undecided what `eval` does on
+/// each candidate's spelling, and decompresses no term its part of its
+/// section, a code range or its value decides: only the terms a text
+/// decides, less the IRIs a prefix's code range does.
+#[test]
+fn filter_codes_reads_only_the_terms_their_text_decides() {
+    use crate::store::layouts::dictionary::order::TermKey;
+    use crate::store::layouts::dictionary::predicates::testing::predicates;
+    use crate::store::layouts::dictionary::predicates::{PartVerdict, Verdict};
+    use crate::store::layouts::dictionary::verdicts::tests::{dictionary, every_kind_of_term};
+
+    let (dict, terms) = dictionary(every_kind_of_term());
+    let all: Vec<TermCode> = (0..terms.len() as TermCode).collect();
+    let (mut read, mut spared) = (0, 0);
+    for predicate in predicates() {
+        let mut rec = Recorder::start();
+        let (passed, undecided) = dict.filter_codes(&predicate, &all).unwrap();
+        let decompressed = rec.take_count(&Event::TermDecompressed);
+        let (mut want_passed, mut want_undecided, mut by_text) = (Vec::new(), Vec::new(), 0);
+        for (code, term) in terms.iter().enumerate() {
+            match predicate.eval(term) {
+                Verdict::True => want_passed.push(code as TermCode),
+                Verdict::Unknown => want_undecided.push(code as TermCode),
+                Verdict::False => {}
+            }
+            let key = TermKey::of(term);
+            if predicate.part_verdict(key.class(), key.label(), key.valued()) == PartVerdict::ByText
+            {
+                by_text += 1;
+            }
+        }
+        assert_eq!(passed.as_slice(), &want_passed[..], "{predicate}: passed");
+        assert_eq!(
+            undecided.as_slice(),
+            &want_undecided[..],
+            "{predicate}: undecided"
+        );
+        assert!(
+            decompressed <= by_text,
+            "{predicate}: {decompressed} terms read, {by_text} decided by their text"
+        );
+        read += decompressed;
+        spared += terms.len() - decompressed;
+    }
+    assert!(read > 0 && spared > 5 * read, "{read} read, {spared} not");
+}

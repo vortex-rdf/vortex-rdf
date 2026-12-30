@@ -9,9 +9,7 @@
 mod candidates;
 mod search;
 
-pub(super) use self::candidates::{
-    check_candidates, decide_iris, iri_prefix_to_decide, kind_verdicts, split_verdicts,
-};
+pub(super) use self::candidates::{check_candidates, split_verdicts};
 pub(super) use self::search::{
     Batch, Needle, PrefixRange, TextPrefix, closed_iri_range, gallops, lower_bound_by,
     lower_bound_from, search_by, tolerant_fallback, underscore_range,
@@ -26,10 +24,11 @@ use crate::error::{Result, VortexRdfError};
 use crate::store::array::trusted_str;
 use crate::store::schema::TermCode;
 
-use super::order::TypeSectionMap;
+use super::order::{TermValue, TypeSection, TypeSectionMap, ValueColumn};
 use super::predicates::{KindRanges, TermPredicate};
 use super::storage::{DictCursor, ResidentChunks};
 use super::values::ValueColumns;
+use super::verdicts::{FilterRanges, VerdictReads, column_of, decide, ranges};
 use super::window_search::{
     Bounded, WindowBounds as _, find_many_inside, group_by_window, search_bounds, search_inside,
 };
@@ -217,13 +216,22 @@ impl TermDictionary {
     #[cfg(test)]
     pub(crate) fn value_at(&self, code: TermCode) -> Option<super::order::TermValue> {
         let section = self.sections.section(self.sections.section_of_code(code)?);
-        let valued = section.valued();
-        if !valued.contains(&code) {
-            return None;
-        }
-        // Inside the valued part, whose terms the columns hold values for.
-        let at = self.value_starts[section.index()] + (code - valued.start) as usize;
-        self.values.values.get(section.column()?, at)
+        let (column, held) = self.values_of(&section, code..code + 1).ok()?;
+        self.values.values.get(column, held.start)
+    }
+
+    /// Where the values of `codes`, a run of `section`'s valued terms, are
+    /// among its column's, which holds one for each valued term its
+    /// sections name ([`column_of`]'s errors).
+    fn values_of(
+        &self,
+        section: &TypeSection<'_>,
+        codes: Range<TermCode>,
+    ) -> Result<(ValueColumn, Range<usize>)> {
+        let column = column_of(section, &codes)?;
+        let first =
+            self.value_starts[section.index()] + (codes.start - section.valued().start) as usize;
+        Ok((column, first..first + (codes.end - codes.start) as usize))
     }
 
     /// The sections of the terms, by code.
@@ -469,28 +477,28 @@ impl TermDictionary {
         terms
     }
 
+    /// The code ranges `predicate` passes and those it leaves undecided
+    /// over the whole dictionary ([`ranges`]): what
+    /// [`filter_codes`](Self::filter_codes) decides for a candidate before
+    /// it reads a term, as ranges of codes.
+    pub(crate) fn filter_ranges(&self, predicate: &TermPredicate) -> Result<FilterRanges> {
+        unwaited(ranges(self, &self.sections, predicate))
+    }
+
     /// `predicate` over the candidate `codes`, which must ascend strictly
     /// inside the dictionary ([`check_candidates`]): `(passed, undecided)`,
-    /// both ascending subsets of `codes`; a candidate in neither failed. Only
-    /// the candidates their kind does not decide
-    /// ([`TermPredicate::kind_verdict`]) are read, less the IRIs a `STR()`
-    /// prefix decides by its code range ([`decide_iris`]). Nothing is
-    /// memoized.
+    /// both ascending subsets of `codes`; a candidate in neither failed. A
+    /// candidate its part of its section, a code range of its section's
+    /// value column, the code range of a `STR()` prefix's IRIs or its own
+    /// value decides is not read ([`decide`](super::verdicts::decide)):
+    /// only the others are. Nothing is memoized.
     pub(crate) fn filter_codes(
         &self,
         predicate: &TermPredicate,
         codes: &[TermCode],
     ) -> Result<(Buffer<TermCode>, Buffer<TermCode>)> {
         check_candidates(codes, self.code_space)?;
-        let kinds = self.kind_ranges();
-        let (mut verdicts, mut read) = kind_verdicts(predicate, kinds, codes);
-        if let Some(prefix) =
-            iri_prefix_to_decide(predicate, self.bracketed_iris, kinds, codes, &read)
-        {
-            // The prefix holds no `>`, so it names one run of the IRIs.
-            let passing = self.prefix_range(&format!("<{prefix}"))?;
-            decide_iris(&mut verdicts, &mut read, codes, &kinds.iris, &passing);
-        }
+        let (mut verdicts, read) = unwaited(decide(self, &self.sections, predicate, codes))?;
         let mut cursor = self.cursor();
         let mut scratch = String::new();
         for at in read {
@@ -500,6 +508,47 @@ impl TermDictionary {
             }
         }
         Ok(split_verdicts(codes, &verdicts))
+    }
+}
+
+/// What `reads` of a resident dictionary's values give: they are in memory,
+/// so the future is complete when first polled.
+fn unwaited<T>(reads: impl Future<Output = T>) -> T {
+    use futures::FutureExt as _;
+    reads
+        .now_or_never()
+        .unwrap_or_else(|| unreachable!("a resident dictionary's values are read without waiting"))
+}
+
+impl VerdictReads for TermDictionary {
+    async fn value_of(&self, section: &TypeSection<'_>, code: TermCode) -> Result<TermValue> {
+        let (column, held) = self.values_of(section, code..code + 1)?;
+        // In the column: every section's valued terms are counted in it.
+        self.values.values.get(column, held.start).ok_or_else(|| {
+            VortexRdfError::InvalidOperation(format!("code {code} has no value in its column"))
+        })
+    }
+
+    async fn first_not(
+        &self,
+        section: &TypeSection<'_>,
+        codes: Range<TermCode>,
+        below: impl Fn(TermValue) -> bool + Send + Sync,
+    ) -> Result<TermCode> {
+        if codes.is_empty() {
+            return Ok(codes.start);
+        }
+        let (column, held) = self.values_of(section, codes.clone())?;
+        let first = self.values.values.first_not(column, held.clone(), below);
+        Ok(codes.start + (first - held.start) as TermCode)
+    }
+
+    async fn iri_prefix_codes(&self, prefix: &str) -> Result<Option<Range<TermCode>>> {
+        if !self.bracketed_iris {
+            return Ok(None);
+        }
+        // The prefix holds no `>`, so it names one run of the IRIs.
+        self.prefix_range(&format!("<{prefix}")).map(Some)
     }
 }
 

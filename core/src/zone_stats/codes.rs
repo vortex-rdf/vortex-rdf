@@ -1,9 +1,10 @@
 //! The codes a zone check admits ([`ZoneCodes`]): one code, a half-open
-//! range of them or an ascending set, and the rules that settle them on a
-//! zone's exact bounds ([`on_bounds`](ZoneCodes::on_bounds)) and on the
-//! values it recorded ([`on_records`](ZoneCodes::on_records)). An equality's
-//! check admits one code; a keep's, its range or its set. Each rule answers
-//! as counting the admitted codes of the bounds, or of the recorded values,
+//! range of them, several such ranges or an ascending set, and the rules
+//! that settle them on a zone's exact bounds
+//! ([`on_bounds`](ZoneCodes::on_bounds)) and on the values it recorded
+//! ([`on_records`](ZoneCodes::on_records)). An equality's check admits one
+//! code; a keep's, its range, its ranges or its set. Each rule answers as
+//! counting the admitted codes of the bounds, or of the recorded values,
 //! would: on the bounds it refutes exactly where Vortex's own falsifier of
 //! the matching predicate does (`x = c`, an `or` of them, `x >= lo and
 //! x < hi`) and proves wherever its satisfier does on a column without
@@ -24,6 +25,10 @@ pub(crate) enum ZoneCodes {
     Range(Range<u64>),
     /// Any of these codes, ascending and unique.
     Set(Buffer<u64>),
+    /// Every code of several half-open ranges, ascending and apart: each
+    /// range's first code and then its end, range after range, a code that
+    /// none holds between any two.
+    Ranges(Buffer<u64>),
 }
 
 impl ZoneCodes {
@@ -33,6 +38,7 @@ impl ZoneCodes {
             ZoneCodes::One(one) => *one == code,
             ZoneCodes::Range(range) => range.contains(&code),
             ZoneCodes::Set(codes) => codes.as_slice().binary_search(&code).is_ok(),
+            ZoneCodes::Ranges(bounds) => bounds.partition_point(|&bound| bound <= code) % 2 == 1,
         }
     }
 
@@ -43,7 +49,9 @@ impl ZoneCodes {
     /// [`eq_on_bounds`]; a range holds no row past either end of the bounds
     /// and every row where it spans them; a set holds no row where none of
     /// its codes lies within the bounds and every row where they are every
-    /// code from `min` to `max`.
+    /// code from `min` to `max`; several ranges hold every row where one of
+    /// them spans the bounds, and no row where the bounds lie between two
+    /// of them or past them all.
     pub(crate) fn on_bounds(&self, min: u64, max: u64) -> Option<bool> {
         if min > max {
             return None;
@@ -69,6 +77,17 @@ impl ZoneCodes {
                     Some(true)
                 } else {
                     None
+                }
+            }
+            ZoneCodes::Ranges(bounds) => {
+                // An odd count of bounds at or below `min` puts it inside a
+                // range, which ends at the next bound; an even one outside
+                // every range, the next of them starting there.
+                let at = bounds.partition_point(|&bound| bound <= min);
+                match bounds.get(at) {
+                    Some(&end) if at % 2 == 1 => (max < end).then_some(true),
+                    Some(&start) => (max < start).then_some(false),
+                    None => Some(false),
                 }
             }
         }
@@ -104,9 +123,23 @@ mod tests {
         }
     }
 
+    /// The ranges, ascending and apart, that hold the codes below 12 whose
+    /// bit of `bits` is set, each run of set bits one range: `None` unless
+    /// they are several.
+    fn ranges_of(bits: u32) -> Option<ZoneCodes> {
+        let mut bounds: Vec<u64> = Vec::new();
+        for code in 0..=12u64 {
+            let (set, was) = (bits >> code & 1 == 1, bounds.len() % 2 == 1);
+            if set != was {
+                bounds.push(code);
+            }
+        }
+        (bounds.len() > 2).then(|| ZoneCodes::Ranges(bounds.into_iter().collect()))
+    }
+
     /// Every rule on exact bounds answers as counting the admitted codes
-    /// of the bounds does: one code, every range and every set of a small
-    /// code space, over every bounds within it.
+    /// of the bounds does: one code, every range, every set and every
+    /// several ranges of a small code space, over every bounds within it.
     #[test]
     fn bounds_rules_match_brute_force() {
         for min in 0..=9u64 {
@@ -136,8 +169,37 @@ mod tests {
                         "{codes:?} on {min}..={max}"
                     );
                 }
+                for codes in (1u32..1 << 12).filter_map(ranges_of) {
+                    assert_eq!(
+                        codes.on_bounds(min, max),
+                        counted(&codes, min, max),
+                        "{codes:?} on {min}..={max}"
+                    );
+                }
             }
         }
+    }
+
+    /// Several ranges admit the codes each of them holds, and no other:
+    /// every such ranges of a small code space, code by code.
+    #[test]
+    fn several_ranges_admit_the_codes_they_hold() {
+        let mut seen = 0;
+        for bits in 1u32..1 << 12 {
+            let Some(codes) = ranges_of(bits) else {
+                continue;
+            };
+            seen += 1;
+            for code in 0..=13u64 {
+                assert_eq!(
+                    codes.admits(code),
+                    bits >> code & 1 == 1,
+                    "{codes:?}: {code}"
+                );
+            }
+        }
+        // Every set of the 12 codes but those in one run, and the empty one.
+        assert_eq!(seen, (1 << 12) - 1 - 12 * 13 / 2);
     }
 
     /// The rules hold at the top of the codes, where a count of the
@@ -155,6 +217,12 @@ mod tests {
         assert_eq!(set(&[0, top]).on_bounds(0, top), None);
         assert_eq!(set(&[0, top]).on_bounds(1, top - 1), Some(false));
         assert_eq!(set(&[top]).on_bounds(top, top), Some(true));
+        let ranges = ZoneCodes::Ranges([0, 3, top - 3, top].into_iter().collect());
+        assert_eq!(ranges.on_bounds(top - 1, top), None);
+        assert_eq!(ranges.on_bounds(top - 3, top - 1), Some(true));
+        assert_eq!(ranges.on_bounds(3, top - 4), Some(false));
+        assert_eq!(ranges.on_bounds(top, top), Some(false));
+        assert_eq!(ranges.on_bounds(0, top), None);
     }
 
     /// Crossed bounds, a minimum above the maximum, which no valid zone or
@@ -167,6 +235,9 @@ mod tests {
         assert_eq!(ZoneCodes::Range(0..100).on_bounds(50, 10), None);
         assert_eq!(set(&[3, 5, 9]).on_bounds(9, 3), None);
         assert_eq!(set(&[4]).on_bounds(9, 3), None);
+        let ranges = ZoneCodes::Ranges([0, 100, 200, 300].into_iter().collect());
+        assert_eq!(ranges.on_bounds(50, 10), None);
+        assert_eq!(ranges.on_bounds(150, 120), None);
     }
 
     /// A zone's recorded values settle what its bounds leave open: none
@@ -191,6 +262,10 @@ mod tests {
         assert_eq!(set(&[0, 1, 3, 5, 9]).on_records(&pairs), Some(true));
         assert_eq!(set(&[2, 4]).on_records(&pairs), Some(false));
         assert_eq!(set(&[3, 4]).on_records(&pairs), None);
+        let ranges = |bounds: &[u64]| ZoneCodes::Ranges(bounds.iter().copied().collect());
+        assert_eq!(ranges(&[1, 2, 3, 6]).on_records(&pairs), Some(true));
+        assert_eq!(ranges(&[0, 1, 2, 3]).on_records(&pairs), Some(false));
+        assert_eq!(ranges(&[1, 2, 5, 6]).on_records(&pairs), None);
         assert_eq!(ZoneCodes::One(3).on_records(&pairs), None);
         assert_eq!(ZoneCodes::One(4).on_records(&pairs), Some(false));
         assert_eq!(ZoneCodes::One(5).on_records(&[(5, 8)]), Some(true));

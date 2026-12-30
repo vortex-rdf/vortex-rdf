@@ -3,23 +3,27 @@
 //! holds the term column's flat leaves (one per FSST window), each window's
 //! first and last term, from the bounds the store holds beside the child or
 //! else from the leaves, and the type section map of the child's
-//! descriptor. The value columns stay in the file: no lookup here reads
-//! them. A call reads only the windows its terms are in: over a mapped
+//! descriptor. A call reads only the windows its terms are in: over a mapped
 //! file, a window is its segment sliced out of the map with the FSST array
 //! rebuilt over it, and only the terms asked for are decompressed. Rebuilt
 //! windows, with the search samples their lookups make, are kept in a
 //! byte-bounded, least-recently-used cache
-//! ([`WINDOW_CACHE_BYTES`](cache::WINDOW_CACHE_BYTES) per open file). A
-//! child no window search can address is lifted resident instead
+//! ([`WINDOW_CACHE_BYTES`](cache::WINDOW_CACHE_BYTES) per open file). The
+//! value columns stay in the file too, and are read a leaf at a time
+//! ([`values`]): where a predicate's verdicts need a section's values, and
+//! where a needle with a value is searched by it. A child no window search
+//! can address is lifted resident instead
 //! ([`store::persist::open`](crate::store::persist::open)).
 //!
 //! [`open`] reads the child's shape and window bounds when the handle opens,
 //! [`cache`] keeps the rebuilt windows, [`held`] holds the windows a chunk
-//! decode reads in place, and this module holds the handle and its lookups.
+//! decode reads in place, [`values`] reads the value columns, and this
+//! module holds the handle and its lookups.
 
 mod cache;
 mod held;
 mod open;
+mod values;
 
 #[cfg(test)]
 pub(super) use self::cache::WINDOW_ENTRY_OVERHEAD;
@@ -44,14 +48,15 @@ use crate::session::VORTEX_SESSION;
 use crate::store::schema::TermCode;
 
 use self::cache::WindowCache;
+use self::values::ValueLeaves;
 use super::order::TypeSectionMap;
 use super::predicates::{KindRanges, TermPredicate};
 use super::storage::{ChunkStarts, TermChunk};
 use super::term_dict::{
     Batch, CodeSpace, Needle, PrefixRange, TermDictionary, TextPrefix, check_candidates,
-    check_code, closed_iri_range, decide_iris, iri_prefix_to_decide, kind_verdicts, split_verdicts,
-    tolerant_fallback, underscore_range,
+    check_code, closed_iri_range, split_verdicts, tolerant_fallback, underscore_range,
 };
+use super::verdicts::{FilterRanges, decide, ranges};
 use super::window_search::{
     Bounded, WindowBounds, find_many_inside, group_by_window, search_bounds, search_inside,
 };
@@ -92,6 +97,8 @@ struct Windows {
     /// The rebuilt windows. The lock is held for a lookup or an insert, never
     /// across an `.await`.
     cache: Mutex<WindowCache>,
+    /// The value columns' leaves, and the ones kept decoded.
+    values: ValueLeaves,
     /// Whether a leaf's segment read has had to wait: never over a mapped
     /// file or a buffer, whose reads complete when first polled. Once set, a
     /// chunk decode no longer reads windows in place
@@ -236,17 +243,56 @@ impl FileBackedDict {
         })
     }
 
+    /// The rows of window `w` a needle of `value` may be at among `rows`,
+    /// the rows its bounds left ([`Bounded::Inside`]): those of the terms
+    /// of that value, which the leaf of its section's value column gives
+    /// with no term read ([`Windows::equal_values`]); no row, where the
+    /// needle would stand, when no term has the value. Every row for a
+    /// needle with no value.
+    async fn rows_of_value(
+        &self,
+        w: usize,
+        rows: Range<usize>,
+        value: Option<super::order::TermValue>,
+    ) -> Result<Range<usize>> {
+        let Some(value) = value else {
+            return Ok(rows);
+        };
+        let (start, _) = self.0.extent(w);
+        let ranks = start + rows.start..start + rows.end;
+        let equal = self.0.equal_values(ranks, value).await?;
+        Ok(equal.start - start..equal.end - start)
+    }
+
     /// The search of `needle` among the codes of its part of its section:
     /// its code (`Ok`), or that of the first term above it in the order
-    /// (`Err`).
+    /// (`Err`). The windows' bounds answer what they can; else a needle
+    /// with a value is searched by it among one window's rows
+    /// ([`rows_of_value`](Self::rows_of_value)), and that window's terms
+    /// are read only among the terms of its value.
     async fn search_needle(
         &self,
         needle: &Needle<'_>,
     ) -> Result<std::result::Result<TermCode, TermCode>> {
-        let code_space = self.0.code_space;
-        let ranks = code_space.ranks_of(needle.codes(&self.0.sections));
+        let inner = &*self.0;
+        let code_space = inner.code_space;
+        let ranks = code_space.ranks_of(needle.codes(&inner.sections));
         let order = needle.order();
-        let found = self.search(ranks, |term| order.cmp(term)).await?;
+        let found = match search_bounds(inner, ranks, order) {
+            Bounded::Answered(answer) => answer,
+            Bounded::Inside { w, rows } => {
+                let (start, _) = inner.extent(w);
+                let rows = self.rows_of_value(w, rows, needle.key().value()).await?;
+                if rows.is_empty() {
+                    Err(start + rows.start)
+                } else {
+                    let chunk = inner.window_chunk(w).await?;
+                    search_inside(&mut chunk.cursor(), rows, order)
+                        .map(|row| start + row)
+                        .map_err(|row| start + row)
+                }
+            }
+        };
         Ok(found
             .map(|rank| code_space.code_at(rank))
             .map_err(|rank| code_space.code_at(rank)))
@@ -467,9 +513,12 @@ impl FileBackedDict {
     /// each is bounded to its part of its section, a term at a window's
     /// bounds, between two windows or of a section the dictionary lacks is
     /// answered without a read, and the rest are grouped by window
-    /// ([`group_by_window`]), each window read once (the reads overlapped)
-    /// and searched through one cursor, each search running only past where
-    /// the one before landed ([`find_many_inside`]). Then each miss takes its
+    /// ([`group_by_window`]). In each window a needle with a value is
+    /// narrowed to the rows of the terms of its value
+    /// ([`rows_of_value`](Self::rows_of_value)); a window that leaves any
+    /// lookup a row is read once (the reads overlapped) and searched
+    /// through one cursor, each search running only past where the one
+    /// before landed ([`find_many_inside`]). Then each miss takes its
     /// canonical spelling's lookup, in input order, so the first malformed
     /// miss is the error, as the lookups one at a time report it.
     pub(crate) async fn encode_many(&self, terms: &[&str]) -> Result<Vec<Option<TermCode>>> {
@@ -484,9 +533,20 @@ impl FileBackedDict {
         let hits: Vec<Vec<(usize, TermCode)>> = futures::stream::iter(reads)
             .map(|(w, ats)| async move {
                 let (start, _) = inner.extent(w);
-                let chunk = inner.window_chunk(w).await?;
+                let mut left = Vec::with_capacity(ats.len());
+                for (at, rows) in ats {
+                    let value = batch.needle(at).key().value();
+                    let rows = self.rows_of_value(w, rows, value).await?;
+                    if !rows.is_empty() {
+                        left.push((at, rows));
+                    }
+                }
                 let mut hits = Vec::new();
-                find_many_inside(&mut chunk.cursor(), &ats, needle, |at, local| {
+                if left.is_empty() {
+                    return Ok(hits);
+                }
+                let chunk = inner.window_chunk(w).await?;
+                find_many_inside(&mut chunk.cursor(), &left, needle, |at, local| {
                     hits.push((at, inner.code_space.code_at(start + local)));
                 });
                 Ok::<_, VortexRdfError>(hits)
@@ -542,26 +602,29 @@ impl FileBackedDict {
         &self.0.kinds
     }
 
+    /// `TermDictionary::filter_ranges` over the file: of a value column
+    /// only the leaves where a comparison's code ranges end are read
+    /// ([`values`]), and of the terms only the two windows the bounds of a
+    /// prefix's IRIs are searched in.
+    pub(crate) async fn filter_ranges(&self, predicate: &TermPredicate) -> Result<FilterRanges> {
+        ranges(self, &self.0.sections, predicate).await
+    }
+
     /// `TermDictionary::filter_codes` over the file, under its precondition:
-    /// the candidates their kind does not decide, less the IRIs a `STR()`
-    /// prefix decides by its code range (whose two bounds read a window
-    /// each at most), are read through [`visit_terms`](Self::visit_terms),
-    /// so only the windows holding them are read.
+    /// a candidate its part of its section, a code range of its section's
+    /// value column, the code range of a `STR()` prefix's IRIs (whose two
+    /// bounds read a window each at most) or its own value decides has no
+    /// term read ([`decide`]), the values read a leaf at a time
+    /// ([`values`]). The others are read through
+    /// [`visit_terms`](Self::visit_terms), so only the windows holding them
+    /// are read.
     pub(crate) async fn filter_codes(
         &self,
         predicate: &TermPredicate,
         codes: &[TermCode],
     ) -> Result<(Buffer<TermCode>, Buffer<TermCode>)> {
         check_candidates(codes, self.0.code_space)?;
-        let kinds = self.kind_ranges();
-        let (mut verdicts, mut read_at) = kind_verdicts(predicate, kinds, codes);
-        if let Some(prefix) =
-            iri_prefix_to_decide(predicate, self.bracketed_iris(), kinds, codes, &read_at)
-        {
-            // The prefix holds no `>`, so it names one run of the IRIs.
-            let passing = self.prefix_range(&format!("<{prefix}")).await?;
-            decide_iris(&mut verdicts, &mut read_at, codes, &kinds.iris, &passing);
-        }
+        let (mut verdicts, read_at) = decide(self, &self.0.sections, predicate, codes).await?;
         let read: Vec<TermCode> = read_at.iter().map(|&at| codes[at]).collect();
         let mut scratch = String::new();
         self.visit_terms(&read, |j, spelling| {

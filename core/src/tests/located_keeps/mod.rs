@@ -261,6 +261,66 @@ async fn the_consecutive_set_bench_reads_no_row() {
     }
 }
 
+/// Several ranges on the slot a located run sorts narrow the run to their
+/// span, from the first range's first code to the last one's end, by two
+/// searches, and are tested on its rows; past the rows the general match's
+/// searches cost, two a range at 64 rows of the test each, the run declines
+/// them for that match, which finds each range's rows. Over the hub
+/// benches' store, two ranges of three objects cost 256 rows: on `<hub03>
+/// <link> ? ?`'s run of the quad table, a row an object, a span of 256
+/// objects is tested and one of 257 declined; on `? <link> ? ?`'s run of
+/// `index:posg`, 16 rows an object, a span of 16 objects is tested and one
+/// of 17 declined.
+#[tokio::test]
+async fn several_ranges_narrow_a_sorted_run_to_their_span_or_decline_it() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = other_order::bench_hub_quads();
+    let copy = vec![IndexType::SecondaryByCopy];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, copy).await;
+    for (residency, store) in &stores {
+        let link = code_of(store, "<http://example.org/hubs/link>").await;
+        let hub = code_of(store, "<http://example.org/hubs/hub03>").await;
+        let lo = code_of(store, "<http://example.org/hubs/o1000>").await;
+        let hi = code_of(store, "<http://example.org/hubs/o1300>").await;
+        assert_eq!(hi - lo, 300, "{residency}: the objects' codes");
+        // (the pattern, the rows it holds an object, the widest span tested)
+        let runs = [
+            (CodePattern::new(Some(hub), Some(link), None, None), 1, 256),
+            (CodePattern::new(None, Some(link), None, None), 16, 16),
+        ];
+        for (pattern, rows, widest) in runs {
+            for (span, located) in [(widest, true), (widest + 1, false)] {
+                let what = format!("{residency}: {pattern:?}, a span of {span} objects");
+                let keep = Keep::ranges([lo..lo + 3, lo + span - 3..lo + span]);
+                assert!(matches!(keep, Keep::Ranges(_)), "{what}: {keep:?}");
+                let kept = Probe::from(pattern).keep(QuadColumn::O, keep);
+                assert_located_or_declined(store, &kept, located, &what).await;
+                if !located {
+                    continue;
+                }
+                let rec = Recorder::start();
+                assert_eq!(
+                    probe_rows(store, &kept).await.len() as u64,
+                    6 * rows,
+                    "{what}: rows"
+                );
+                assert_eq!(
+                    rec.count(&Event::LocatedKeepSearched),
+                    1,
+                    "{what}: searched"
+                );
+                assert_eq!(
+                    rec.count(&Event::LocatedKeepTested(span * rows)),
+                    1,
+                    "{what}: the span's rows tested"
+                );
+            }
+        }
+    }
+}
+
 /// A probe binding terms, with keeps, reads the located run its codes
 /// would, each term looked up once a read: its rows and count are the probe
 /// of codes'.
@@ -639,6 +699,47 @@ async fn keeps_the_general_match_looks_up_decline_the_run() {
     }
 }
 
+/// Several ranges of subjects decline a reference run as a set of subjects
+/// does, weighed as the codes the general match searches them by in the
+/// base, two a range: over `p`'s 160 rows in `index:ref-p`, a search forced
+/// to cost 16 rows of the run's test, four ranges cost 128 and decline, and
+/// five cost 160 and are tested. On the copy index's `posg` run, where the
+/// general match passes several ranges of subjects, both are tested.
+#[tokio::test]
+async fn several_subject_ranges_decline_a_reference_run_as_their_searches_cost() {
+    use crate::store::test_hooks::ForcedLookupTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _lookup = ForcedLookupTestRows::set(16);
+    let quads = keep_quads();
+    for (index, declines) in [
+        (IndexType::SecondaryByReference, true),
+        (IndexType::SecondaryByCopy, false),
+    ] {
+        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, vec![index]).await;
+        for (residency, store) in &stores {
+            let all = row_list(store).await;
+            let p = all[all.len() / 2][1];
+            let first = slot_codes(&all, 0)[0];
+            let predicate = CodePattern::new(None, Some(p), None, None);
+            for (ranges, located) in [(4, !declines), (5, true)] {
+                let what = format!("{index:?}, {residency}: {ranges} ranges of subjects");
+                // One range of three subjects, then one of each third subject.
+                let codes = (1..ranges).map(|i| first + 3 * i + 2..first + 3 * i + 3);
+                let keep = Keep::ranges(std::iter::once(first..first + 3).chain(codes));
+                let Keep::Ranges(kept) = &keep else {
+                    panic!("{what}: {keep:?}");
+                };
+                assert_eq!(kept.iter().len(), ranges as usize, "{what}: {keep:?}");
+                let probe = Probe::from(predicate).keep(QuadColumn::S, keep);
+                assert_located_or_declined(store, &probe, located, &what).await;
+            }
+        }
+    }
+}
+
 /// On a copy index's run, whose view the general match serves, a keep
 /// declines only while that match looks it up rather than passing over the
 /// view (`cheaper_than_pass`), which costs more than the run's test. Over
@@ -841,8 +942,8 @@ async fn a_run_past_the_gap_rows_asks_no_decline_question() {
 /// The keeps a probe of `row`'s slots may carry, for the general match to
 /// answer alike: on each slot, bound or free, a range of the row's own
 /// code, one of every code past it, a set of its code alone and one of it
-/// and `other`'s, and the empty set; and two at once, on the first and last
-/// slots.
+/// and `other`'s, the empty set, and several ranges, holding the row's code
+/// and around it; and two at once, on the first and last slots.
 fn keep_cases(
     row: [TermCode; 4],
     other: [TermCode; 4],
@@ -857,6 +958,8 @@ fn keep_cases(
             Keep::set([code]),
             Keep::set([code, other[slot]]),
             Keep::set([]),
+            Keep::ranges([code..code + 3, code + 5..past]),
+            Keep::ranges([0..code, code + 1..code + 4]),
         ] {
             cases.push(vec![(column, keep)]);
         }

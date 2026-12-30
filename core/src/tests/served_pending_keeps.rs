@@ -140,13 +140,14 @@ fn objects_of(rows: &[[TermCode; 4]]) -> Vec<TermCode> {
 
 /// The keeps of `run`'s `rows` (in the index's order) that only a pass
 /// answers, each beside its name. A run of `p0` is sorted by object first: a
-/// subject range is passed on it, and on the whole run graphs, kept once or
-/// twice (two keeps waiting on one column), and graphs, a range and 400
-/// subjects together (three passes). A run of one object is sorted by
-/// subject, which a range is searched on: graphs are passed on it while its
-/// graph is free, kept once or twice, and one predicate where `index:ospg`
-/// serves it. 400 subjects are passed on every run: more than a lookup of a
-/// run's rows costs less than the pass for (400 × 128 > RUN + 8,192).
+/// subject range is passed on it, as several are, and on the whole run
+/// graphs, kept once or twice (two keeps waiting on one column), and graphs,
+/// a range and 400 subjects together (three passes). A run of one object is
+/// sorted by subject, which a range is searched on: graphs are passed on it
+/// while its graph is free, kept once or twice, and one predicate where
+/// `index:ospg` serves it. 400 subjects are passed on every run: more than a
+/// lookup of a run's rows costs less than the pass for (400 × 128 > RUN +
+/// 8,192).
 fn pass_cases(run: Run, rows: &[[TermCode; 4]]) -> Vec<(&'static str, Vec<(QuadColumn, Keep)>)> {
     let subjects = subject_codes(rows);
     let range = (
@@ -166,17 +167,27 @@ fn pass_cases(run: Run, rows: &[[TermCode; 4]]) -> Vec<(&'static str, Vec<(QuadC
     let graphs = (QuadColumn::G, Keep::set([rows[0][3], rows[1][3]]));
     let other_graphs = (QuadColumn::G, Keep::set([rows[1][3], rows[2][3]]));
     let predicate = (QuadColumn::P, Keep::set([rows[1][1]]));
+    let at = |eighths: usize| subjects[subjects.len() * eighths / 8];
+    let ranges = Keep::ranges([at(1)..at(2), at(4)..at(5)]);
+    assert!(matches!(ranges, Keep::Ranges(_)), "{ranges:?}");
+    let ranges = (QuadColumn::S, ranges);
     match run {
         Run::Whole => vec![
             ("two graphs", vec![graphs.clone()]),
             ("two graph keeps", vec![graphs.clone(), other_graphs]),
             ("a subject range", vec![range.clone()]),
+            ("several subject ranges", vec![ranges.clone()]),
             ("400 subjects", vec![many.clone()]),
             ("two passes", vec![graphs.clone(), range.clone()]),
+            (
+                "two passes, of several ranges",
+                vec![graphs.clone(), ranges],
+            ),
             ("three passes", vec![graphs, range, many]),
         ],
         Run::InG1 => vec![
             ("a subject range", vec![range.clone()]),
+            ("several subject ranges", vec![ranges]),
             ("400 subjects", vec![many.clone()]),
             ("two passes", vec![range, many]),
         ],
@@ -1070,8 +1081,10 @@ impl Cut {
 
     /// The keeps of a view so cut, of `rows` its rows, each beside its
     /// name: on a cut view [`pass_cases`]; on an uncut one an object set
-    /// (the runs a search finds) under a subject range waiting, and an
-    /// object set searched behind one waiting and before another.
+    /// (the runs a search finds) under a subject range waiting, an
+    /// object set searched behind one waiting and before another, and
+    /// several object ranges (the runs their searches find) under one
+    /// waiting.
     fn cases(
         self,
         run: Run,
@@ -1094,6 +1107,11 @@ impl Cut {
         let at = |eighths: usize| subjects[subjects.len() * eighths / 8];
         let range = (QuadColumn::S, Keep::range(at(1)..at(5)));
         let wider = (QuadColumn::S, Keep::range(at(0)..at(7)));
+        let object_ranges = Keep::ranges([objects[0]..objects[2] + 1, objects[5]..objects[6] + 1]);
+        assert!(
+            matches!(object_ranges, Keep::Ranges(_)),
+            "{object_ranges:?}"
+        );
         vec![
             (
                 "an object set, a subject range",
@@ -1101,7 +1119,11 @@ impl Cut {
             ),
             (
                 "a subject range, an object set, a subject range",
-                vec![wider, some_objects, range],
+                vec![wider, some_objects, range.clone()],
+            ),
+            (
+                "several object ranges, a subject range",
+                vec![(QuadColumn::O, object_ranges), range],
             ),
         ]
     }

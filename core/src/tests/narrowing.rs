@@ -14,7 +14,10 @@ fn probed_rows(rec: &Recorder) -> usize {
 }
 
 /// The keeps every column is exercised with: a namespace range, sparse and
-/// dense sets, a singleton, an all-admitting range and an empty set.
+/// dense sets, a singleton, an all-admitting range, an empty set, and
+/// several ranges at once: two stretches of the namespace, its first codes
+/// beside every code past it, and the dictionary's first codes beside every
+/// code from the namespace's middle on.
 async fn keeps_for(store: &VortexRdfStore, column: QuadColumn) -> Vec<Keep> {
     let dict = store.dict_reader().unwrap();
     let (lo, hi) = match column {
@@ -36,6 +39,9 @@ async fn keeps_for(store: &VortexRdfStore, column: QuadColumn) -> Vec<Keep> {
         Keep::range(0..TermCode::MAX),
         Keep::set([]),
         Keep::range(hi..hi),
+        Keep::ranges([lo..lo + (hi - lo) / 4, mid..mid + (hi - lo) / 4]),
+        Keep::ranges([lo..lo + 3, hi..TermCode::MAX]),
+        Keep::ranges([0..3, mid..TermCode::MAX]),
     ]
 }
 
@@ -267,7 +273,9 @@ async fn assert_windows_match_slicing(store: &VortexRdfStore, tag: &str) {
 /// the run, and its last row, which ends the search) are answered by binary
 /// search inside the run, reading the column there rather than searching its
 /// encoding whole; a set of 16 codes (96 steps) takes the pass over the run.
-/// Every keep equals brute force.
+/// Several ranges are searched at their two ends each, priced as two codes
+/// a range: up to seven ranges searched, eight passed. Every keep equals
+/// brute force.
 async fn assert_sorted_run_keeps_engage(indexes: Indexes, tag: &str) {
     let quads: Vec<Quad> = (0..256)
         .map(|i| {
@@ -291,12 +299,21 @@ async fn assert_sorted_run_keeps_engage(indexes: Indexes, tag: &str) {
         p.push(dict.encode(&term).await.unwrap().unwrap());
     }
     let every_other = |n| p.iter().copied().step_by(2).take(n);
+    assert!(
+        p.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "{tag}: the predicates' codes follow one another"
+    );
+    // Ranges of three codes, a code between any two.
+    let ranges = |n: usize| Keep::ranges((0..n).map(|i| p[4 * i]..p[4 * i] + 3));
     for (keep, searched) in [
         (Keep::range(p[2]..p[5]), true),
         (Keep::set([p[4]]), true),
         (Keep::set([p[31]]), true),
         (Keep::set(every_other(15)), true),
         (Keep::set(every_other(16)), false),
+        (Keep::ranges([p[2]..p[5], p[8]..p[12]]), true),
+        (ranges(7), true),
+        (ranges(8), false),
     ] {
         let rec = Recorder::start();
         let narrowed = run.keep(QuadColumn::P, &keep).await.unwrap();

@@ -37,6 +37,7 @@ pub(crate) mod spilled;
 pub(crate) mod storage;
 pub(crate) mod term_dict;
 pub(crate) mod values;
+mod verdicts;
 mod window_search;
 pub(crate) mod windows;
 
@@ -60,3 +61,4 @@ pub use self::predicates::{
 };
 pub use self::sharing::distinct_codes;
 pub(crate) use self::term_dict::TermDictionary;
+pub use self::verdicts::FilterRanges;
