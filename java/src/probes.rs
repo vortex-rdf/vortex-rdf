@@ -17,6 +17,7 @@ use jni::sys::jlong;
 use jni::{Env, EnvUnowned};
 use vortex_rdf_core::{Keep, Probe, QuadColumn, Slot};
 
+use crate::convert::nullable;
 use crate::exceptions::{call, call_without_env};
 use crate::{Failure, code};
 
@@ -86,10 +87,7 @@ pub(crate) fn java_terms(
     let mut spellings = Vec::with_capacity(terms.len(env)?);
     for i in 0..spellings.capacity() {
         let term = terms.get_element(env, i)?;
-        spellings.push(match term.is_null() {
-            true => None,
-            false => Some(term.try_to_string(env)?),
-        });
+        spellings.push(nullable(env, &term)?);
         env.delete_local_ref(term);
     }
     Ok(spellings)

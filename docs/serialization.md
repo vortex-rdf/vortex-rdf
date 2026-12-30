@@ -64,11 +64,12 @@ A builder hands these back in one of two shapes
 | Python | `serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])` ([`serialize_rdf`](../python/src/serialize.rs#L33)) | out-of-core | file |
 | Python | `VortexRdfStore(path, in_memory=True)` | — (calls `from_file_in_memory`) | in-memory store |
 | Python | `store.to_bytes()` / `VortexRdfStore.from_bytes(data)` | — | bytes |
+| Java | `VortexRdfStore.serializeRdf(input, output, indexes)`, or `serializeRdf(input, output, format, layout, indexes, cancel)` ([`serialize_rdf`](../java/src/serialize.rs#L26)) | out-of-core | file |
 | JavaScript | `VortexRdfStore.fromQuads(quads \| Stream<Quad>, {layout, indexes})`, `fromString(text, format, options)` ([`fromString`](../js/src/store.rs#L167-L168)), `serializeRdf(text, format, options)` ([`serializeRdf`](../js/src/lib.rs#L39-L40)) | in memory (the only pipeline compiled to wasm) | in-memory store / bytes |
 | JavaScript | `store.toBytes()` / `VortexRdfStore.fromBytes(bytes)`; `deserializeRdf(bytes, format)` ([`deserializeRdf`](../js/src/lib.rs#L53-L54)) writes RDF text back | — | bytes |
 
 Every surface defaults to the `dictionary` layout (the CLI's `--layout`,
-Python's `layout=`, and the JavaScript `BuildOptions`
+Python's `layout=`, Java's short `serializeRdf`, and the JavaScript `BuildOptions`
 ([`options.rs`](../js/src/options.rs#L21 "LayoutStrategy::Dictionary"))) and spells layouts and indexes with
 the same kebab-case names, which `LayoutStrategy`/`IndexType` parse and print.
 
@@ -140,7 +141,7 @@ is a property of the target
 
 | Target | Builder | Holds |
 |---|---|---|
-| Anywhere with a filesystem (Rust, CLI, Python) | `SortedStreamBuilder` — external merge sort | its memory budget, 1 GiB by default ([§6.1](#61-the-memory-budget)): a batch of the distinct terms and its buffers, the quads spilled as runs of term ids on disk, and past one batch the terms too |
+| Anywhere with a filesystem (Rust, CLI, Python, Java) | `SortedStreamBuilder` — external merge sort | its memory budget, 1 GiB by default ([§6.1](#61-the-memory-budget)): a batch of the distinct terms and its buffers, the quads spilled as runs of term ids on disk, and past one batch the terms too |
 | `wasm32-unknown-unknown` (JavaScript) | `SortedInMemoryBuilder` — one in-memory sort; the only builder compiled there | the whole dataset |
 
 The order is what the read side is written against: the `s` column carries the
@@ -519,10 +520,10 @@ wait for it. The parent directory is resolved in
 this order ([`TempRunsGuard::create`](../core/src/store/builders/spill.rs#L116)):
 the `VORTEX_RDF_SPILL_DIR` environment variable, a caller-supplied base (a
 serialization to a file,
-[`quads_stream_to_vortex_file`](../core/src/io/write/file.rs#L100) and so the CLI
-and Python's `serialize_rdf`, passes the directory of its temp file: beside
-the file it writes or replaces, links followed, on the volume that takes the
-store), then the OS temp dir (a build with no output
+[`quads_stream_to_vortex_file`](../core/src/io/write/file.rs#L100) and so the CLI,
+Python's `serialize_rdf` and Java's `serializeRdf`, passes the directory of its
+temp file: beside the file it writes or replaces, links followed, on the volume
+that takes the store), then the OS temp dir (a build with no output
 path, or one writing into a character device or a pipe). A spill write that
 fails reports the directory it failed in and suggests setting
 `VORTEX_RDF_SPILL_DIR` to a directory with more room (the volume or a quota is
@@ -542,8 +543,8 @@ not a byte count (`1.5G`, `1GiB`, an empty string, a count past `u64::MAX`)
 is an `InvalidInput` error naming the variable and the accepted form, never a
 silent default, and so is a budget below the build's minimum, which the
 error names. Both are reported before any input is read. The budget is per
-build: two builds running at once, two threads of one Python process or two
-CLI processes, take a budget each.
+build: two builds running at once, two threads of one Python or Java process
+or two CLI processes, take a budget each.
 
 The build splits it ([`MemoryPlan`](../core/src/store/builders/budget.rs#L172))
 into a *reserve* for what does not grow with its distinct terms, and the
@@ -621,6 +622,11 @@ What the budget does not hold:
   That is a few kilobytes for most datasets, and about 110 MB for a million
   predicates, as a container of a million members spells (`rdf:_1`,
   `rdf:_2`, …).
+- **A JSON-LD document that is one object.** Its `@context` may come last, so
+  the parser holds all of it before it gives the first quad: a build of
+  500,000 BSBM quads, an 82 MB document, peaks at 440 MiB, where the same
+  quads as N-Triples take 150. A document that is an array of nodes, as
+  `vortex-rdf-cli deserialize` writes it, is parsed a node at a time.
 - **The process and its allocator.** The budget bounds what the build
   allocates, not the process's resident memory: the process's code and
   runtime are outside it, and an allocator keeps freed memory a while before
@@ -1065,4 +1071,4 @@ the segment target) are constants, tabulated in [file-format.md §11](file-forma
 | In-memory adoption, compressed-resident form | [`core/src/store/construct.rs`](../core/src/store/construct.rs), [`resident.rs`](../core/src/store/resident.rs), [`probes.rs`](../core/src/store/probes.rs) |
 | Serialization of a store's parts | [`core/src/store/persist/serialize.rs`](../core/src/store/persist/serialize.rs) |
 | Export to RDF text | [`core/src/store/persist/export.rs`](../core/src/store/persist/export.rs) |
-| Bindings | [`cli/src/main.rs`](../cli/src/main.rs), [`python/src/serialize.rs`](../python/src/serialize.rs), [`js/src/store.rs`](../js/src/store.rs), [`js/src/ingest.rs`](../js/src/ingest.rs), [`js/src/options.rs`](../js/src/options.rs) |
+| Bindings | [`cli/src/main.rs`](../cli/src/main.rs), [`python/src/serialize.rs`](../python/src/serialize.rs), [`java/src/serialize.rs`](../java/src/serialize.rs), [`js/src/store.rs`](../js/src/store.rs), [`js/src/ingest.rs`](../js/src/ingest.rs), [`js/src/options.rs`](../js/src/options.rs) |

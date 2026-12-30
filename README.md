@@ -142,10 +142,12 @@ for await (const quad of store.match(null, 'http://ex/p', null, null)) {
 **Java** (`io.github.vortex-rdf:vortex-rdf` on Maven Central from 0.14.0; see [java/README.md](java/README.md#install)):
 
 ```java
-import java.nio.file.Paths;
+import java.nio.file.Path;
+import java.util.List;
 import org.vortexrdf.VortexRdfStore;
 
-try (VortexRdfStore store = VortexRdfStore.open(Paths.get("data.vortex"))) {   // memory-mapped, layout auto-detected
+VortexRdfStore.serializeRdf(Path.of("data.nt"), Path.of("data.vortex"), List.of());   // RDF file -> .vortex file
+try (VortexRdfStore store = VortexRdfStore.open(Path.of("data.vortex"))) {   // memory-mapped, layout auto-detected
     store.size();                                                         // number of quads
     store.count(null, "<http://xmlns.com/foaf/0.1/name>", null, null);    // match count, no terms materialized
     for (String[] quad : store.quads(null, "<http://xmlns.com/foaf/0.1/name>", null, null)) {

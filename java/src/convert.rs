@@ -76,6 +76,14 @@ pub(crate) fn java_codes(
         .collect())
 }
 
+/// The text of a Java string, `None` for a `null`.
+pub(crate) fn nullable(env: &Env<'_>, string: &JString<'_>) -> Result<Option<String>, Failure> {
+    Ok(match string.is_null() {
+        true => None,
+        false => Some(string.try_to_string(env)?),
+    })
+}
+
 /// A `String[]` of `strings`, a `null` element for a `None`.
 pub(crate) fn java_strings<'local, 'a>(
     env: &mut Env<'local>,

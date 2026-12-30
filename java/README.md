@@ -1,9 +1,9 @@
 # Vortex-RDF for Java
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.vortex-rdf/vortex-rdf.svg)](https://central.sonatype.com/artifact/io.github.vortex-rdf/vortex-rdf)
 
-Java bindings for [Vortex-RDF](https://github.com/vortex-rdf/vortex-rdf), a columnar RDF store format built on Vortex. A store is opened memory-mapped from a `.vortex` file and queried in place, without loading the dataset into memory. The bindings are read-only: build `.vortex` files with the [CLI](../README.md) (`vortex-rdf-cli serialize`) or the Python and JavaScript bindings, then open and query them from Java.
+Java bindings for [Vortex-RDF](https://github.com/vortex-rdf/vortex-rdf), a columnar RDF store format built on Vortex. `serializeRdf` writes an RDF file as a `.vortex` store file; a store is opened memory-mapped from its file and queried in place, without loading the dataset into memory. An open store is read-only: to change a dataset, write its file anew. The files are those of the [CLI](../README.md) (`vortex-rdf-cli`) and of the Python and JavaScript bindings, which open what Java writes and the other way round.
 
-They are a thin layer over the Rust core, for any JVM program that wants to query a store: a JNI library (`libvortex_rdf_jni`, this crate) and the small `org.vortexrdf` API on top of it. They are not tied to a query engine; `vortex-qendpoint`, a separate repository, is one integration built on them: it serves a store through qEndpoint (RDF4J) in place of an HDT file.
+The bindings are a thin layer over the Rust core, for any JVM program that wants to query a store: a JNI library (`libvortex_rdf_jni`, this crate) and the small `org.vortexrdf` API on top of it. They are not tied to a query engine; `vortex-qendpoint`, a separate repository, is one integration built on them: it serves a store through qEndpoint (RDF4J) in place of an HDT file.
 
 Requires Java 17 or later. The API is `org.vortexrdf.VortexRdfStore`, read by `Probe`s, with `TermDictionary` for term codes and `QuadIterator` and `CodeChunks` for streaming a match; every class is documented in its Javadoc.
 
@@ -51,10 +51,12 @@ On Java 24 and later, loading a native library is a restricted operation. Add `-
 ## Quick start
 
 ```java
-import java.nio.file.Paths;
+import java.nio.file.Path;
+import java.util.List;
 import org.vortexrdf.VortexRdfStore;
 
-try (VortexRdfStore store = VortexRdfStore.open(Paths.get("data.vortex"))) {   // memory-mapped, layout auto-detected
+VortexRdfStore.serializeRdf(Path.of("data.nt"), Path.of("data.vortex"), List.of());   // RDF file -> .vortex file
+try (VortexRdfStore store = VortexRdfStore.open(Path.of("data.vortex"))) {   // memory-mapped, layout auto-detected
     store.size();                                                         // number of quads
     store.count(null, "<http://xmlns.com/foaf/0.1/name>", null, null);    // match count, no terms materialized
     for (String[] quad : store.quads(null, "<http://xmlns.com/foaf/0.1/name>", null, null)) {
@@ -62,6 +64,21 @@ try (VortexRdfStore store = VortexRdfStore.open(Paths.get("data.vortex"))) {   /
     }
 }
 ```
+
+## Writing a store
+
+```java
+VortexRdfStore.serializeRdf(input, output, indexes);                          // the extension's format, the dictionary layout
+VortexRdfStore.serializeRdf(input, output, format, layout, indexes, cancel);  // a null format is the extension's, a null cancel none
+```
+
+`serializeRdf` reads the RDF file `input` and writes it as the store file `output`: the file the CLI and Python's `serialize_rdf` write of the same input and options, byte for byte, unless the input leaves blank nodes unnamed (Turtle's `[]`), which every parse labels anew. The file is written beside `output` and renamed into place once it is whole, so a build that fails or is cancelled leaves no partial file and a store already there as it was. A store file the process cannot write (a read-only file) is never replaced: the call raises `UncheckedIOException`. On Linux and macOS rebuilding a path that an open store has mapped is safe: the open store keeps reading the file it mapped. On Windows the rename is refused while a store has the file mapped, so the rebuild raises `UncheckedIOException` until that store is closed.
+
+- **`format`**: `"ntriples"`, `"nquads"`, `"turtle"`, `"trig"`, `"n3"`, `"rdfxml"` or `"jsonld"`, or a short alias (`nt`, `nq`, `ttl`, `rdf`, `xml`); detected from the input's extension when `null`.
+- **`layout`**: `"dictionary"`, the default and the fastest to query, with the [term codes](#term-codes-low-level) and what builds on them; `"default"`, all four terms as N-Triples strings; or `"typed-object"`, the object split into kind, value, datatype and language columns.
+- **`indexes`**: secondary access paths, each costing extra space. `"secondary-by-reference"` adds sorted predicate and object columns with row-id back-references, so a pattern binding only a predicate or an object is located by binary search instead of a scan. `"secondary-by-copy"` adds two complete copies of the quads, sorted by `(p, o, s, g)` and `(o, s, p, g)`, which give predicate- and object-bound patterns the sorted access path subjects have.
+
+A build holds its memory outside the Java heap (`-Xmx` does not bound it), within a budget of 1 GiB, or of what the environment variable `VORTEX_RDF_BUILD_MEMORY` sets (`512M`, say); builds running at once each take a budget of their own. A JSON-LD document that is one object, rather than an array of nodes, comes on top of it: the parser holds all of it first, several times the file's size. What does not fit the budget is sorted on disk, in a hidden directory beside `output`, or inside the directory `VORTEX_RDF_SPILL_DIR` names. That directory is removed when the build ends, however it ends; only a JVM that ends in the middle of a build leaves it behind, and the unfinished file beside `output`. [docs/serialization.md §6.1](../docs/serialization.md#61-the-memory-budget) gives the least budget each layout and index set builds under.
 
 ## Reading quads
 
@@ -77,11 +94,11 @@ store.iterateQuads(s, p, o, g);      // QuadIterator: the same rows, read a chun
 
 They work on every layout, with identical results. `quads` is served from the term-code columns where the store has them and from the matched quads otherwise. Each row is its own `String[4]`, which the caller may change; terms cross from the native library in chunks of up to 65,536 rows, and the rows of a chunk that hold the same term share one `String`.
 
-Failures are unchecked and typed by their cause:
+Failures, `serializeRdf`'s among them, are unchecked and typed by their cause:
 
-- A malformed argument raises `IllegalArgumentException`: a malformed term among them, whose message names its position (`pattern subject: …`). A term with an unpaired surrogate, which UTF-8 cannot spell, is in no store: it matches nothing, and `encode` answers `ABSENT` for it.
-- A file that cannot be opened or read raises `UncheckedIOException`, its cause the `IOException`.
-- A call the store cannot serve, such as a term code or a keep on a store without a term dictionary, raises `VortexException`, as does a file that is not a valid store.
+- A malformed argument raises `IllegalArgumentException`: an unknown format, layout or index name, a memory budget that is no size or too small for the build, or a malformed term, whose message names its position (`pattern subject: …`). A term with an unpaired surrogate, which UTF-8 cannot spell, is in no store: it matches nothing, and `encode` answers `ABSENT` for it.
+- A file that cannot be opened, read or written raises `UncheckedIOException`, its cause the `IOException`.
+- A call the store cannot serve, such as a term code or a keep on a store without a term dictionary, raises `VortexException`, as do a file that is not a valid store and an RDF file that does not parse.
 
 ## Probes
 
@@ -203,7 +220,7 @@ The probe is checked and matched when `iterateQuads` is called, so a malformed t
 
 Both read a match in the order `quads` and `matchCodes` return it: base row order, `(s, p, o, g)` (of the codes in a `dictionary` store, of the spellings in the others), except on a pattern a `secondary-by-copy` index serves, read in that index's order (a predicate's rows by object, then subject), but where a set of subjects kept of such a pattern is located in the base (a few subjects of a pattern that index sorts by object first), read in base order. The order is the same on every call of a probe, and its window applies to it.
 
-## Cancelling reads
+## Cancelling reads and builds
 
 ```java
 import org.vortexrdf.CancelToken;
@@ -218,9 +235,11 @@ cancel.cancel();                                         // from any thread: the
 
 `count`, `countMany`, `matchCodes`, `iterateQuads`, `matchCodeChunks` and `viewStatistics` take a `CancelToken`, one token serving any number of reads, of any stores, on any threads. Once it is cancelled, a read waiting for data stops there (on file, at the next split boundary or block of 65,536 rows) and throws `java.util.concurrent.CancellationException`, a `countMany` dropping every probe in flight; an iterator throws so at its next chunk and then answers no more rows; and a read given the token later throws before it reads. A result already complete is returned. Without a token, or with `null`, a read is not raced, and it runs on the calling thread, except `countMany`'s probes, which always run as tasks of their own.
 
+The longer `serializeRdf` takes a token too. A cancel stops the build at the next quad while it reads its input, and at the next wait while it writes the store; a sort, which takes a second or two for a few million quads, and the parse of a JSON-LD document that is one object are finished first. The call then throws `CancellationException`, with nothing of the build left behind and a store already at `output` as it was.
+
 ## Threads, memory and lifetime
 
-A store is safe to query from any number of threads. `close()` waits for the calls in progress, and later calls raise `IllegalStateException`. A file store is memory-mapped: what stays in RAM is the operating system's page cache plus a few MiB of rebuilt dictionary windows, and the file must not be modified while open (replace it by renaming a new file over it). `VortexRdfStore.open(path, true)` loads the whole store instead. Besides its result, a read holds one chunk of terms in transit: at most 16 MiB of them, or one row when that row's terms are larger.
+A store is safe to query from any number of threads. `close()` waits for the calls in progress, and later calls raise `IllegalStateException`. A file store is memory-mapped: what stays in RAM is the operating system's page cache plus a few MiB of rebuilt dictionary windows, and the file must not be modified while open (replace it by renaming a new file over it, as `serializeRdf` does). `VortexRdfStore.open(path, true)` loads the whole store instead. Besides its result, a read holds one chunk of terms in transit: at most 16 MiB of them, or one row when that row's terms are larger.
 
 An iterator (`QuadIterator` or `CodeChunks`) holds a native stream of its match until it ends: drain it or close it, best with try-with-resources. An open iterator holds one chunk of the match, at most `batchRows` rows, besides the rows it has handed out. Closing the store ends its iterators: one that has not ended then raises `IllegalStateException`, and one that has ended answers no more rows. An iterator left unreachable without being closed is freed by a cleaner, when the garbage collector finds it. An iterator is not thread-safe; give each thread its own.
 
@@ -228,7 +247,7 @@ On Linux with glibc, the buffers a large read frees go back to the kernel and th
 
 ## Development
 
-The Rust side (`src/engine.rs` and the modules beside it, the logic, and `src/lib.rs`, the JNI glue) is tested by `tests/engine.rs`, `tests/payload.rs` and `tests/streams.rs` against a scan of the quads it was built from, for every pattern shape, layout and index set, by terms and by codes. The JUnit suite checks the same through the real library; it reads stores and oracle files that the crate's `fixtures` example writes:
+The Rust side (`src/engine.rs` and the modules beside it, the logic, and `src/lib.rs`, the JNI glue) is tested by `tests/engine.rs`, `tests/payload.rs` and `tests/streams.rs` against a scan of the quads it was built from, for every pattern shape, layout and index set, by terms and by codes, and by `tests/serialize.rs`, which compares the files `serializeRdf` writes with core's, byte for byte. The JUnit suite checks the same through the real library; it reads the RDF file, stores and oracle files that the crate's `fixtures` example writes:
 
 ```bash
 cargo build -p vortex-rdf-java

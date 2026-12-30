@@ -44,10 +44,11 @@ pub enum VortexRdfError {
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 
-    /// A read its cancel token stopped before it completed (the `blocking`
-    /// feature's `Token`, which the Python and Java bindings race their
-    /// reads with): the work it had in flight is dropped. Also a read whose
-    /// task the runtime aborted before it completed.
+    /// A read or a build its cancel token stopped before it completed (the
+    /// `blocking` feature's `Token`, which the Python and Java bindings race
+    /// their reads with, and Java its builds): the work it had in flight is
+    /// dropped. Also a read whose task the runtime aborted before it
+    /// completed.
     #[error("cancelled")]
     Cancelled,
 }

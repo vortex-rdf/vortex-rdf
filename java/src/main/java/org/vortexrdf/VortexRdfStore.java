@@ -23,7 +23,7 @@ import java.util.function.LongUnaryOperator;
  * {@code .vortex} file and queried in place by {@link Probe}s: patterns whose positions are free, bound to
  * <b>terms</b> (N-Triples spellings), for every layout, or bound to <b>term codes</b> (the store's own integers), for a
  * store with a term dictionary; each with what to keep of its match. Each read also takes a plain pattern of four terms
- * or four codes.
+ * or four codes. {@link #serializeRdf} writes that file from an RDF file.
  *
  * <p>A pattern has four positions, {@code (s, p, o, g)}; a {@code null} term is a free position. Terms are N-Triples
  * spellings ({@code <iri>}, {@code _:b0}, {@code "lit"@en}, {@code "3"^^<http://www.w3.org/2001/XMLSchema#integer>});
@@ -36,9 +36,10 @@ import java.util.function.LongUnaryOperator;
  *
  * <p>Failures are unchecked and typed by their cause: a malformed argument, a malformed term included (its message
  * names the position, as {@code pattern subject: ...}), raises {@link IllegalArgumentException}; a file that cannot be
- * opened or read raises {@link java.io.UncheckedIOException}; a call the store cannot serve, such as a code or a keep on
- * a store without a term dictionary, and any other failure of the native library raise {@link VortexException}. A read
- * given a {@link CancelToken} throws {@link java.util.concurrent.CancellationException} once the token is cancelled.
+ * opened, read or written raises {@link java.io.UncheckedIOException}; a call the store cannot serve, such as a code or
+ * a keep on a store without a term dictionary, and any other failure of the native library raise
+ * {@link VortexException}. A call given a {@link CancelToken} throws
+ * {@link java.util.concurrent.CancellationException} once the token is cancelled.
  *
  * <p>Thread safe: any number of threads may query one store. {@link #close()} waits for the calls in progress and
  * later calls raise {@link IllegalStateException}. The native library is located as described in {@code Native}.
@@ -92,6 +93,65 @@ public final class VortexRdfStore implements AutoCloseable {
 	public static VortexRdfStore open(Path file, boolean inMemory) {
 		Objects.requireNonNull(file, "file");
 		return new VortexRdfStore(Native.open(file.toAbsolutePath().toString(), inMemory));
+	}
+
+	/**
+	 * Writes an RDF file as a {@code .vortex} file, which {@link #open(Path)} opens: of the {@code dictionary} layout,
+	 * its input read in the format the file's extension names. It is
+	 * {@link #serializeRdf(Path, Path, String, String, List, CancelToken)} with no format given and no cancel token,
+	 * and fails as that does.
+	 *
+	 * @param input the RDF file
+	 * @param output the {@code .vortex} file to write
+	 * @param indexes the secondary indexes to write, any of {@code "secondary-by-copy"} and
+	 *            {@code "secondary-by-reference"}; none null
+	 */
+	public static void serializeRdf(Path input, Path output, List<String> indexes) {
+		serializeRdf(input, output, null, "dictionary", indexes, null);
+	}
+
+	/**
+	 * Writes an RDF file as a {@code .vortex} file, which {@link #open(Path)} opens. The file is the one the command line
+	 * and the Python bindings write of the same input and options, but for the labels of blank nodes the input leaves
+	 * unnamed, which every parse draws anew.
+	 *
+	 * <p>The store is written beside {@code output} and renamed into place once it is whole, so a build that fails or is
+	 * cancelled leaves no partial file, and a store already there as it was. The build runs on the calling thread and
+	 * holds its memory outside the Java heap, within a budget of 1 GiB or what the environment variable
+	 * {@code VORTEX_RDF_BUILD_MEMORY} sets; what does not fit is sorted on disk, beside {@code output} or in the
+	 * directory {@code VORTEX_RDF_SPILL_DIR} names. A JSON-LD document that is one object, rather than an array of
+	 * nodes, comes on top of the budget: the parser holds all of it before it gives the first quad.
+	 *
+	 * <p>A cancel stops the build at the next quad while it reads its input, and at the next wait while it writes the
+	 * store. Between the two it sorts what it read, and stops once that is done.
+	 *
+	 * @param input the RDF file
+	 * @param output the {@code .vortex} file to write
+	 * @param format the input's format, one of {@code "ntriples"}, {@code "nquads"}, {@code "turtle"}, {@code "trig"},
+	 *            {@code "n3"}, {@code "rdfxml"} and {@code "jsonld"}, or {@code null} for the one its extension names
+	 * @param layout the column layout, one of {@code "dictionary"}, {@code "default"} and {@code "typed-object"}
+	 * @param indexes the secondary indexes to write, any of {@code "secondary-by-copy"} and
+	 *            {@code "secondary-by-reference"}; none null
+	 * @param cancel the token that stops the build, or {@code null} for none
+	 * @throws IllegalArgumentException if a name is unknown, no format is given and the extension names none, or
+	 *             {@code VORTEX_RDF_BUILD_MEMORY} is no size or too small for the build
+	 * @throws java.io.UncheckedIOException if a file cannot be read or written
+	 * @throws VortexException if the input does not parse
+	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the store is written
+	 */
+	public static void serializeRdf(Path input, Path output, String format, String layout, List<String> indexes,
+			CancelToken cancel) {
+		Objects.requireNonNull(input, "input");
+		Objects.requireNonNull(output, "output");
+		Objects.requireNonNull(layout, "layout");
+		String[] names = List.copyOf(indexes).toArray(new String[0]);
+		long token = CancelToken.handle(cancel);
+		try {
+			Native.serializeRdf(input.toAbsolutePath().toString(), output.toAbsolutePath().toString(), format, layout,
+					names, token);
+		} finally {
+			Reference.reachabilityFence(cancel);
+		}
 	}
 
 	/** {@code call}'s answer for the open store's handle, the store held open until it returns. */
