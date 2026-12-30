@@ -1,17 +1,26 @@
 //! A file-backed dictionary's value columns: a leaf read where a
-//! predicate's verdicts or a valued needle's lookup needs its values, and
-//! no term where they decide.
+//! predicate's verdicts, a valued needle's lookup or a read of values by
+//! code (a list's or a range's) needs its values, and no term where they
+//! decide or are what is asked for.
+
+use vortex_buffer::Buffer;
+use vortex_mask::Mask;
 
 use super::*;
 use crate::common::vocab::XSD;
+use crate::io::read::available_parallelism;
 use crate::observe::{Event, Recorder};
-use crate::store::layouts::dictionary::order::TermKey;
 use crate::store::layouts::dictionary::order::testing::in_order;
+use crate::store::layouts::dictionary::order::{TermKey, ValueColumn};
 use crate::store::layouts::dictionary::predicates::PartVerdict;
 use crate::store::layouts::dictionary::predicates::testing::{all, p, predicates};
+use crate::store::layouts::dictionary::values::ValueBuffer;
+use crate::store::layouts::dictionary::values::by_code::tests::rows_of;
 use crate::store::layouts::dictionary::verdicts::tests::{bracketed_terms, every_kind_of_term};
+use crate::store::persist::native_file::NativeStoreFile;
+use crate::store::test_hooks::CodeBase;
 
-use super::super::values::VALUE_ENTRY_OVERHEAD;
+use super::super::values::{VALUE_CACHE_BYTES, VALUE_ENTRY_OVERHEAD};
 
 fn integer(lexical: &str) -> String {
     format!("\"{lexical}\"^^<{XSD}integer>")
@@ -380,6 +389,13 @@ async fn kept_value_leaves_are_bounded_by_their_budget() {
 /// nulls and values together, across its term windows: a file another
 /// writer could lay out, which this crate does not.
 async fn int_column_in_leaves_of_300(resident: &TermDictionary) -> FileBackedDict {
+    let native = native_int_leaves_of_300(resident).await;
+    FileBackedDict::open(&native).await.unwrap().unwrap()
+}
+
+/// The opened file of [`int_column_in_leaves_of_300`], for a handle of
+/// other budgets.
+async fn native_int_leaves_of_300(resident: &TermDictionary) -> NativeStoreFile {
     use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex_layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
@@ -401,8 +417,7 @@ async fn int_column_in_leaves_of_300(resident: &TermDictionary) -> FileBackedDic
             .with_field_writer("int", Arc::new(cut)),
     );
     let bytes = crate::tests::write_dict_only_store_as(resident, write).await;
-    let native = crate::tests::open_native_bytes(bytes);
-    FileBackedDict::open(&native).await.unwrap().unwrap()
+    crate::tests::open_native_bytes(bytes)
 }
 
 /// A value column cut in other leaves than this crate cuts it is read
@@ -449,4 +464,363 @@ async fn a_value_column_cut_in_other_leaves_is_searched_alike() {
     // Every leaf holding an integer was read, each once: the integers'
     // rows, 500 to 10,500, are in the leaves from row 300 to row 10,500.
     assert_eq!(fbd.debug_value_leaves_read(), 34);
+}
+
+/// The values of a list of codes, in any order and repeated, and of a range
+/// of them are the buffers a resident dictionary gives, for every column and
+/// at any code base, with no term decompressed and no term window asked for.
+#[tokio::test]
+async fn values_by_code_are_those_of_the_resident_dictionary() {
+    for base in [0, 1 << 33] {
+        let _base = (base > 0).then(|| CodeBase::set(base));
+        let terms = in_order(every_kind_of_term());
+        let (native, resident) = native_over(&terms, 256).await;
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        let len = terms.len() as TermCode;
+        let every = (0..len).map(|rank| base + rank);
+        let codes: Vec<TermCode> = every.clone().rev().chain(every.step_by(7)).collect();
+        let mut rec = Recorder::start();
+        for column in ValueColumn::ALL {
+            let want = resident.values_of_codes(column, &codes).unwrap();
+            let got = reader(&fbd).values_of_codes(column, &codes).await.unwrap();
+            assert_eq!(got, want, "{column:?}");
+            assert_eq!(
+                format!("{:?}", rows_of(&got)),
+                format!("{:?}", rows_of(&want))
+            );
+            for range in [0..len, len / 3..2 * len / 3] {
+                let range = base + range.start..base + range.end;
+                let want = resident.values_of_range(column, range.clone()).unwrap();
+                let got = reader(&fbd).values_of_range(column, range).await.unwrap();
+                assert_eq!(got, want, "{column:?}");
+                assert_eq!(
+                    format!("{:?}", rows_of(&got)),
+                    format!("{:?}", rows_of(&want))
+                );
+            }
+        }
+        assert_eq!(rec.take_count(&Event::TermDecompressed), 0);
+        assert_eq!(fbd.debug_windows_requested(), 0, "a term window asked for");
+    }
+}
+
+/// A list read reads the leaves that hold its codes' values and no other:
+/// none for codes of no value, for a column the file lacks and for a list
+/// with a code outside the dictionary, and none again for leaves kept.
+#[tokio::test]
+async fn values_of_codes_read_only_the_leaves_holding_them() {
+    let terms = integers_in_windows();
+    let (native, _) = native_over(&terms, 1_000).await;
+    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+    let read = fbd
+        .values_of_codes(ValueColumn::Int, &[0, 499, 10_500, 10_999])
+        .await
+        .unwrap();
+    assert!(read.validity.all_false());
+    assert_eq!(fbd.debug_value_leaves_read(), 0, "codes of no value");
+    // A column the file lacks.
+    let read = fbd
+        .values_of_codes(ValueColumn::Number, &[700])
+        .await
+        .unwrap();
+    assert!(read.validity.all_false());
+    assert!(matches!(
+        fbd.values_of_codes(ValueColumn::Int, &[700, 11_000]).await,
+        Err(VortexRdfError::InvalidInput(_))
+    ));
+    assert_eq!(
+        fbd.debug_value_leaves_read(),
+        0,
+        "checked before a leaf is read"
+    );
+    let codes = [2_100, 499, 700, 2_999, 10_999, 700, 10_499, 0];
+    let read = fbd.values_of_codes(ValueColumn::Int, &codes).await.unwrap();
+    assert_eq!(
+        read.values,
+        ValueBuffer::Int(Buffer::from(vec![
+            4_800i64, 0, 600, 7_497, 0, 600, 29_997, 0
+        ]))
+    );
+    assert_eq!(
+        read.validity,
+        Mask::from_iter([true, false, true, true, false, true, true, false])
+    );
+    assert_eq!(
+        fbd.debug_value_leaves_read(),
+        3,
+        "the leaves of 700, of 2,100 and of 10,499"
+    );
+    fbd.values_of_codes(ValueColumn::Int, &codes).await.unwrap();
+    assert_eq!(fbd.debug_value_leaves_read(), 3, "kept");
+}
+
+/// A list whose codes come back to more leaves than the cache keeps reads
+/// each of them once.
+#[tokio::test]
+async fn a_list_past_the_cache_reads_each_leaf_once() {
+    let terms = integers_in_windows();
+    let (native, resident) = native_over(&terms, 1_000).await;
+    let fbd = FileBackedDict::open_with_budgets(&native, 4 << 20, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    // Ten leaves, each come back to three times.
+    let codes: Vec<TermCode> = (0..30).map(|i| 500 + (i % 10) * 1_000 + i).collect();
+    let got = fbd.values_of_codes(ValueColumn::Int, &codes).await.unwrap();
+    assert_eq!(
+        got,
+        resident.values_of_codes(ValueColumn::Int, &codes).unwrap()
+    );
+    assert_eq!(fbd.debug_value_leaves_read(), 10);
+}
+
+/// The dictionary of 100 integers, 100 of `xsd:int` and one of that type
+/// with no value: 201 terms whose `int` column is one leaf of two sections.
+fn two_sections_in_a_leaf() -> TermDictionary {
+    let int = |lexical: &str| format!("\"{lexical}\"^^<{XSD}int>");
+    let mut terms = vec![int("x")];
+    for i in 0..100 {
+        terms.extend([integer(&i.to_string()), int(&i.to_string())]);
+    }
+    let terms = in_order(terms);
+    let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+    TermDictionary::compress_windowed(plain, 1_000).unwrap()
+}
+
+/// A leaf holding the values of two sections, with a null between them, is
+/// read once and gives both sections' values, by a handle that keeps leaves
+/// and by one that keeps none.
+#[tokio::test]
+async fn a_leaf_of_two_sections_is_read_once() {
+    let resident = two_sections_in_a_leaf();
+    let native = native_int_leaves_of_300(&resident).await;
+    let codes: Vec<TermCode> = (0..201).rev().collect();
+    for budget in [VALUE_CACHE_BYTES, 0] {
+        let fbd = FileBackedDict::open_with_budgets(&native, 4 << 20, budget)
+            .await
+            .unwrap()
+            .unwrap();
+        let got = fbd.values_of_codes(ValueColumn::Int, &codes).await.unwrap();
+        assert_eq!(
+            got,
+            resident.values_of_codes(ValueColumn::Int, &codes).unwrap()
+        );
+        assert_eq!(got.validity.false_count(), 1);
+        assert_eq!(fbd.debug_value_leaves_read(), 1, "budget {budget}");
+    }
+}
+
+/// A range read reads the leaves that hold its codes' values and no other,
+/// each once, and no term; a range that is reversed or leaves the dictionary
+/// is an error found before a leaf is read.
+#[tokio::test]
+async fn values_of_a_range_read_only_its_leaves() {
+    let terms = integers_in_windows();
+    let (native, resident) = native_over(&terms, 1_000).await;
+    // (the range, the leaves that hold its values, its rows with a value)
+    let cases = [
+        (900..3_100, 4, 2_200),
+        (400..600, 1, 100),       // starts among the strings
+        (10_400..11_000, 1, 100), // ends among the IRIs
+        (1_000..2_000, 1, 1_000), // one leaf, whole
+        (0..500, 0, 0),
+        (0..11_000, 11, 10_000),
+        (11_000..11_000, 0, 0),
+    ];
+    for (codes, leaves, valued) in cases {
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        let mut rec = Recorder::start();
+        let got = fbd
+            .values_of_range(ValueColumn::Int, codes.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            resident
+                .values_of_range(ValueColumn::Int, codes.clone())
+                .unwrap(),
+            "{codes:?}"
+        );
+        assert_eq!(got.validity.true_count(), valued, "{codes:?}");
+        assert_eq!(
+            fbd.debug_value_leaves_read(),
+            leaves,
+            "{codes:?}: value leaves read"
+        );
+        assert_eq!(rec.take_count(&Event::TermDecompressed), 0);
+        assert_eq!(fbd.debug_windows_requested(), 0);
+    }
+    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+    let end = terms.len() as TermCode;
+    for codes in [10_000..11_001, 11_001..11_001, end..0] {
+        let read = fbd.values_of_range(ValueColumn::Int, codes.clone()).await;
+        assert!(
+            matches!(read, Err(VortexRdfError::InvalidInput(_))),
+            "{codes:?}: {read:?}"
+        );
+        assert_eq!(fbd.debug_value_leaves_read(), 0, "{codes:?}");
+    }
+}
+
+/// A range's values are the resident dictionary's whatever leaves the
+/// column is cut in, each leaf read once: leaves that hold nulls beside
+/// values, and a leaf of two sections, which a handle that keeps no leaf
+/// asks for once too.
+#[tokio::test]
+async fn a_ranges_values_are_read_from_leaves_cut_anywhere() {
+    let terms = integers_in_windows();
+    let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+    let integers = TermDictionary::compress_windowed(plain, 1_000).unwrap();
+    for (resident, codes, leaves) in [
+        (integers, 0..11_000, 34),
+        (two_sections_in_a_leaf(), 0..201, 1),
+    ] {
+        let fbd = int_column_in_leaves_of_300(&resident).await;
+        let got = fbd
+            .values_of_range(ValueColumn::Int, codes.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            resident.values_of_range(ValueColumn::Int, codes).unwrap()
+        );
+        assert_eq!(fbd.debug_value_leaves_read(), leaves);
+    }
+    // With no leaf kept, a second ask for the leaf is a second read.
+    let resident = two_sections_in_a_leaf();
+    let native = native_int_leaves_of_300(&resident).await;
+    let fbd = FileBackedDict::open_with_budgets(&native, 4 << 20, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let got = fbd.values_of_range(ValueColumn::Int, 0..201).await.unwrap();
+    assert_eq!(
+        got,
+        resident.values_of_range(ValueColumn::Int, 0..201).unwrap()
+    );
+    assert_eq!(fbd.debug_value_leaves_read(), 1);
+}
+
+/// A read by code lets each leaf go once its values are copied: over more
+/// leaves than it reads at once, with none of them kept, it reads each once,
+/// and no more are alive at any time than its read-ahead and the one being
+/// copied.
+#[tokio::test]
+async fn a_read_by_code_holds_no_more_leaves_than_it_reads_at_once() {
+    // What the reads pass to `buffered`, and the leaf being copied.
+    let bound = available_parallelism().max(4) + 1;
+    let terms = integers_in_windows();
+    // Windows that cut the 10,000 integers in four times as many leaves as
+    // the bound, on a machine of any number of cores below 2,500.
+    let window = 10_000 / (4 * bound);
+    let (native, resident) = native_over(&terms, window).await;
+    // A leaf holds one window's values: one for each window the integers,
+    // the codes after the 500 strings, are in.
+    let integers = 500..10_500;
+    let leaves = (integers.end - 1) / window - integers.start / window + 1;
+    assert!(leaves >= 4 * bound, "{leaves} leaves, {bound} the bound");
+    let every: Vec<TermCode> = (0..terms.len() as TermCode).collect();
+    let want = resident.values_of_codes(ValueColumn::Int, &every).unwrap();
+    for range in [false, true] {
+        let fbd = FileBackedDict::open_with_budgets(&native, 4 << 20, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let got = if range {
+            fbd.values_of_range(ValueColumn::Int, 0..terms.len() as TermCode)
+                .await
+        } else {
+            fbd.values_of_codes(ValueColumn::Int, &every).await
+        };
+        assert_eq!(got.unwrap(), want);
+        let read = fbd.debug_value_leaves_read();
+        assert_eq!(read, leaves, "{read} leaves read, {bound} the bound");
+        let peak = fbd.debug_value_leaves_peak();
+        assert!(
+            (1..=bound).contains(&peak),
+            "range {range}: {peak} of {read} leaves alive at once, {bound} the bound"
+        );
+    }
+}
+
+/// A leaf's failed read is the list read's error, and the next call reads
+/// it and answers.
+#[tokio::test]
+async fn a_value_reads_failure_is_the_calls_error() {
+    let terms = integers_in_windows();
+    let (native, resident) = native_over(&terms, 1_000).await;
+    let fail = Arc::new(AtomicBool::new(false));
+    let fbd = FileBackedDict::open_with_failing_reads(&native, Arc::clone(&fail))
+        .await
+        .unwrap()
+        .unwrap();
+    fail.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(fbd.values_of_codes(ValueColumn::Int, &[700]).await.is_err());
+    fail.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        fbd.values_of_codes(ValueColumn::Int, &[700]).await.unwrap(),
+        resident.values_of_codes(ValueColumn::Int, &[700]).unwrap()
+    );
+}
+
+/// A failed read is the error of a list and of a range that take the values
+/// of a kept leaf before it: neither gives a part of its rows, and both
+/// answer once the reads work.
+#[tokio::test]
+async fn a_failure_after_a_kept_leaf_is_the_calls_error() {
+    let terms = integers_in_windows();
+    let (native, resident) = native_over(&terms, 1_000).await;
+    let fail = Arc::new(AtomicBool::new(false));
+    let fbd = FileBackedDict::open_with_failing_reads(&native, Arc::clone(&fail))
+        .await
+        .unwrap()
+        .unwrap();
+    // The leaf of the codes 500 to 1,000.
+    fbd.values_of_codes(ValueColumn::Int, &[700]).await.unwrap();
+    assert_eq!(fbd.debug_value_leaves_read(), 1);
+    let (codes, range) = ([700, 1_500, 2_500], 600..2_600);
+    fail.store(true, std::sync::atomic::Ordering::Relaxed);
+    // The kept leaf answers with no read.
+    fbd.values_of_codes(ValueColumn::Int, &[700]).await.unwrap();
+    let list = fbd.values_of_codes(ValueColumn::Int, &codes).await;
+    assert!(list.is_err(), "{list:?}");
+    let read = fbd.values_of_range(ValueColumn::Int, range.clone()).await;
+    assert!(read.is_err(), "{read:?}");
+    assert_eq!(fbd.debug_value_leaves_read(), 1);
+    fail.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        fbd.values_of_codes(ValueColumn::Int, &codes).await.unwrap(),
+        resident.values_of_codes(ValueColumn::Int, &codes).unwrap()
+    );
+    assert_eq!(
+        fbd.values_of_range(ValueColumn::Int, range.clone())
+            .await
+            .unwrap(),
+        resident.values_of_range(ValueColumn::Int, range).unwrap()
+    );
+}
+
+/// Reads by code whose segment reads wait give the values of reads that do
+/// not.
+#[tokio::test]
+async fn values_by_code_are_read_through_reads_that_wait() {
+    let terms = integers_in_windows();
+    let (native, resident) = native_over(&terms, 1_000).await;
+    let fbd = FileBackedDict::open_with_waiting_reads(&native)
+        .await
+        .unwrap()
+        .unwrap();
+    let codes = [2_100, 700, 10_499];
+    assert_eq!(
+        fbd.values_of_codes(ValueColumn::Int, &codes).await.unwrap(),
+        resident.values_of_codes(ValueColumn::Int, &codes).unwrap()
+    );
+    assert_eq!(
+        fbd.values_of_range(ValueColumn::Int, 400..5_200)
+            .await
+            .unwrap(),
+        resident
+            .values_of_range(ValueColumn::Int, 400..5_200)
+            .unwrap()
+    );
 }

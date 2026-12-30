@@ -434,3 +434,65 @@ async fn every_build_writes_each_valued_terms_value_in_its_column() {
         }
     }
 }
+
+/// Every build's dictionary gives its values back by code, through the
+/// public handles on its store file, resident and file-backed: each code of
+/// a term with a value in the column reads as the value its spelling gives,
+/// and every other code as null, asked for as a range and as a list.
+#[tokio::test]
+async fn every_build_reads_its_values_back_by_code() {
+    use crate::store::layouts::dictionary::order::{TermKey, ValueColumn};
+    use crate::store::layouts::dictionary::values::by_code::tests::rows_of;
+
+    let quads = typed_quads();
+    let terms = terms_of(&quads);
+    let len = terms.len() as TermCode;
+    let codes: Vec<TermCode> = (0..len).rev().collect();
+    for (name, built) in every_build(&quads).await {
+        let write = built
+            .dict
+            .as_ref()
+            .expect("a dictionary")
+            .to_write()
+            .unwrap();
+        let bytes = unstamped_store_bytes(vec![built.array.clone()], vec![write]).await;
+        let (_dir, path) = temp_store_file(&bytes);
+        let file = VortexRdfStore::from_file(&path).await.unwrap();
+        let file = file.dict_reader().unwrap();
+        let memory = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
+        let memory = memory.dict_reader().unwrap();
+        assert!(file.is_file_backed() && !memory.is_file_backed());
+        let snapshot = memory.snapshot().unwrap();
+        for column in ValueColumn::ALL {
+            let of = |term: &String| TermKey::of(term).value().filter(|v| v.column() == column);
+            let mut want: Vec<_> = terms.iter().map(of).collect();
+            assert!(want.iter().any(Option::is_some), "{name}: {column:?}");
+            let range = snapshot.values_of_range(column, 0..len).unwrap();
+            let list = snapshot.values_of_codes(column, &codes).unwrap();
+            let file_range = file.values_of_range(column, 0..len).await.unwrap();
+            let file_list = file.values_of_codes(column, &codes).await.unwrap();
+            assert_eq!(file_range, range, "{name}: {column:?}");
+            assert_eq!(file_list, list, "{name}: {column:?}");
+            assert_eq!(
+                memory.values_of_range(column, 0..len).await.unwrap(),
+                range,
+                "{name}: {column:?}"
+            );
+            assert_eq!(
+                memory.values_of_codes(column, &codes).await.unwrap(),
+                list,
+                "{name}: {column:?}"
+            );
+            // Bit for bit: `-0.0` is not `0.0`.
+            for read in [&range, &file_range] {
+                let rows = format!("{:?}", rows_of(read));
+                assert_eq!(rows, format!("{want:?}"), "{name}: {column:?}");
+            }
+            want.reverse();
+            for read in [&list, &file_list] {
+                let rows = format!("{:?}", rows_of(read));
+                assert_eq!(rows, format!("{want:?}"), "{name}: {column:?}");
+            }
+        }
+    }
+}

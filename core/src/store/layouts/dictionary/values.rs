@@ -1,6 +1,8 @@
 //! A dictionary's value columns: the native values of its valued terms,
 //! each in the column its section names ([`ValueColumn`]).
 
+pub(crate) mod by_code;
+
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -14,6 +16,9 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_decimal_value_t
 use vortex_buffer::{BitBuffer, Buffer};
 use vortex_mask::{AllOr, Mask};
 
+pub use self::by_code::{CodeValues, ValueBuffer};
+
+use self::by_code::valued_runs;
 use super::order::{TermValue, TypeSectionMap, ValueColumn};
 use super::storage::COL_DICT_TERM;
 use crate::error::{Result, VortexRdfError};
@@ -396,6 +401,21 @@ pub(crate) struct DecimalShape {
     pub(crate) scale: u8,
 }
 
+impl DecimalShape {
+    /// The shape of a decimal field of `dtype`, one the decimal column is
+    /// read from (a scale of 0 to 18: [`ValueColumn::takes`]); `None` for
+    /// another type.
+    pub(crate) fn of(dtype: &DType) -> Option<Self> {
+        let DType::Decimal(decimal, _) = dtype else {
+            return None;
+        };
+        Some(Self {
+            precision: decimal.precision(),
+            scale: decimal.scale() as u8,
+        })
+    }
+}
+
 /// What a builder has seen of its decimal values: the smallest shape that
 /// holds them all is read off it ([`shape`](Self::shape)).
 #[derive(Clone, Copy, Debug, Default)]
@@ -468,21 +488,7 @@ pub(crate) fn pieces(
     let mut pieces = Vec::new();
     // The rows before this code are in `pieces`.
     let mut at = codes.start;
-    let first = sections
-        .section_of_code(codes.start)
-        .unwrap_or(sections.len());
-    for section in (first..sections.len()).map(|index| sections.section(index)) {
-        if section.codes().start >= codes.end {
-            break;
-        }
-        if section.column() != Some(column) {
-            continue;
-        }
-        let valued = section.valued();
-        let held = valued.start.max(codes.start)..valued.end.min(codes.end);
-        if held.is_empty() {
-            continue;
-        }
+    for (_, held) in valued_runs(sections, column, codes.clone()) {
         if at < held.start {
             pieces.push(Piece::Null(rows(at..held.start)));
         }
@@ -635,12 +641,8 @@ impl ValueFields {
     ) -> Result<ValueColumns> {
         let mut read = ValueColumns::default();
         for (column, dtype) in &self.0 {
-            if let DType::Decimal(decimal, _) = dtype {
-                read.decimal = Some(DecimalShape {
-                    precision: decimal.precision(),
-                    // A column's scale is 0 to 18 (`ValueColumn::takes`).
-                    scale: decimal.scale() as u8,
-                });
+            if let Some(shape) = DecimalShape::of(dtype) {
+                read.decimal = Some(shape);
             }
             let mut row: TermCode = 0;
             for rows in scan_reader_field_chunks(reader.clone(), column.name()).await? {
