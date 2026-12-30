@@ -12,8 +12,9 @@ pub enum VortexRdfError {
     #[error("Vortex error: {0}")]
     Vortex(#[source] VortexError),
 
-    /// A filesystem or writer I/O failure (creating, renaming, or flushing a
-    /// store file, spilling sort runs).
+    /// An I/O failure of a file, a reader or a writer (reading an RDF
+    /// document, creating, writing, flushing or renaming a store file,
+    /// spilling sort runs).
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
