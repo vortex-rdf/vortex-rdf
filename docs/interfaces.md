@@ -314,14 +314,17 @@ the section's value column, and a `STR()` prefix the one range of its IRIs
 An engine keeps `passed` as one keep (`Keep::ranges`, on the rows of any
 run, in the run's order) before it holds a candidate, and asks
 `filter_codes` only about the codes its rows hold in `undecided`.
+
 `values_of_codes(column, codes)` and `values_of_range(column, codes)` hand
 the operands of an aggregate or an expression by code, with no term decoded:
 the values of one value column in its native type, with their validity, a row
 a code, null where the code has no value in the column
 ([matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle)).
-An engine reads the column `TypeSection::column` names for a section, and
-decodes only the terms it needs the spelling of. The bindings offer
-`filter_codes` alone, neither `filter_ranges` nor the reads of values.
+An engine reads the column `TypeSection::column` names for a section. A null
+row says only that the dictionary holds no value for the code in that column:
+a section's tail holds the terms whose values the column cannot (an integer
+past 64 bits), and an engine reads those from their spellings. The bindings
+offer `filter_codes` alone, neither `filter_ranges` nor the reads of values.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the ranges a

@@ -2,18 +2,19 @@
 //! file-backed arm of [`DictAccess`](super::handles::DictAccess). The handle
 //! holds the term column's flat leaves (one per FSST window), each window's
 //! first and last term, from the bounds the store holds beside the child or
-//! else from the leaves, and the type section map of the child's
-//! descriptor. A call reads only the windows its terms are in: over a mapped
-//! file, a window is its segment sliced out of the map with the FSST array
-//! rebuilt over it, and only the terms asked for are decompressed. Rebuilt
-//! windows, with the search samples their lookups make, are kept in a
-//! byte-bounded, least-recently-used cache
+//! else from the leaves, and the type section map of the child's descriptor.
+//! A call reads only the windows its terms are in: over a mapped file, a
+//! window is its segment sliced out of the map with the FSST array rebuilt
+//! over it, and only the terms asked for are decompressed. Rebuilt windows,
+//! with the search samples their lookups make, are kept in a byte-bounded,
+//! least-recently-used cache
 //! ([`WINDOW_CACHE_BYTES`](cache::WINDOW_CACHE_BYTES) per open file). The
 //! value columns stay in the file too, and are read a leaf at a time
-//! ([`values`]): where a predicate's verdicts need a section's values,
-//! where a needle with a value is searched by it, and where a list or a
-//! range of codes asks for their values. A child no window search can address is lifted
-//! resident instead ([`store::persist::open`](crate::store::persist::open)).
+//! ([`values`]): where a predicate's verdicts need a section's values, where
+//! a needle with a value is searched by it, and where a list or a range of
+//! codes asks for their values. A child no window search can address is
+//! lifted resident instead
+//! ([`store::persist::open`](crate::store::persist::open)).
 //!
 //! [`open`] reads the child's shape and window bounds when the handle opens,
 //! [`cache`] keeps the rebuilt windows, [`held`] holds the windows a chunk

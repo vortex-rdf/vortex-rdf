@@ -562,7 +562,7 @@ newer version of the component is skipped the same way.
 **Reading it from a file.** A file store is memory-mapped
 ([`from_file`](../core/src/store/persist/open/file.rs#L75)) and the dictionary stays in
 its child
-([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L202)).
+([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L203)).
 At open the handle reads the window bounds — one small leaf — and keeps, per
 window, its leaf and its first and last term, beside the type section map.
 Windows whose bounds are not in the dictionary's order fail the open.
@@ -828,7 +828,7 @@ kernel's decision; no segment cache sits in between.
 What a file store keeps for its lifetime, and what bounds it. The opened handle
 ([`NativeStoreFile`](../core/src/store/persist/native_file.rs#L44)) and the file-backed
 dictionary handle
-([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L202))
+([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L203))
 keep:
 
 | Kept | Bound |

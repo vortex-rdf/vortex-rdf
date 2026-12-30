@@ -17,9 +17,10 @@ use crate::store::layouts::dictionary::predicates::testing::{all, p, predicates}
 use crate::store::layouts::dictionary::values::ValueBuffer;
 use crate::store::layouts::dictionary::values::by_code::tests::rows_of;
 use crate::store::layouts::dictionary::verdicts::tests::{bracketed_terms, every_kind_of_term};
+use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::test_hooks::CodeBase;
 
-use super::super::values::VALUE_ENTRY_OVERHEAD;
+use super::super::values::{VALUE_CACHE_BYTES, VALUE_ENTRY_OVERHEAD};
 
 fn integer(lexical: &str) -> String {
     format!("\"{lexical}\"^^<{XSD}integer>")
@@ -388,6 +389,13 @@ async fn kept_value_leaves_are_bounded_by_their_budget() {
 /// nulls and values together, across its term windows: a file another
 /// writer could lay out, which this crate does not.
 async fn int_column_in_leaves_of_300(resident: &TermDictionary) -> FileBackedDict {
+    let native = native_int_leaves_of_300(resident).await;
+    FileBackedDict::open(&native).await.unwrap().unwrap()
+}
+
+/// The opened file of [`int_column_in_leaves_of_300`], for a handle of
+/// other budgets.
+async fn native_int_leaves_of_300(resident: &TermDictionary) -> NativeStoreFile {
     use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex_layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
@@ -409,8 +417,7 @@ async fn int_column_in_leaves_of_300(resident: &TermDictionary) -> FileBackedDic
             .with_field_writer("int", Arc::new(cut)),
     );
     let bytes = crate::tests::write_dict_only_store_as(resident, write).await;
-    let native = crate::tests::open_native_bytes(bytes);
-    FileBackedDict::open(&native).await.unwrap().unwrap()
+    crate::tests::open_native_bytes(bytes)
 }
 
 /// A value column cut in other leaves than this crate cuts it is read
@@ -581,19 +588,26 @@ fn two_sections_in_a_leaf() -> TermDictionary {
 }
 
 /// A leaf holding the values of two sections, with a null between them, is
-/// read once and gives both sections' values.
+/// read once and gives both sections' values, by a handle that keeps leaves
+/// and by one that keeps none.
 #[tokio::test]
 async fn a_leaf_of_two_sections_is_read_once() {
     let resident = two_sections_in_a_leaf();
-    let fbd = int_column_in_leaves_of_300(&resident).await;
+    let native = native_int_leaves_of_300(&resident).await;
     let codes: Vec<TermCode> = (0..201).rev().collect();
-    let got = fbd.values_of_codes(ValueColumn::Int, &codes).await.unwrap();
-    assert_eq!(
-        got,
-        resident.values_of_codes(ValueColumn::Int, &codes).unwrap()
-    );
-    assert_eq!(got.validity.false_count(), 1);
-    assert_eq!(fbd.debug_value_leaves_read(), 1);
+    for budget in [VALUE_CACHE_BYTES, 0] {
+        let fbd = FileBackedDict::open_with_budgets(&native, 4 << 20, budget)
+            .await
+            .unwrap()
+            .unwrap();
+        let got = fbd.values_of_codes(ValueColumn::Int, &codes).await.unwrap();
+        assert_eq!(
+            got,
+            resident.values_of_codes(ValueColumn::Int, &codes).unwrap()
+        );
+        assert_eq!(got.validity.false_count(), 1);
+        assert_eq!(fbd.debug_value_leaves_read(), 1, "budget {budget}");
+    }
 }
 
 /// A range read reads the leaves that hold its codes' values and no other,
@@ -650,7 +664,8 @@ async fn values_of_a_range_read_only_its_leaves() {
 
 /// A range's values are the resident dictionary's whatever leaves the
 /// column is cut in, each leaf read once: leaves that hold nulls beside
-/// values, and a leaf of two sections.
+/// values, and a leaf of two sections, which a handle that keeps no leaf
+/// asks for once too.
 #[tokio::test]
 async fn a_ranges_values_are_read_from_leaves_cut_anywhere() {
     let terms = integers_in_windows();
@@ -671,11 +686,25 @@ async fn a_ranges_values_are_read_from_leaves_cut_anywhere() {
         );
         assert_eq!(fbd.debug_value_leaves_read(), leaves);
     }
+    // With no leaf kept, a second ask for the leaf is a second read.
+    let resident = two_sections_in_a_leaf();
+    let native = native_int_leaves_of_300(&resident).await;
+    let fbd = FileBackedDict::open_with_budgets(&native, 4 << 20, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let got = fbd.values_of_range(ValueColumn::Int, 0..201).await.unwrap();
+    assert_eq!(
+        got,
+        resident.values_of_range(ValueColumn::Int, 0..201).unwrap()
+    );
+    assert_eq!(fbd.debug_value_leaves_read(), 1);
 }
 
 /// A read by code lets each leaf go once its values are copied: over more
-/// leaves than it reads at once, with none of them kept, no more are alive
-/// at any time than its read-ahead and the one being copied.
+/// leaves than it reads at once, with none of them kept, it reads each once,
+/// and no more are alive at any time than its read-ahead and the one being
+/// copied.
 #[tokio::test]
 async fn a_read_by_code_holds_no_more_leaves_than_it_reads_at_once() {
     // What the reads pass to `buffered`, and the leaf being copied.
@@ -683,7 +712,13 @@ async fn a_read_by_code_holds_no_more_leaves_than_it_reads_at_once() {
     let terms = integers_in_windows();
     // Windows that cut the 10,000 integers in four times as many leaves as
     // the bound, on a machine of any number of cores below 2,500.
-    let (native, resident) = native_over(&terms, 10_000 / (4 * bound)).await;
+    let window = 10_000 / (4 * bound);
+    let (native, resident) = native_over(&terms, window).await;
+    // A leaf holds one window's values: one for each window the integers,
+    // the codes after the 500 strings, are in.
+    let integers = 500..10_500;
+    let leaves = (integers.end - 1) / window - integers.start / window + 1;
+    assert!(leaves >= 4 * bound, "{leaves} leaves, {bound} the bound");
     let every: Vec<TermCode> = (0..terms.len() as TermCode).collect();
     let want = resident.values_of_codes(ValueColumn::Int, &every).unwrap();
     for range in [false, true] {
@@ -699,7 +734,7 @@ async fn a_read_by_code_holds_no_more_leaves_than_it_reads_at_once() {
         };
         assert_eq!(got.unwrap(), want);
         let read = fbd.debug_value_leaves_read();
-        assert!(read >= 4 * bound, "{read} leaves read, {bound} the bound");
+        assert_eq!(read, leaves, "{read} leaves read, {bound} the bound");
         let peak = fbd.debug_value_leaves_peak();
         assert!(
             (1..=bound).contains(&peak),

@@ -2179,13 +2179,13 @@ column or of none, and every code for a column the dictionary does not hold.
 A null row's value is 0 or `false`. Inside a section's `valued` range every
 row of the section's column is set and none descends, so a caller can search
 it; a range over anything else is the column's slice, with a row per code.
-Equal values keep separate codes (`"10"` and `"010"`), so a read by code is
-exact per term. A code outside the dictionary is an `InvalidInput` error,
-where `decode_many` answers `None`, and so is a reversed range. A
-file-backed dictionary reads only the leaves that hold the asked codes'
-values, each once per call through the value-leaf cache
-([file-format.md §5.4](file-format.md#54-how-it-is-stored)), and no term; a
-resident one copies from the columns it holds.
+Equal values keep separate codes (the integers `"10"` and `"010"`), so a read
+by code is exact per term. A code outside the dictionary is an `InvalidInput`
+error, where `decode_many` answers `None`; so is a range that is reversed or
+leaves the dictionary. A file-backed dictionary reads only the leaves that
+hold the asked codes' values, each once per call, through the cache of decoded
+value leaves ([file-format.md §5.4](file-format.md#54-how-it-is-stored)), and
+no term; a resident one copies from the columns it holds.
 
 The `num_*` kinds follow SPARQL 1.1, which maps `<`, `<=`, `>`, `>=`, `=` and
 `!=` between numbers to XPath's `op:numeric-*` operators: an `xsd:float` is a
