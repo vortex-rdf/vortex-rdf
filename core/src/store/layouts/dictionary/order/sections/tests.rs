@@ -733,3 +733,20 @@ fn a_class_is_one_code_range() {
         }
     }
 }
+
+/// Every class is found by the name the type section map spells it with, and
+/// every column by its field's name; no other text names one.
+#[test]
+fn classes_and_columns_are_found_by_their_names() {
+    for class in TermClass::ALL {
+        let spelled = serde_json::to_value(class).unwrap();
+        assert_eq!(spelled.as_str(), Some(class.name()), "{class:?}");
+        assert_eq!(TermClass::from_name(class.name()), Some(class));
+    }
+    for column in ValueColumn::ALL {
+        assert_eq!(ValueColumn::from_name(column.name()), Some(column));
+    }
+    assert_eq!(TermClass::from_name("Numeric"), None);
+    assert_eq!(TermClass::from_name(""), None);
+    assert_eq!(ValueColumn::from_name("tz-offset"), None);
+}

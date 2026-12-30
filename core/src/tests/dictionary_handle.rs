@@ -6,9 +6,13 @@ use super::escaping::escaped_literal_cases;
 use super::*;
 use crate::store::layouts::dictionary::order::cmp_terms;
 use crate::store::layouts::dictionary::order::testing::day;
-use crate::store::{CaseMap, DictReader, TermPredicate, TextOptions};
+use crate::store::{
+    CaseMap, CodeValues, DictReader, LangRangeSections, TermClass, TermPredicate, TextOptions,
+    TypeSectionMap, ValueBuffer, ValueColumn,
+};
 use oxrdf::{BlankNode, Literal};
 use std::collections::HashSet;
+use std::ops::Range;
 use std::str::FromStr;
 
 /// Quads mixing every term kind the dictionary sorts: IRIs, blank nodes,
@@ -1137,4 +1141,312 @@ async fn test_decode_terms_with_refuses_the_default_graph() {
         visits[1], 0,
         "file-backed: the default graph is never visited"
     );
+}
+
+/// Subject `sNN` of the typed terms fixture has the object of code `NN`, and
+/// `s26` has the blank node: a section of every class a build writes but
+/// `malformed`, with valued terms and tails.
+const TYPED_TERMS: &str = include_str!("fixtures/typed-terms.nt");
+
+/// The rows of a value read: its values, and which of them are valid.
+fn value_rows(read: CodeValues) -> (ValueBuffer, Vec<bool>) {
+    let valid = (0..read.validity.len())
+        .map(|row| read.validity.value(row))
+        .collect();
+    (read.values, valid)
+}
+
+/// A section as expected: its class, label, columns, codes, the end of its
+/// valued part, and whether a fraction is long.
+type SectionRow = (
+    TermClass,
+    String,
+    &'static [ValueColumn],
+    Range<TermCode>,
+    TermCode,
+    bool,
+);
+
+/// Every section of the typed terms' dictionary, field by field, and the
+/// lookups over them.
+fn assert_typed_sections(sections: &TypeSectionMap, tag: &str) {
+    use TermClass as C;
+    use ValueColumn as V;
+    let xsd = |local: &str| format!("http://www.w3.org/2001/XMLSchema#{local}");
+    let none = String::new;
+    let tagged = str::to_owned;
+    #[rustfmt::skip]
+    let want: [SectionRow; 17] = [
+        (C::DefaultGraph, none(), &[], 0..1, 0, false),
+        (C::String, none(), &[], 1..2, 2, false),
+        (C::LangString, tagged("en"), &[], 2..3, 3, false),
+        (C::LangString, tagged("en-gb"), &[], 3..4, 4, false),
+        (C::LangString, tagged("ko"), &[], 4..5, 5, false),
+        (C::Boolean, xsd("boolean"), &[V::Boolean], 5..8, 7, false),
+        (C::Numeric, xsd("decimal"), &[V::Decimal], 8..11, 11, true),
+        (C::Numeric, xsd("double"), &[V::Double], 11..13, 12, false),
+        (C::Numeric, xsd("float"), &[V::Float], 13..14, 14, false),
+        (C::Numeric, xsd("integer"), &[V::Int], 14..20, 19, false),
+        (C::Temporal, xsd("date"), &[V::Date], 20..21, 21, false),
+        (C::Temporal, xsd("dateTime"), &[V::Datetime], 21..22, 22, false),
+        (C::TemporalZoned, xsd("date"), &[V::Date, V::TzOffset], 22..24, 24, false),
+        (C::TemporalZoned, xsd("dateTime"), &[V::Datetime, V::TzOffset], 24..25, 25, false),
+        (C::Datatype, tagged("http://ex.org/USD"), &[V::Number], 25..26, 26, false),
+        (C::Iri, none(), &[], 26..53, 53, false),
+        (C::Blank, none(), &[], 53..54, 54, false),
+    ];
+    assert_eq!(sections.len(), want.len(), "{tag}: sections");
+    for (index, (class, label, columns, codes, valued_end, long)) in want.into_iter().enumerate() {
+        let section = sections.section(index);
+        let tag = format!("{tag}: section {index}");
+        assert_eq!(section.index(), index, "{tag}");
+        assert_eq!(section.class(), class, "{tag}");
+        assert_eq!(section.label(), label, "{tag}");
+        assert_eq!(section.column(), columns.first().copied(), "{tag}");
+        assert_eq!(section.columns().collect::<Vec<_>>(), columns, "{tag}");
+        assert_eq!(section.columns().next(), section.column(), "{tag}");
+        assert_eq!(section.codes(), codes, "{tag}");
+        assert_eq!(section.valued(), codes.start..valued_end, "{tag}");
+        assert_eq!(section.tail(), valued_end..codes.end, "{tag}");
+        assert_eq!(section.has_long_fractions(), long, "{tag}");
+    }
+
+    assert_eq!(sections.section_of_code(18), Some(9), "{tag}");
+    assert_eq!(sections.section_of_code(54), None, "{tag}");
+    assert_eq!(
+        sections.find(C::TemporalZoned, &xsd("date")),
+        Some(12),
+        "{tag}"
+    );
+    assert_eq!(sections.find(C::Numeric, &xsd("byte")), None, "{tag}");
+    assert_eq!(sections.sections_of_class(C::Numeric), 6..10, "{tag}");
+    assert!(sections.sections_of_class(C::Foreign).is_empty(), "{tag}");
+    for (range, passed, undecided) in [
+        ("en", Some(2..4), None),
+        ("*", Some(2..5), None),
+        ("en-*", None, Some(2..5)),
+    ] {
+        let want = LangRangeSections {
+            passed: passed.into_iter().collect(),
+            undecided: undecided.into_iter().collect(),
+        };
+        assert_eq!(sections.lang_range(range), want, "{tag}: {range}");
+    }
+}
+
+/// Code ranges written as `(start, end)`, half-open.
+type CodePairs = &'static [(TermCode, TermCode)];
+
+/// `ranges` as their `(start, end)` pairs.
+fn pairs(ranges: &[Range<TermCode>]) -> Vec<(TermCode, TermCode)> {
+    ranges
+        .iter()
+        .map(|range| (range.start, range.end))
+        .collect()
+}
+
+/// The code ranges of predicates over the typed terms, and the rows the
+/// passed ranges of one keep.
+async fn assert_typed_ranges(store: &VortexRdfStore, reader: &DictReader, tag: &str) {
+    use crate::{Keep, QuadColumn};
+
+    let parsed = |kind, arg| TermPredicate::parse(kind, arg).unwrap();
+    let as_str = TextOptions {
+        as_str: true,
+        ..TextOptions::default()
+    };
+    #[rustfmt::skip]
+    let want: [(TermPredicate, CodePairs, CodePairs); 6] = [
+        (parsed("num_lt", "10"), &[(8, 10), (13, 16)], &[(0, 1), (12, 13), (19, 20)]),
+        (
+            TermPredicate::All(vec![parsed("num_ge", "2"), parsed("num_lt", "10")]),
+            &[(13, 14), (15, 16)],
+            &[(0, 1), (12, 13), (19, 20)],
+        ),
+        (parsed("date_ge", "2008-06-20"), &[(20, 21)], &[(0, 1), (22, 24)]),
+        (parsed("datetime_eq", "2008-06-20T00:00:00Z"), &[(24, 25)], &[(0, 1), (21, 22)]),
+        (parsed("lang_matches", "en"), &[(2, 4)], &[(0, 1)]),
+        (
+            TermPredicate::parse_with("strstarts", "\"http://ex.org/s\"", &as_str).unwrap(),
+            &[(26, 52)],
+            &[(0, 26), (53, 54)],
+        ),
+    ];
+    for (predicate, passed, undecided) in &want {
+        let ranges = reader.filter_ranges(predicate).await.unwrap();
+        assert_eq!(pairs(&ranges.passed), *passed, "{tag}: {predicate}: passed");
+        assert_eq!(
+            pairs(&ranges.undecided),
+            *undecided,
+            "{tag}: {predicate}: undecided"
+        );
+    }
+
+    let ranges = reader.filter_ranges(&want[0].0).await.unwrap();
+    let v = NamedNode::new("http://ex.org/v").unwrap();
+    let of_v = store
+        .match_pattern(None, Some(&v), None, None)
+        .await
+        .unwrap();
+    let kept = of_v
+        .keep(QuadColumn::O, &Keep::ranges(ranges.passed))
+        .await
+        .unwrap();
+    let objects: Vec<TermCode> = row_list(&kept).await.iter().map(|row| row[2]).collect();
+    assert_eq!(objects, [8, 9, 13, 14, 15], "{tag}: the kept rows");
+}
+
+/// The value columns of the typed terms read by code, and the reads that are
+/// refused.
+async fn assert_typed_values(reader: &DictReader, tag: &str) {
+    use ValueBuffer as B;
+    use ValueColumn as V;
+
+    let want = [
+        (
+            V::Boolean,
+            5..8,
+            B::Boolean(vec![false, true, false].into()),
+            vec![true, true, false],
+        ),
+        (
+            V::Int,
+            14..20,
+            B::Int(vec![-7, 9, 10, 10, 9007199254740993, 0].into()),
+            vec![true, true, true, true, true, false],
+        ),
+        (
+            V::Decimal,
+            8..11,
+            B::Decimal {
+                values: vec![-50, 125, 9999999999999999999950].into(),
+                precision: 22,
+                scale: 2,
+            },
+            vec![true; 3],
+        ),
+        (
+            V::Double,
+            11..13,
+            B::Double(vec![15.0, 0.0].into()),
+            vec![true, false],
+        ),
+        (V::Float, 13..14, B::Float(vec![2.5].into()), vec![true]),
+        (V::Number, 25..26, B::Number(vec![12.5].into()), vec![true]),
+        (
+            V::Date,
+            20..25,
+            B::Date(vec![14050, 0, 14049, 14050, 0].into()),
+            vec![true, false, true, true, false],
+        ),
+        (
+            V::Datetime,
+            20..25,
+            B::Datetime(vec![0, 1213920000000000, 0, 0, 1213920000000000].into()),
+            vec![false, true, false, false, true],
+        ),
+        (
+            V::TzOffset,
+            20..25,
+            B::TzOffset(vec![0, 0, -600, 840, 120].into()),
+            vec![false, false, true, true, true],
+        ),
+    ];
+    for (column, codes, values, valid) in want {
+        let read = reader.values_of_range(column, codes).await.unwrap();
+        assert_eq!(value_rows(read), (values, valid), "{tag}: {column:?}");
+    }
+
+    let read = reader
+        .values_of_codes(V::Int, &[18, 14, 18, 19, 0])
+        .await
+        .unwrap();
+    let values = vec![9007199254740993, -7, 9007199254740993, 0, 0];
+    assert_eq!(
+        value_rows(read),
+        (B::Int(values.into()), vec![true, true, true, false, false]),
+        "{tag}: a list"
+    );
+
+    // A decimal as two 64-bit words, the low one first.
+    let read = reader.values_of_range(V::Decimal, 8..11).await.unwrap();
+    let B::Decimal { values, .. } = read.values else {
+        panic!("{tag}: {:?}", read.values);
+    };
+    let words: Vec<(i64, i64)> = values
+        .iter()
+        .map(|&value| (value as i64, (value >> 64) as i64))
+        .collect();
+    assert_eq!(
+        words,
+        [(-50, -1), (125, 0), (1864712049423024078, 542)],
+        "{tag}: the decimals' words"
+    );
+
+    let refusal = |result: crate::Result<CodeValues>| match result {
+        Err(VortexRdfError::InvalidInput(message)) => message,
+        other => panic!("{tag}: {other:?}"),
+    };
+    let outside = "code 54 is outside the dictionary (54 terms)";
+    let listed = reader.values_of_codes(V::Int, &[54]).await;
+    assert_eq!(refusal(listed), outside, "{tag}");
+    let past = reader.values_of_range(V::Int, 0..55).await;
+    assert_eq!(refusal(past), outside, "{tag}");
+    let end = 3;
+    let reversed = reader.values_of_range(V::Int, 5..end).await;
+    assert_eq!(
+        refusal(reversed),
+        "the code range 5..3 ends before it starts",
+        "{tag}"
+    );
+    let empty = reader.values_of_range(V::Int, 54..54).await.unwrap();
+    assert_eq!(
+        value_rows(empty),
+        (B::Int(Vec::new().into()), Vec::new()),
+        "{tag}: an empty range"
+    );
+}
+
+/// The typed terms' dictionary answers its sections, lookups, code ranges,
+/// values and refusals as written here, in every residency; and a store with
+/// no literal reads the decimal column as nulls of precision 1 and scale 0.
+#[tokio::test]
+async fn test_the_typed_terms_fixture_answers_as_written() {
+    let quads: Vec<Quad> = oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::NTriples)
+        .for_slice(TYPED_TERMS.as_bytes())
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert_eq!(quads.len(), 26);
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, vec![]).await;
+    for (tag, store) in &stores {
+        let reader = store.dict_reader().unwrap();
+        assert_eq!(reader.is_file_backed(), *tag == "on file");
+        assert_eq!(reader.len(), 54, "{tag}");
+        assert_typed_sections(reader.sections(), tag);
+        assert_typed_ranges(store, &reader, tag).await;
+        assert_typed_values(&reader, tag).await;
+    }
+
+    let iris = [Quad::new(
+        iri_subject("s"),
+        iri("p"),
+        Term::NamedNode(iri("o")),
+        GraphName::DefaultGraph,
+    )];
+    let (_dir, stores) = residencies(&iris, LayoutStrategy::Dictionary, vec![]).await;
+    for (tag, store) in &stores {
+        let reader = store.dict_reader().unwrap();
+        let len = reader.len() as TermCode;
+        let read = reader
+            .values_of_range(ValueColumn::Decimal, 0..len)
+            .await
+            .unwrap();
+        let rows = len as usize;
+        let values = ValueBuffer::Decimal {
+            values: vec![0; rows].into(),
+            precision: 1,
+            scale: 0,
+        };
+        assert_eq!(value_rows(read), (values, vec![false; rows]), "{tag}");
+    }
 }

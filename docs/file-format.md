@@ -391,7 +391,7 @@ the dtype alone decides the layout ([§4](#4-the-quad-table)).
 ### 5.1 The order
 
 A term's place is a key read off its spelling alone
-([`TermKey`](../core/src/store/layouts/dictionary/order/key.rs#L280)): its
+([`TermKey`](../core/src/store/layouts/dictionary/order/key.rs#L303)): its
 class, its section, whether it has a value, the value, and the spelling.
 Both builds and every lookup compute the same key, so the terms and the type
 section map are all a reader needs to find a term again.
@@ -463,7 +463,7 @@ range of values is a range of codes. Thirteen terms, with `xsd:` for
 ### 5.2 The type section map
 
 The descriptor's `sections` lists the sections in code order, as parallel
-arrays ([`WireTypeSections`](../core/src/store/layouts/dictionary/order/sections.rs#L726)).
+arrays ([`WireTypeSections`](../core/src/store/layouts/dictionary/order/sections.rs#L731)).
 The thirteen terms above are written with:
 
 ```json
@@ -501,11 +501,11 @@ A reader refuses at open a map whose arrays differ in length, an empty
 section or run, a tail larger than its section, classes out of order, labels
 of one class not strictly ascending as bytes, a class or a column it does not
 know, and a section that names another column than its class and label give
-([`from_wire`](../core/src/store/layouts/dictionary/order/sections.rs#L587)).
+([`from_wire`](../core/src/store/layouts/dictionary/order/sections.rs#L592)).
 It holds the map for the store's lifetime, resident or file-backed: a term's
 section and part, a class's or a datatype's codes and the kind ranges are
 read off it with no term read. The public form is
-[`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs#L126),
+[`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs#L131),
 from `DictSnapshot::sections` and `DictReader::sections`
 ([matching.md §15.4](matching.md#154-predicates-and-the-dictionary-handle)).
 

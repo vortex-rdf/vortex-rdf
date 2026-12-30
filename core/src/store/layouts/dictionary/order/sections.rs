@@ -81,6 +81,11 @@ impl ValueColumn {
         }
     }
 
+    /// The column `name` spells, `None` for any other text.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|column| column.name() == name)
+    }
+
     /// The rule the column's values follow, as its field's header names it:
     /// which terms have a value in the column and what that value is. A
     /// reader that does not know a field's rule does not read the field.
