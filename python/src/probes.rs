@@ -215,7 +215,7 @@ fn parse_keep(spec: &Bound<'_, PyAny>) -> PyResult<Keep> {
             .map(|(at, item)| {
                 code_range(&item)?.ok_or_else(|| {
                     PyValueError::new_err(format!(
-                        "a keep's list holds codes or code ranges, not both: item {at} is no code \
+                        "a keep of several code ranges holds ranges only: item {at} is no code \
                          range (a range with step 1, or a 2-tuple (lo, hi))"
                     ))
                 })

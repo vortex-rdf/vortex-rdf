@@ -288,7 +288,8 @@ impl VortexRdfStore {
     /// no term is materialized into Python.
     ///
     /// `keep` narrows the match to rows whose code in a position is in a
-    /// set or range (see [`Self::match_codes`]; Dictionary layout only).
+    /// set, a range or several ranges (see [`Self::match_codes`]; Dictionary
+    /// layout only).
     /// `offset` and `limit` window the rows as [`Self::match_codes`] does:
     /// `offset` skips that many matched rows, and `limit` caps the count,
     /// stopping the read as soon as that many rows are known to exist
@@ -489,9 +490,10 @@ impl VortexRdfStore {
     /// gathered: a dict from position (`"s"`, `"p"`, `"o"`, `"g"` or 0-3)
     /// to the codes to keep there — a code set (`U64Column`, a u64 buffer or
     /// a list of ints; what `TermDict.filter_codes` or encoded `VALUES`
-    /// yield) or a code range (a `range` with step 1, or a 2-tuple
+    /// yield), a code range (a `range` with step 1, or a 2-tuple
     /// `(lo, hi)`, the half-open codes `lo <= code < hi`; what
-    /// `TermDict.prefix_range` yields). A 2-tuple is never a set. `offset`
+    /// `TermDict.prefix_range` yields) or a list of code ranges (what
+    /// `TermDict.filter_ranges` passes). A 2-tuple is never a set. `offset`
     /// and `limit` window the rows: a window that cuts rows takes them in
     /// the match's order (a `secondary-by-copy` index's for a pattern it
     /// serves, else base order), and a filtered file scan stops at the first
