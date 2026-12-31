@@ -649,6 +649,7 @@ async fn test_a_build_reports_a_failing_writer_as_its_io_error() {
         )
         .await
     }
+    let _spills = every_build_spills();
     let mut whole = Vec::new();
     build(&mut whole).await.unwrap();
     let last = whole.len() - 1;

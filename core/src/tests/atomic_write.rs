@@ -512,6 +512,7 @@ async fn test_dropping_the_write_at_any_step_keeps_the_previous_store() {
 /// writing its store.
 #[tokio::test]
 async fn test_dropping_a_build_leaves_only_the_previous_store() {
+    let _spills = every_build_spills();
     let mut spilled = false;
     for wait in (0..).map(|doublings| std::time::Duration::from_millis(1 << doublings)) {
         let dir = tempfile::tempdir().unwrap();

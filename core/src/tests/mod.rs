@@ -652,6 +652,12 @@ fn last_spill_dir(rec: &Recorder) -> std::path::PathBuf {
     (spill_dirs(rec).pop()).expect("the build made a run directory")
 }
 
+/// While alive, every out-of-core build on this thread spills, however few
+/// its quads: each of them closes a batch of terms.
+fn every_build_spills() -> crate::store::test_hooks::ForcedTermShare {
+    crate::store::test_hooks::ForcedTermShare::set(1)
+}
+
 /// The quad-row column names `layout` builds — what a schema assertion
 /// expects the primary struct to carry and nothing else.
 fn primary_columns(layout: LayoutStrategy) -> &'static [&'static str] {

@@ -265,7 +265,7 @@ kept as its four ids. The buffer holds up to
 [`DEFAULT_RUN_ROWS`](../core/src/store/builders/mod.rs#L60) (1,048,576) quads,
 16 bytes each; a buffer that would overflow is sorted in its terms' order,
 deduplicated and spilled as one run
-([`QuadSpiller`](../core/src/store/builders/runs/quads.rs#L48)). Where its terms
+([`QuadSpiller`](../core/src/store/builders/runs/quads.rs#L49)). Where its terms
 repeat (at most one distinct term for two quads), the buffer's distinct terms
 are compared once, to rank them among themselves, and the quads sort in place
 as tuples of those ranks; otherwise they are compared term by term, a role's
@@ -320,7 +320,7 @@ ranks are, that of `RawQuad`'s derived `Ord` under a string layout — so a run
 sorted by its terms is sorted by rank tuple once its ids are read as ranks: no
 spilled run is sorted again. The in-memory run of a build that spilled nothing
 is sorted here, its ids replaced by their ranks
-([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L234)), so its
+([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L239)), so its
 sort compares integers where a spilled run's compares terms. Under the
 Dictionary layout the ranked terms stream into the term dictionary's windows
 ([`WindowBuilder`](../core/src/store/layouts/dictionary/windows.rs#L95)), a
@@ -405,7 +405,7 @@ under the common open-file limits. A build that spilled more pre-merges first
 ([`pre_merge`](../core/src/store/builders/runs/mod.rs#L386)): each pass merges
 the oldest runs into one, 128 or just enough to leave 128, and deletes them.
 The quad runs pass right after the freeze
-([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L234)), into
+([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L239)), into
 runs of ranks at the build's width, so the merges then read id runs and rank
 runs side by side; each index family's runs pass once the first merge has
 ended, into runs that hold each row id whole, as a merged run may span more
@@ -505,7 +505,11 @@ block store with 4 bytes a term and 16 a block beside them); and, while a
 batch is rewritten, its runs twice. A record cut off partway, a term file out of the build's term order, or an
 id or rank past its table, is a `Deserialization` error.
 
-A build that writes a file names the directory after
+A build makes its run directory with its first quad run
+([`make_run_dir`](../core/src/store/builders/spill.rs#L151)), which every other
+file it spills follows. One whose quads fit a run and whose terms fit a batch
+leaves the disk alone, and needs no writable place; one that has none fails
+only once it spills. A build that writes a file names the directory after
 that file (where the links at its path end), `.<file name>.spill-<uuid>`
 (`.out.vortex.spill-<uuid>` for `out.vortex`), by default a hidden sibling of
 the store, so a directory a crash left behind says which output it belonged
@@ -513,11 +517,11 @@ to; a build with no output path (an in-memory store, or
 [`quads_stream_to_vortex_writer`](../core/src/io/write/file.rs#L40) into a caller's
 writer), or one whose file name would make the directory's name longer than
 255 bytes, uses `.vortex-rdf.spill-<uuid>`. The directory goes when the build
-ends, however it ends ([`RunsRemoval`](../core/src/store/builders/spill.rs#L155)):
+ends, however it ends ([`RunsRemoval`](../core/src/store/builders/spill.rs#L164)):
 Vortex's file writer reads the runs on a task of its own, which a write that
 fails or is dropped can leave running for a moment, and the removal does not
 wait for it. The parent directory is resolved in
-this order ([`TempRunsGuard::create`](../core/src/store/builders/spill.rs#L116)):
+this order ([`TempRunsGuard::new`](../core/src/store/builders/spill.rs#L117)):
 the `VORTEX_RDF_SPILL_DIR` environment variable, a caller-supplied base (a
 serialization to a file,
 [`quads_stream_to_vortex_file`](../core/src/io/write/file.rs#L100) and so the CLI,

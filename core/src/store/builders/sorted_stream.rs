@@ -327,7 +327,7 @@ fn term_of_rank(terms: &[Box<str>], rank: Rank) -> Result<String> {
 /// build that writes a file passes its temp file's directory, beside the file
 /// it writes or replaces, so the runs share the output's volume, in a run
 /// directory named after the output. `None` takes
-/// [`TempRunsGuard::create`]'s default.
+/// [`TempRunsGuard::new`]'s default.
 pub(crate) async fn build_chunk_stream(
     mut quads_in: Box<dyn Stream<Item = Result<RawQuad>> + Unpin + Send + 'static>,
     layout: LayoutStrategy,
@@ -346,7 +346,7 @@ pub(crate) async fn build_chunk_stream(
         plan.term_share(0)
     );
     let (output, base) = spill.unzip();
-    let guard = Arc::new(TempRunsGuard::create(output, base)?);
+    let guard = Arc::new(TempRunsGuard::new(output, base));
 
     // The build's terms are ranked, and its rows sorted, in the order its
     // layout's readers search.

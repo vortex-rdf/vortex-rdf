@@ -422,6 +422,7 @@ async fn test_a_write_through_a_link_spills_beside_the_file_it_replaces() {
     let Some(_read_only) = read_only_dir(dir.path()) else {
         return;
     };
+    let _spills = every_build_spills();
     let rec = Recorder::start();
 
     rebuild(&current, modular_quads(13, 3, 4))
@@ -472,7 +473,7 @@ fn test_spill_write_error_names_the_directory_and_the_hint() {
 /// one a bare relative output path is in.
 #[test]
 fn test_spill_directory_error_names_the_directory_and_the_hint() {
-    use crate::store::builders::spill::{TempRunsGuard, spill_io_error};
+    use crate::store::builders::spill::{TempRunsGuard, make_run_dir, spill_io_error};
     // `VORTEX_RDF_SPILL_DIR` outranks the base by design: only assert
     // where it is absent.
     if std::env::var_os("VORTEX_RDF_SPILL_DIR").is_some() {
@@ -484,9 +485,8 @@ fn test_spill_directory_error_names_the_directory_and_the_hint() {
         return;
     };
 
-    let error = TempRunsGuard::create(None, Some(dir.path()))
-        .err()
-        .expect("a directory that takes no new files takes no run directory");
+    let error = make_run_dir(TempRunsGuard::new(None, Some(dir.path())).path())
+        .expect_err("a directory that takes no new files takes no run directory");
 
     assert_permission_denied(&error);
     let message = error.to_string();
@@ -519,6 +519,7 @@ async fn test_serialize_spills_beside_the_output() {
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("out.vortex");
+    let _spills = every_build_spills();
     let rec = Recorder::start();
 
     rebuild(&path, modular_quads(12, 3, 4)).await.unwrap();
