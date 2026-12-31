@@ -166,7 +166,7 @@ names. Term classes and value columns cross by core's names
 (`TermClass::name`, `ValueColumn::name`), and every lookup answers sections,
 each of which has its `index`.
 
-| Rust | Python | Java | JS |
+| Rust | Python | Java | JavaScript |
 |---|---|---|---|
 | `DictReader::sections` | `TermDict.sections()` → `TypeSections` (sized, iterable) | `TermDictionary.sections()` → `TypeSections` (`list()`) | `TermDict.sections()` → `TypeSection[]` |
 | `TypeSectionMap::section_of_code` | `TypeSections.section_of_code(code)` | `TypeSections.sectionOfCode(code)` | `TermDict.sectionOfCode(code)` |
@@ -326,8 +326,9 @@ whose values the column cannot (an integer past 64 bits, a date whose days
 from 1970 are past 32 bits, a dateTime finer than a microsecond), and an
 engine reads those from their spellings. Each binding has `filter_ranges` and
 the reads of values under its own names
-([§1](#1-rows-as-columns-without-arrow)); JS has no `filter_codes`, so a JS
-engine decodes the codes a predicate leaves undecided and tests them itself.
+([§1](#1-rows-as-columns-without-arrow)); JavaScript has no `filter_codes`,
+so a JavaScript engine decodes the codes a predicate leaves undecided and
+tests them itself.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the ranges a
