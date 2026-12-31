@@ -1575,11 +1575,11 @@ wherever the engine may read it differently.
 
 The handle also gives the order the codes rank the terms in. `sections()` is
 the dictionary's type section map
-([`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs#L126),
+([`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs#L131),
 [file-format.md §5.2](file-format.md#52-the-type-section-map)), which both
 residencies hold, so no call on it reads a term: the sections in code order,
 each the terms of one class and of one language tag or datatype
-([`TypeSection`](../core/src/store/layouts/dictionary/order/sections.rs#L147):
+([`TypeSection`](../core/src/store/layouts/dictionary/order/sections.rs#L152):
 its `class`, its `label`, its `codes`, split into the `valued` part, in the
 value's order, and the `tail`, and the value `column` its valued terms fill,
 which `columns` gives with the `tz_offset` of a section of dates or dateTimes

@@ -5,8 +5,12 @@
 //! such integer is refused on the way in, and a code past 2^53 − 1 is an
 //! error on the way out. The conversions are pure functions over Rust values,
 //! so they are tested natively; the bindings turn their errors into JS
-//! exceptions, and [`code_array`] hands a converted column to JS.
+//! exceptions, and [`code_array`] and [`range_object`] hand a converted
+//! column and a converted range to JS.
 
+use std::ops::Range;
+
+use js_sys::{Object, Reflect};
 use vortex_rdf_core::TermCode;
 use wasm_bindgen::JsValue;
 
@@ -14,6 +18,10 @@ use crate::error::js_err;
 
 /// The largest code a JS number holds exactly: 2^53 − 1.
 pub(crate) const MAX_JS_CODE: TermCode = (1 << 53) - 1;
+
+/// 2^53, one past [`MAX_JS_CODE`]: the largest end of a code range, itself
+/// exactly a JS number.
+pub(crate) const PAST_JS_CODES: TermCode = MAX_JS_CODE + 1;
 
 /// The code `TermDict.encode` answers for a term the dictionary lacks,
 /// `VortexRdfStore.ABSENT`: [`MAX_JS_CODE`], past every dictionary a wasm32
@@ -51,6 +59,28 @@ pub(crate) fn code_to_js(code: TermCode) -> Result<f64, String> {
     } else {
         Err(past_js_numbers(code))
     }
+}
+
+/// A code range's ends for JS: an end may be 2^53, one past the last code and
+/// a number exactly. A start past 2^53 − 1 or an end past 2^53 is an error.
+pub(crate) fn range_to_js(range: &Range<TermCode>) -> Result<(f64, f64), String> {
+    let start = code_to_js(range.start)?;
+    let end = if range.end == PAST_JS_CODES {
+        PAST_JS_CODES as f64
+    } else {
+        code_to_js(range.end)?
+    };
+    Ok((start, end))
+}
+
+/// A code range as the object `{ start, end }` ([`range_to_js`]), api.d.ts's
+/// `CodeRange`.
+pub(crate) fn range_object(range: &Range<TermCode>) -> Result<JsValue, JsValue> {
+    let (start, end) = range_to_js(range).map_err(js_err)?;
+    let object = Object::new();
+    Reflect::set(&object, &"start".into(), &JsValue::from_f64(start))?;
+    Reflect::set(&object, &"end".into(), &JsValue::from_f64(end))?;
+    Ok(object.into())
 }
 
 /// The error for `code`, past 2^53 − 1.
@@ -147,6 +177,21 @@ mod tests {
             assert!(err.contains(&code.to_string()), "{err}");
         }
         assert!(codes_to_js(&[0, WIDE, MAX_JS_CODE + 1]).is_err());
+    }
+
+    /// A range crosses whole or not at all: its end may be 2^53, one past the
+    /// last code, and an end past that or a start past the last code is an
+    /// error naming it.
+    #[test]
+    fn ranges_past_js_numbers_are_refused() {
+        assert_eq!(range_to_js(&(3..MAX_JS_CODE + 1)), Ok((3.0, 2f64.powi(53))));
+        for (range, past) in [
+            (3..MAX_JS_CODE + 2, MAX_JS_CODE + 2),
+            (MAX_JS_CODE + 1..MAX_JS_CODE + 1, MAX_JS_CODE + 1),
+        ] {
+            let err = range_to_js(&range).unwrap_err();
+            assert!(err.contains(&past.to_string()), "{err}");
+        }
     }
 
     /// A column converts into one allocation of exactly its length.

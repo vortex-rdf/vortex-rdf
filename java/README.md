@@ -209,6 +209,7 @@ boolean found = store.count(names.limit(1)) > 0;       // true: there is at leas
 | `with(position, term)` | set one position of the pattern |
 | `keep(position, codes...)` | accept only these [term codes](#term-codes-low-level) in a position |
 | `keepRange(position, start, end)` | accept only the codes from `start` up to, but not including, `end` |
+| `keepRanges(position, ranges)` | accept only the codes in one of several [`TermDictionary.CodeRange`s](#filters-over-code-ranges), given in any order. An empty list accepts nothing. |
 
 `countMany` counts several probes in parallel and returns the results in the same order:
 
@@ -365,6 +366,70 @@ terms.decodeMany(terms.filterCodesAll(inTwenties, candidates).passed());    // o
 ```
 
 For how a store finds the rows of a probe, and the settings to measure it, see [How a probe finds rows](../docs/interfaces.md#how-a-probe-finds-rows) and [Inspecting a query plan](../docs/interfaces.md#inspecting-a-query-plan).
+
+### Filters over code ranges
+
+`filterRanges` and `filterRangesAll` decide the same conditions for the whole dictionary, with no candidate list, from the order of its codes: `passed()` and `undecided()` are ascending lists of half-open `CodeRange`s, and a code in neither fails. A numeric or date `FILTER` so becomes a keep with no term decoded:
+
+```java
+Probe ages = Probe.of(null, "<http://xmlns.com/foaf/0.1/age>", null, null);
+
+TermDictionary.FilteredRanges below = terms.filterRanges(TermPredicate.of("num_lt", "42"));
+store.count(ages.keepRanges(Position.OBJECT, below.passed()));         // 1: Bob, who is 25
+Probe open = ages.keepRanges(Position.OBJECT, below.undecided());      // the rows left to test
+```
+
+An undecided code is one whose term or value has to be read, or that a full SPARQL engine must judge, such as a number past the stored range. The engine tests it: it runs `filterCodes` over the undecided codes its rows hold, and its own evaluator over those `filterCodes` leaves undecided.
+
+### Type sections
+
+`sections()` tells which codes are of which type:
+
+```java
+import org.vortexrdf.TermClass;
+import org.vortexrdf.TypeSection;
+import org.vortexrdf.TypeSections;
+
+TypeSections sections = terms.sections();
+for (TypeSection section : sections.list()) {
+    System.out.println(section.termClass() + " " + section.label() + " " + section.codes());
+}
+// one of the lines: NUMERIC http://www.w3.org/2001/XMLSchema#integer [3, 5)
+
+sections.find(TermClass.NUMERIC, "http://www.w3.org/2001/XMLSchema#integer");    // Optional<TypeSection>
+```
+
+- It answers the dictionary's `TypeSections`: a `TypeSection` per term class and language tag or datatype, in code order, each with its `index()`, `termClass()`, `label()` (the tag or the datatype IRI), `codes()`, the `valued()` part of them in value order and the `tail()` of terms without a value, the value `column()` and `columns()` they fill, and `hasLongFractions()`.
+- `sectionOfCode`, `find`, `sectionsOfClass` and `langRange` (whose answer is `passed()` and `undecided()`, as `langMatches` decides) look sections up.
+- The store holds them in memory, so no lookup reads the file. `list()` still answers after the store is closed, and a lookup raises `IllegalStateException`.
+
+### Values by code
+
+`valuesOfCodes` and `valuesOfRange` read the values of literals by code, so an aggregate or an expression takes a number or a date with no term decoded:
+
+```java
+import org.vortexrdf.CodeValues;
+import org.vortexrdf.ValueColumn;
+
+CodeValues numbers = terms.valuesOfCodes(ValueColumn.INT, candidates);    // a row a code, in the list's order
+long[] values = numbers.longs();                                          // 0 at a null row
+long sum = 0;
+for (int row = 0; row < numbers.length(); row++) {
+    if (numbers.isValid(row)) {    // false where the code has no value in the column
+        sum += values[row];
+    }
+}
+// sum is 67: 25 + 42
+
+// A whole section's values, in value order
+for (TypeSection section : sections.sectionsOfClass(TermClass.NUMERIC)) {
+    CodeValues all = terms.valuesOfRange(section.column().get(), section.valued());
+}
+```
+
+- One accessor reads a column's values, as the array of its type, a value a row: `booleans()` for `BOOLEAN`; `longs()` for `INT`, and for `DATETIME` in microseconds from 1970 (in UTC where the dateTime has a timezone, else in local time); `floats()` for `FLOAT`; `doubles()` for `DOUBLE` and `NUMBER`; `ints()` for `DATE`, in days from 1970, the day as written; `shorts()` for `TZ_OFFSET`, in minutes east of UTC. Another column's accessor raises `IllegalStateException`. `validity()` tells a null row, which holds 0 or `false`, from a value.
+- A `DECIMAL` is a signed 128-bit whole number of 10^-`scale()`: `decimal(row)` is the exact `BigDecimal`, `null` at a null row, and `decimalWords()` the numbers themselves, two longs a row, the low word first.
+- A code outside the dictionary, a negative one or a reversed range raises `IllegalArgumentException`, and so does a read of more rows than an array holds: 2147483639, or 1073741819 for `DECIMAL`. Read such a range in parts.
 
 ## View statistics
 

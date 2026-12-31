@@ -60,7 +60,7 @@ pub enum TermClass {
 
 impl TermClass {
     /// Every class, in code order.
-    pub(crate) const ALL: [TermClass; 12] = [
+    pub const ALL: [TermClass; 12] = [
         TermClass::DefaultGraph,
         TermClass::String,
         TermClass::LangString,
@@ -74,6 +74,29 @@ impl TermClass {
         TermClass::Blank,
         TermClass::Foreign,
     ];
+
+    /// The class's name, as a file's type section map spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            TermClass::DefaultGraph => "default-graph",
+            TermClass::String => "string",
+            TermClass::LangString => "lang-string",
+            TermClass::Boolean => "boolean",
+            TermClass::Numeric => "numeric",
+            TermClass::Temporal => "temporal",
+            TermClass::TemporalZoned => "temporal-zoned",
+            TermClass::Datatype => "datatype",
+            TermClass::Malformed => "malformed",
+            TermClass::Iri => "iri",
+            TermClass::Blank => "blank",
+            TermClass::Foreign => "foreign",
+        }
+    }
+
+    /// The class `name` spells, `None` for any other text.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|class| class.name() == name)
+    }
 
     /// The kind of the spellings of this class: a literal's by its quote,
     /// an IRI's by its bracket, a blank node's by `_:`.

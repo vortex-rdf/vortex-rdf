@@ -21,7 +21,7 @@ function declaredMethods(api: string, className: string): Set<string> {
     const end = api.indexOf('\n}', start);
     const block = api.slice(start, end);
     const names = new Set<string>();
-    for (const m of block.matchAll(/^\s+(?:static\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm)) names.add(m[1]);
+    for (const m of block.matchAll(/^\s+(?:static\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>()]*>\s*)?\(/gm)) names.add(m[1]);
     for (const m of block.matchAll(/^\s+static\s+readonly\s+([A-Za-z_][A-Za-z0-9_]*)\s*:/gm)) {
         names.add(m[1].toLowerCase());
     }

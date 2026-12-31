@@ -3,6 +3,7 @@ package org.vortexrdf;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 /**
  * A read of a store: a pattern of four positions, {@code (s, p, o, g)}, each free, bound to a term or bound to a term
@@ -19,11 +20,11 @@ import java.util.Objects;
  * code, such as {@link VortexRdfStore#NONE}, frees its position, as a {@code null} term does; a keep's codes are the
  * codes it keeps, so none may be negative.
  *
- * <p>The match is narrowed by its keeps ({@link #keep}, {@link #keepRange}), each keeping the rows whose code at a
- * position is among the codes given (a keep, too, needs a store with a term dictionary), run subject first, then
- * predicate, object and graph, whatever order they were added in (two at one position in the order added), then by its
- * window: {@link #offset} rows skipped, then at most {@link #limit} rows taken. {@code count(probe.limit(1))} tells
- * whether any quad matches, reading at most one row.
+ * <p>The match is narrowed by its keeps ({@link #keep}, {@link #keepRange}, {@link #keepRanges}), each keeping the rows
+ * whose code at a position is among the codes given (a keep, too, needs a store with a term dictionary), run subject
+ * first, then predicate, object and graph, whatever order they were added in (two at one position in the order added),
+ * then by its window: {@link #offset} rows skipped, then at most {@link #limit} rows taken.
+ * {@code count(probe.limit(1))} tells whether any quad matches, reading at most one row.
  *
  * <p>Immutable: each method answers a new probe and leaves this one as it was, so one probe can be shared and
  * reused. Two probes built alike are equal ({@link #equals}).
@@ -46,6 +47,9 @@ public final class Probe {
 
 	/** A spec's kind of keep: the half-open range of codes from its first to its second. */
 	private static final long RANGE = 1;
+
+	/** A spec's kind of keep: the half-open ranges its codes give in pairs, each its first code then its end. */
+	private static final long RANGES = 2;
 
 	/** A spec's limit for none. */
 	private static final long NO_LIMIT = -1;
@@ -215,6 +219,27 @@ public final class Probe {
 		return withKeep(position, RANGE, start, end);
 	}
 
+	/**
+	 * {@return this probe keeping, of the rows its earlier keeps kept, those whose code at {@code position} is in one of
+	 * {@code ranges}} What a term predicate passes ({@link TermDictionary#filterRanges}) is such a list as it is. The
+	 * ranges may come in any order and overlap; one whose end is not past its start holds no code, and no ranges keep no
+	 * row.
+	 *
+	 * @param position the position whose code is kept
+	 * @param ranges the ranges of codes to keep, copied; none null
+	 */
+	public Probe keepRanges(Position position, List<TermDictionary.CodeRange> ranges) {
+		Objects.requireNonNull(position, "position");
+		TermDictionary.CodeRange[] kept = ranges.toArray(new TermDictionary.CodeRange[0]);
+		long[] codes = new long[2 * kept.length];
+		for (int i = 0; i < kept.length; i++) {
+			TermDictionary.CodeRange range = Objects.requireNonNull(kept[i], "ranges holds a null");
+			codes[2 * i] = range.start();
+			codes[2 * i + 1] = range.end();
+		}
+		return withKeep(position, RANGES, codes);
+	}
+
 	private Probe withKeep(Position position, long kind, long... codes) {
 		long[] keeps = Arrays.copyOf(this.keeps, this.keeps.length + KEEP_HEADER + codes.length);
 		int at = this.keeps.length;
@@ -286,7 +311,13 @@ public final class Probe {
 		for (int at = 0; at < keeps.length; at += KEEP_HEADER + (int) keeps[at + 2]) {
 			long[] kept = Arrays.copyOfRange(keeps, at + KEEP_HEADER, at + KEEP_HEADER + (int) keeps[at + 2]);
 			text.append(separator).append("keep ").append(NAMES[(int) keeps[at]]).append(' ');
-			text.append(keeps[at + 1] == RANGE ? "[" + kept[0] + ", " + kept[1] + ")" : Arrays.toString(kept));
+			if (keeps[at + 1] == SET) {
+				text.append(Arrays.toString(kept));
+			} else {
+				String ranges = TermDictionary.CodeRange.listOf(kept).stream().map(Object::toString)
+						.collect(Collectors.joining(", "));
+				text.append(keeps[at + 1] == RANGE ? ranges : "{" + ranges + "}");
+			}
 			separator = ", ";
 		}
 		if (offset > 0) {
@@ -352,8 +383,8 @@ public final class Probe {
 
 	/**
 	 * {@return this probe's narrowing: its offset, its limit ({@code -1} for none) and its number of keeps, then each
-	 * keep's position (0 to 3), kind (0 a set of codes, 1 a range), number of codes and codes (a range's start and
-	 * end); {@code null} when it narrows nothing, with no offset, limit or keep}
+	 * keep's position (0 to 3), kind (0 a set of codes, 1 a range, 2 several ranges), number of codes and codes (each
+	 * range's start and end); {@code null} when it narrows nothing, with no offset, limit or keep}
 	 */
 	long[] narrowing() {
 		if (offset == 0 && rows() == NO_LIMIT && keepCount == 0) {

@@ -1,3 +1,4 @@
+import io
 import os
 import pathlib
 import pickle
@@ -107,6 +108,10 @@ def test_u64_column_buffer_is_zero_copy_view(vortex_files):
     cols = store.match_codes()
     view = memoryview(cols[0])
     assert view.readonly
+    codes = view.cast("Q").tolist()
+    with pytest.raises(TypeError, match="read-write bytes-like object"):
+        io.BytesIO(bytes(64)).readinto(cols[0])
+    assert view.cast("Q").tolist() == codes
     assert view.nbytes == 8 * len(cols[0])
     typed = view.cast("Q")
     assert len(typed) == len(cols[0]) == 5

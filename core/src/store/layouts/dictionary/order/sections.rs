@@ -54,7 +54,7 @@ pub enum ValueColumn {
 
 impl ValueColumn {
     /// Every column, in the order of their fields in the dictionary child.
-    pub(crate) const ALL: [ValueColumn; 9] = [
+    pub const ALL: [ValueColumn; 9] = [
         ValueColumn::Boolean,
         ValueColumn::Int,
         ValueColumn::Decimal,
@@ -79,6 +79,11 @@ impl ValueColumn {
             ValueColumn::Date => "date",
             ValueColumn::TzOffset => "tz_offset",
         }
+    }
+
+    /// The column `name` spells, `None` for any other text.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|column| column.name() == name)
     }
 
     /// The rule the column's values follow, as its field's header names it:

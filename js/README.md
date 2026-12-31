@@ -227,7 +227,7 @@ Dictionary            Quads (s p o g)
 9  foaf:name
 ```
 
-Numbers are faster to compare than text. You can match and join with codes, and decode only the terms you need at the end.
+Numbers are faster to compare than text. You can match, filter and join with codes, and decode only the terms you need at the end.
 
 - Codes are sorted by the type of the term, then by its value. That is why 25 comes before 42.
 - A code only has a meaning in its own store.
@@ -267,6 +267,65 @@ friend.object.value;    // 'Bob'
 | --- | --- |
 | a column, or an array such as `[5, 6]` | exactly these codes |
 | `{ start: 5, end: 7 }` | the codes from 5 up to, but not including, 7 |
+| `[{ start: 1, end: 3 }, { start: 5, end: 7 }]` | the codes in any of these ranges, given in any order (what [`filterRanges`](#filters-over-code-ranges) answers). An empty array accepts nothing. |
+
+### Filters over code ranges
+
+Codes rank terms by type and then by value, so a numeric or date `FILTER` passes a few ranges of codes. `filterRanges` answers them for the whole dictionary, with no term decoded, as `passed` and `undecided`, two ascending arrays of half-open `{ start, end }` ranges; a code in neither fails. `passed` goes into a `keep` as it is:
+
+```javascript
+const age = 'http://xmlns.com/foaf/0.1/age';
+
+const { passed, undecided } = terms.filterRanges({ kind: 'num_lt', arg: '42' });
+store.countQuads(null, age, null, null, { keep: { o: passed } });    // 1: Bob, who is 25
+
+// The rows left to test: decode each distinct undecided code once
+const open = store.matchCodes(null, age, null, null, { keep: { o: undecided } });
+const alsoPass = [...new Set(open.o)].filter((code) => myFilter(terms.decode(code)));
+
+// A conjunction, ?age >= 18 && ?age < 42, is an array
+terms.filterRanges([{ kind: 'num_ge', arg: '18' }, { kind: 'num_lt', arg: '42' }]);
+```
+
+An undecided code is one whose term or value has to be read, or that a full SPARQL engine must judge, such as a number past the stored range: decode the undecided codes your rows hold and test their terms, as `myFilter` does.
+
+A predicate is a plain object `{ kind, arg, flags, case, asStr }`. Its kinds test a term's kind, datatype or language, compare numbers, dates and dateTimes, or search a text (`contains`, `regex`, …), and the last three keys are the text kinds' options; the `TermPredicate` type documents each. A malformed predicate throws a `TypeError`.
+
+### Type sections
+
+`sections()` answers which codes are of which type, as an array of plain objects in code order, one per term class and language tag or datatype: its `index`, `termClass`, `label` (the tag or the datatype IRI), `codes`, the `valued` part of them in value order and the `tail` of terms without a value, the value `column` and `columns` they fill, and `hasLongFractions`. `sectionOfCode(code)`, `findSection(termClass, label)`, `sectionsOfClass(termClass)` and `langRange(range)` (as `langMatches` decides: `{ passed, undecided }`) look sections up:
+
+```javascript
+const integers = terms.findSection('numeric', 'http://www.w3.org/2001/XMLSchema#integer');
+if (integers) {
+  // The rows with an xsd:integer
+  store.countQuads(null, age, null, null, { keep: { o: integers.codes } });    // 2
+}
+```
+
+### Values by code
+
+`valuesOfCodes(column, codes)` reads the values of literals by code, a row a code in the list's order, so an aggregate or an expression takes a number or a date with no term decoded; `valuesOfRange(column, { start, end })` reads them for a range of codes:
+
+```javascript
+const ages = store.matchCodes(null, age);
+const { length, values, validity } = terms.valuesOfCodes('int', ages.o);    // values is a BigInt64Array
+let sum = 0n, count = 0;
+for (let row = 0; row < length; row++) {
+  if (validity[row]) {    // 0 where the code has no value in the column
+    sum += values[row];
+    count++;
+  }
+}
+console.log(sum, count);    // 67n 2
+
+// A whole section's values, in value order
+for (const section of terms.sectionsOfClass('numeric')) {
+  terms.valuesOfRange(section.column, section.valued);
+}
+```
+
+The answer is a plain object that JS owns, with nothing to free. `values` is the typed array of the column's type, 0 at a null row: BigInts for `int` and for `datetime` (microseconds from 1970), so that no value rounds. A `decimal` is a 128-bit whole number of 10^-`scale`, as two BigInts a row, the low word first: row `i`'s is `(values[2 * i + 1] << 64n) | BigInt.asUintN(64, values[2 * i])`. The `ValueArrays` type documents each column's array and unit. An unknown column, a code outside the dictionary or a reversed range throws a `TypeError`.
 
 ### Large results
 

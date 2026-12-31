@@ -373,11 +373,24 @@ def test_keep_rejects_bad_specs(dictionary_store):
         {"p": [1 << 64]},
         {"p": (0, 1 << 64)},
         {"p": [1], 1: [2]},
+        {"o": [(1, 2), 3]},
+        {"o": [3, (1, 2)]},
+        {"o": [(1, 2, 3)]},
+        {"o": [[1, 2], [3, 4]]},
+        {"o": [(-1, 2)]},
+        {"o": [range(0, 4, 2)]},
     ]:
         with pytest.raises(ValueError):
             store.match_codes(keep=keep)
         with pytest.raises(ValueError):
             store.count_quads(keep=keep)
+    # The refusal says which item of a list of ranges is none.
+    message = (
+        "a keep of several code ranges holds ranges only: item 1 is no code range "
+        "(a range with step 1, or a 2-tuple (lo, hi))"
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        store.count_quads(keep={"o": [(1, 2), 3]})
     # A code past the dictionary, but inside the u64 code range, is a valid
     # keep that matches nothing.
     assert store.count_quads(keep={"p": [1 << 40]}) == 0

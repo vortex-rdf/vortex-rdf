@@ -64,12 +64,12 @@ can sort using disk, but the resulting store must still fit in memory.
 | RDF text in memory | Python [`from_rdf`](../python/src/serialize.rs#L105) or Java `fromRdf` ([`from_rdf`](../java/src/serialize.rs#L72)) | Resident store |
 | Rust quad stream | [`quads_stream_to_vortex_file`](../core/src/io/write/file.rs#L70) or [`quads_stream_to_vortex_writer`](../core/src/io/write/file.rs#L34) | File or bytes sent to a `VortexWrite` sink |
 | Rust quads | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L64) | Resident store |
-| JavaScript quads or text | `VortexRdfStore.fromQuads` or [`fromString`](../js/src/store.rs#L167-L168) | Resident store |
-| JavaScript RDF text | [`serializeRdf`](../js/src/lib.rs#L39-L40) | Store bytes |
+| JavaScript quads or text | `VortexRdfStore.fromQuads` or [`fromString`](../js/src/store.rs#L252-L253) | Resident store |
+| JavaScript RDF text | [`serializeRdf`](../js/src/lib.rs#L42-L43) | Store bytes |
 | Existing file | Rust [`from_file_in_memory`](../core/src/store/persist/open/file.rs#L84) or Python `VortexRdfStore(path, in_memory=True)` | Resident store |
 | Existing store | Rust [`to_bytes`](../core/src/store/persist/serialize.rs#L122), Python `to_bytes` or JavaScript `toBytes` | Store bytes |
 | Store bytes | `from_bytes` or `fromBytes` | Resident store |
-| Store bytes in JavaScript | [`deserializeRdf`](../js/src/lib.rs#L53-L54) | RDF text |
+| Store bytes in JavaScript | [`deserializeRdf`](../js/src/lib.rs#L56-L57) | RDF text |
 
 To select the Rust builder yourself, call
 [`SortedStreamBuilder::build_vortex_array`](../core/src/store/builders/sorted_stream.rs#L78)

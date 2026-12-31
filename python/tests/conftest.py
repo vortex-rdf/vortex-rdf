@@ -33,6 +33,10 @@ NAME = "<http://xmlns.com/foaf/0.1/name>"
 #: subject and a language-tagged object.
 PATTERNS = ({}, {"p": NAME}, {"s": "<http://ex.org/bob>"}, {"o": '"Bob"@en'})
 
+#: Core's typed terms: 26 triples of `<http://ex.org/v>` whose objects are of
+#: most term classes, 54 terms in all.
+TYPED_TERMS = Path(__file__).parents[2] / "core/src/tests/fixtures/typed-terms.nt"
+
 
 def u64s(col):
     """The values of a `U64Column`, read through its raw byte view, as a
@@ -115,6 +119,23 @@ def dictionary_store(request, vortex_files):
     """The fixture's Dictionary-layout store opened from its file (a mapped,
     file-backed dictionary) or loaded whole (an in-memory one)."""
     store = VortexRdfStore(vortex_files["dictionary"], in_memory=request.param == "in-memory")
+    assert store.term_dict().file_backed == (request.param == "file")
+    return store
+
+
+@pytest.fixture(scope="session")
+def typed_file(tmp_path_factory):
+    """`TYPED_TERMS` serialized under the Dictionary layout."""
+    out = tmp_path_factory.mktemp("typed") / "typed-terms.vortex"
+    serialize_rdf(TYPED_TERMS, out, layout="dictionary")
+    return out
+
+
+@pytest.fixture(params=["file", "in-memory"])
+def typed_store(request, typed_file):
+    """The typed terms' store opened from its file (a mapped, file-backed
+    dictionary) or loaded whole (an in-memory one)."""
+    store = VortexRdfStore(typed_file, in_memory=request.param == "in-memory")
     assert store.term_dict().file_backed == (request.param == "file")
     return store
 

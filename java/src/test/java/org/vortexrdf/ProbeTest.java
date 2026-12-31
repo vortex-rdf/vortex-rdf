@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.vortexrdf.Probe.Position;
+import org.vortexrdf.TermDictionary.CodeRange;
 
 /**
  * Probes through the native library: patterns whose positions are free, terms or codes, narrowed by keeps and a
@@ -323,6 +324,36 @@ class ProbeTest {
 		Probe kept = base.keep(Position.SUBJECT, codes);
 		codes[0] = 9;
 		assertEquals(base.keep(Position.SUBJECT, 7, 8), kept, "the keep copies its codes");
+	}
+
+	@Test
+	void aKeepOfRangesIsAValueOfItsRanges() {
+		Probe all = Probe.of(null, null, null, null);
+		Probe kept = all.keepRanges(Position.OBJECT, List.of(CodeRange.of(8, 10), CodeRange.of(13, 16)));
+		assertEquals("Probe[keep o {[8, 10), [13, 16)}]", kept.toString());
+		assertEquals("Probe[keep o {}]", all.keepRanges(Position.OBJECT, List.of()).toString());
+		Probe again = all.keepRanges(Position.OBJECT, List.of(CodeRange.of(8, 10), CodeRange.of(13, 16)));
+		assertEquals(kept, again);
+		assertEquals(kept.hashCode(), again.hashCode());
+		assertNotEquals(kept, all.keepRanges(Position.OBJECT, List.of(CodeRange.of(8, 10))));
+		assertNotEquals(all.keepRange(Position.OBJECT, 8, 10),
+				all.keepRanges(Position.OBJECT, List.of(CodeRange.of(8, 10))));
+		assertThrows(NullPointerException.class, () -> all.keepRanges(Position.OBJECT, null));
+		assertThrows(NullPointerException.class,
+				() -> all.keepRanges(Position.OBJECT, Arrays.asList(CodeRange.of(8, 10), null)));
+		assertThrows(NullPointerException.class, () -> all.keepRanges(null, List.of()));
+	}
+
+	@Test
+	void aCodeRangeIsAValueOfItsEnds() {
+		CodeRange range = CodeRange.of(8, 10);
+		assertEquals("[8, 10)", range.toString());
+		assertEquals(CodeRange.of(8, 10), range);
+		assertEquals(CodeRange.of(8, 10).hashCode(), range.hashCode());
+		assertNotEquals(CodeRange.of(8, 11), range);
+		assertNotEquals(CodeRange.of(7, 10), range);
+		assertThrows(IllegalArgumentException.class, () -> CodeRange.of(-1, 2));
+		assertThrows(IllegalArgumentException.class, () -> CodeRange.of(1, -2));
 	}
 
 	@Test

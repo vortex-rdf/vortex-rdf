@@ -160,6 +160,24 @@ grammar rejects. `DictReader::sections` returns the type section map, which
 tells an engine which codes are of which type without reading a term. See
 [dictionary predicates](matching.md#154-predicates-and-the-dictionary-handle).
 
+**In the bindings.** The section map, its lookups, a predicate's code ranges,
+a value column's values by code and a keep of several ranges go by these
+names. Term classes and value columns cross by core's names
+(`TermClass::name`, `ValueColumn::name`), and every lookup answers sections,
+each of which has its `index`.
+
+| Rust | Python | Java | JavaScript |
+|---|---|---|---|
+| `DictReader::sections` | `TermDict.sections()` → `TypeSections` (sized, iterable) | `TermDictionary.sections()` → `TypeSections` (`list()`) | `TermDict.sections()` → `TypeSection[]` |
+| `TypeSectionMap::section_of_code` | `TypeSections.section_of_code(code)` | `TypeSections.sectionOfCode(code)` | `TermDict.sectionOfCode(code)` |
+| `TypeSectionMap::find` | `TypeSections.find(term_class, label)` | `TypeSections.find(termClass, label)` | `TermDict.findSection(termClass, label)` |
+| `TypeSectionMap::sections_of_class` | `TypeSections.sections_of_class(term_class)` | `TypeSections.sectionsOfClass(termClass)` | `TermDict.sectionsOfClass(termClass)` |
+| `TypeSectionMap::lang_range` | `TypeSections.lang_range(range)` | `TypeSections.langRange(range)` | `TermDict.langRange(range)` |
+| `DictReader::filter_ranges` | `TermDict.filter_ranges(kind, arg, …)`, `TermDict.filter_ranges_all(predicates)` | `TermDictionary.filterRanges(predicate)`, `TermDictionary.filterRangesAll(predicates)` | `TermDict.filterRanges(predicate)`, of one predicate or an array of them |
+| `DictReader::values_of_codes` | `TermDict.values_of_codes(column, codes)` → `CodeValues` (a buffer, `validity`, `to_list()`) | `TermDictionary.valuesOfCodes(column, codes)` → `CodeValues` (an array by the column's type, `validity()`, `decimal(row)`) | `TermDict.valuesOfCodes(column, codes)` → `CodeValues` (a typed array by the column's type, `validity`) |
+| `DictReader::values_of_range` | `TermDict.values_of_range(column, codes)` → `CodeValues` | `TermDictionary.valuesOfRange(column, range)` → `CodeValues` | `TermDict.valuesOfRange(column, range)` → `CodeValues` |
+| `Keep::ranges` | a list of ranges in `keep` | `Probe.keepRanges(position, ranges)` | an array of ranges in `keep` |
+
 ## 2. Which runtime a read needs
 
 In-memory chunk streams run on the polling task. File streams can also
@@ -306,8 +324,11 @@ may descend with the code: those dates sort by their first moments,
 holds no value for the code in that column: a section's tail holds the terms
 whose values the column cannot (an integer past 64 bits, a date whose days
 from 1970 are past 32 bits, a dateTime finer than a microsecond), and an
-engine reads those from their spellings. The bindings offer `filter_codes`
-alone, neither `filter_ranges` nor the reads of values.
+engine reads those from their spellings. Each binding has `filter_ranges` and
+the reads of values under its own names
+([§1](#1-rows-as-columns-without-arrow)); JavaScript has no `filter_codes`,
+so a JavaScript engine decodes the codes a predicate leaves undecided and
+tests them itself.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the ranges a

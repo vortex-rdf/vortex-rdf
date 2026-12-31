@@ -74,6 +74,7 @@ def _code_takers(store):
         "U64Column": U64Column,
         "decode_many": term_dict.decode_many,
         "filter_codes": lambda codes: term_dict.filter_codes("is_iri", "", codes),
+        "values_of_codes": lambda codes: term_dict.values_of_codes("int", codes),
         "keep": lambda codes: store.count_quads(keep={"s": codes}),
         "take": column.take,
         "join_indices": column.join_indices,

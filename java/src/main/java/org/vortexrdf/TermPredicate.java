@@ -4,7 +4,8 @@ import java.util.Objects;
 
 /**
  * A SPARQL condition on a term, which a {@link TermDictionary} tests over term codes ({@link TermDictionary#filterCodes},
- * {@link TermDictionary#filterCodesAll}): a kind, its argument and the string kinds' options. The kinds are those of
+ * {@link TermDictionary#filterCodesAll}, {@link TermDictionary#filterRanges},
+ * {@link TermDictionary#filterRangesAll}): a kind, its argument and the string kinds' options. The kinds are those of
  * Python's {@code TermDict.filter_codes} (docs/matching.md, §15.4):
  *
  * <ul>

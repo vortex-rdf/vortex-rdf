@@ -5,7 +5,7 @@
 //!   default graph), and no array at all when no probe binds a term;
 //! - its codes: four, each the term code its position binds, or negative where it binds none;
 //! - its narrowing: its offset, its limit (negative for none) and its number of keeps, then each keep's position (0 to
-//!   3), kind ([`SET`] or [`RANGE`]), number of codes and codes.
+//!   3), kind ([`SET`], [`RANGE`] or [`RANGES`]), number of codes and codes.
 //!
 //! A read of one probe takes its codes as four arguments and its narrowing as an array, none when it narrows nothing
 //! ([`probe`]). A batch takes one array of specs: the number of probes, then each probe's codes and narrowing in turn
@@ -29,6 +29,9 @@ const SET: jlong = 0;
 
 /// A keep's kind: the half-open range from its first code to its second (`Probe.RANGE`).
 const RANGE: jlong = 1;
+
+/// A keep's kind: the half-open ranges its codes give in pairs, start then end (`Probe.RANGES`).
+const RANGES: jlong = 2;
 
 /// The fewest numbers a probe's spec holds: its four codes, then its narrowing's offset, limit and number of keeps.
 const LEAST_SPEC: usize = 7;
@@ -161,7 +164,8 @@ fn pattern(terms: &[Option<String>], codes: [jlong; 4]) -> Result<Probe, Failure
 }
 
 /// `probe` narrowed as `spec` says, read off it: its offset, its limit (negative for none) and its number of keeps,
-/// then each keep's position (0 to 3, `(s, p, o, g)`), kind ([`SET`] or [`RANGE`]), number of codes and codes.
+/// then each keep's position (0 to 3, `(s, p, o, g)`), kind ([`SET`], [`RANGE`] or [`RANGES`]), number of codes and
+/// codes.
 fn narrow(
     mut probe: Probe,
     spec: &mut impl ExactSizeIterator<Item = jlong>,
@@ -184,6 +188,10 @@ fn narrow(
         let keep = match (kind, codes.as_slice()) {
             (SET, _) => Keep::set(codes),
             (RANGE, &[start, end]) => Keep::range(start..end),
+            (RANGES, codes) => match codes.as_chunks::<2>() {
+                (pairs, []) => Keep::ranges(pairs.iter().map(|&[start, end]| start..end)),
+                _ => return Err(MALFORMED.into()),
+            },
             _ => return Err(MALFORMED.into()),
         };
         probe = probe.keep(column, keep);
@@ -254,6 +262,13 @@ mod tests {
         );
         let no_limit = probe(&[], [NONE; 4], Some(&[4, NONE, 0])).unwrap();
         assert_eq!(no_limit, Probe::default().window(4, None));
+        let several = [0, NONE, 1, 0, RANGES, 4, 8, 10, 13, 16];
+        let kept = Probe::default().keep(QuadColumn::S, Keep::ranges([8..10, 13..16]));
+        assert_eq!(probe(&[], [NONE; 4], Some(&several)).unwrap(), kept);
+        let of_no_range = probe(&[], [NONE; 4], Some(&[0, NONE, 1, 0, RANGES, 0])).unwrap();
+        let nothing = Keep::ranges([]);
+        assert!(nothing.is_empty());
+        assert_eq!(of_no_range, Probe::default().keep(QuadColumn::S, nothing));
     }
 
     #[test]
@@ -301,8 +316,9 @@ mod tests {
             vec![-1, NONE, 0],                       // a negative offset
             vec![0, NONE, -1],                       // a negative number of keeps
             vec![0, NONE, 1, 4, SET, 0],             // a keep at a fifth position
-            vec![0, NONE, 1, 0, 2, 0],               // a keep of an unknown kind
+            vec![0, NONE, 1, 0, 3, 0],               // a keep of an unknown kind
             vec![0, NONE, 1, 0, RANGE, 3, 1, 2, 3],  // a range of three codes
+            vec![0, NONE, 1, 0, RANGES, 3, 1, 2, 3], // ranges of three codes
             vec![0, NONE, 1, 0, SET, 1, -1],         // a negative code kept
             vec![0, NONE, 1, 0, SET, jlong::MAX, 1], // truncated set
         ] {

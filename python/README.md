@@ -264,8 +264,9 @@ store.get_quads(p=NAME, keep={"s": friends})
 | --- | --- |
 | a column, or a list such as `[5, 6]` | exactly these codes |
 | `range(5, 7)` or `(5, 7)` | the codes from 5 up to, but not including, 7 |
+| `[(1, 3), (5, 7)]` | the codes in any of these ranges, such as [`filter_ranges`](#filters-over-code-ranges) answers |
 
-A pair in parentheses is always a range, so write a set of two codes as a list. `terms.prefix_range("<http://ex.org/")` returns the range of all IRIs in a namespace, here `(5, 7)`.
+A pair in parentheses is always a range, so write a set of two codes as a list. A list of ranges may hold them in any order and overlapping; a list holds codes or ranges, not both (`ValueError`). `terms.prefix_range("<http://ex.org/")` returns the range of all IRIs in a namespace, here `(5, 7)`.
 
 ### Filtering codes
 
@@ -315,6 +316,68 @@ in_twenties = [TermPredicate("num_ge", "20"), TermPredicate("num_lt", "30")]
 passed, undecided = terms.filter_codes_all(in_twenties, candidates)
 terms.decode_many(passed)    # ['"25"^^<http://www.w3.org/2001/XMLSchema#integer>']
 ```
+
+### Filters over code ranges
+
+`filter_ranges(kind, arg, *, flags="", case=None, as_str=False)` and `filter_ranges_all(predicates)` decide the same conditions for the whole dictionary with no candidate list, from the order of its codes: `(passed, undecided)`, two ascending lists of half-open code ranges `(lo, hi)`.
+
+```python
+# Keep the passed ranges
+passed_ranges, undecided_ranges = terms.filter_ranges("num_lt", "42")
+store.count_quads(p=AGE, keep={"o": passed_ranges})    # 1: Bob, who is 25
+
+# Test only the undecided codes the rows hold
+rows = store.match_codes(p=AGE, keep={"o": undecided_ranges})
+to_test = sorted(memoryview(rows[2].distinct()).cast("Q"))
+also_passed, left_to_you = terms.filter_codes("num_lt", "42", to_test)
+```
+
+Every code of a passed range passes and every code in neither list fails, so `passed` goes into `keep` as it is, an empty list keeping nothing. An undecided code is one whose term or value has to be read, or that a full SPARQL engine must judge: test the undecided codes your rows hold with `filter_codes`, and those it leaves undecided with your own evaluator.
+
+### Type sections
+
+`sections()` tells which codes are of which type, read without a term:
+
+```python
+for section in terms.sections():
+    print(section.term_class, section.label, section.codes)
+
+# one of the lines: numeric http://www.w3.org/2001/XMLSchema#integer (3, 5)
+```
+
+It answers the dictionary's `TypeSections`: its codes ordered by type, a `TypeSection` per term class and language tag or datatype, each with its `index`, `term_class`, `label` (the tag or the datatype IRI), `codes`, the `valued` part of them in value order and the `tail` of terms without a value, the value `column` and `columns` they fill, and `has_long_fractions`. It is sized and iterable, and finds a section by code (`section_of_code`), by class and label (`find`), by class (`sections_of_class`) and by language range (`lang_range`, which answers `(passed, undecided)` as `langMatches` does). It is held in memory whether or not the store is, so no lookup reads the file.
+
+### Values by code
+
+`values_of_codes(column, codes)` and `values_of_range(column, codes)` read a value column by code with no term decoded, GIL released:
+
+```python
+objects = store.match_codes()[2]
+values = terms.values_of_codes("int", objects)
+values.to_list()                                 # [42, None, None, 25, None]
+raw = memoryview(values).cast(values.format)     # zero-copy, 0 at a null row
+is_set = values.validity                         # one byte a row, 1 where the row holds a value
+
+# A whole section's values, in value order
+for section in terms.sections():
+    if section.column is not None:
+        terms.values_of_range(section.column, section.valued)
+```
+
+- They answer a `CodeValues` with a row per code, in the order of the list (which may repeat and need not ascend) or ascending over a range (a `range` with step 1 or a 2-tuple `(lo, hi)`). An unknown column, a code outside the dictionary or a reversed range raises `ValueError`.
+- A row is null where the code has no value in the column. `memoryview(v).cast(v.format)` views the raw values without a copy, 0 or `False` at a null row, and `v.validity` is one byte a row, 1 where the row holds a value; `v.to_list()` gives Python objects, `None` at a null row.
+- With NumPy, `numpy.frombuffer(v, dtype)` with the dtype below is the same view, and `numpy.frombuffer(v.validity, "?")` its mask. The view keeps the values alive after the `CodeValues` and the store are gone.
+
+| Column | `format` | NumPy dtype | Value |
+| --- | --- | --- | --- |
+| `boolean` | `?` | `bool` | the truth value |
+| `int` | `q` | `int64` | the integer |
+| `decimal` | `q`, two items a row | `int64`, two items a row | a signed 128-bit whole number of 10^-`v.scale`, in the host's byte order (the low word first on a little-endian host); `to_list()` gives exact `decimal.Decimal`s, and `v.precision` is the most digits one has |
+| `float` | `f` | `float32` | the number |
+| `double`, `number` | `d` | `float64` | the number; `number` is the one another datatype's text spells |
+| `datetime` | `q` | `int64` | microseconds from 1970, in UTC where the dateTime has a timezone, else in local time |
+| `date` | `i` | `int32` | days from 1970, the day as written |
+| `tz_offset` | `h` | `int16` | the timezone, in minutes east of UTC |
 
 ### Joining columns
 

@@ -8,7 +8,8 @@ use std::io::{self, Read};
 use std::ops::Range;
 
 use jni::objects::{
-    Global, JByteArray, JByteBuffer, JIntArray, JLongArray, JObject, JObjectArray, JString,
+    Global, JByteArray, JByteBuffer, JIntArray, JLongArray, JObject, JObjectArray, JPrimitiveArray,
+    JString, TypeArray,
 };
 use jni::sys::{jbyte, jbyteArray, jint, jlong, jsize};
 use jni::{Env, EnvUnowned, JavaVM};
@@ -53,14 +54,40 @@ pub(crate) fn java_payload<'local>(
     Ok(array)
 }
 
+/// A Java array of `values`.
+pub(crate) fn java_array<'local, T: TypeArray>(
+    env: &mut Env<'local>,
+    values: &[T],
+) -> Result<JPrimitiveArray<'local, T>, Failure> {
+    let array = JPrimitiveArray::new(env, values.len())?;
+    array.set_region(env, 0, values)?;
+    Ok(array)
+}
+
 /// A `long[]` of `values`.
 pub(crate) fn java_longs<'local>(
     env: &mut Env<'local>,
     values: &[i64],
 ) -> Result<JLongArray<'local>, Failure> {
-    let array = JLongArray::new(env, values.len())?;
-    array.set_region(env, 0, values)?;
-    Ok(array)
+    java_array(env, values)
+}
+
+/// `{long[] passed, long[] undecided}`, each range's start then its end.
+pub(crate) fn java_ranges<'local>(
+    env: &mut Env<'local>,
+    passed: &[Range<u64>],
+    undecided: &[Range<u64>],
+) -> Result<JObjectArray<'local, JObject<'local>>, Failure> {
+    let answer = JObjectArray::<JObject>::new(env, 2, JObject::null())?;
+    for (slot, ranges) in [(0, passed), (1, undecided)] {
+        let ends: Vec<i64> = ranges
+            .iter()
+            .flat_map(|range| [range.start as i64, range.end as i64])
+            .collect();
+        let ends = java_longs(env, &ends)?;
+        answer.set_element(env, slot, &ends)?;
+    }
+    Ok(answer)
 }
 
 /// `count` codes of the `long[]` `codes` from `from`, each a term code; a negative one is no code, read as
