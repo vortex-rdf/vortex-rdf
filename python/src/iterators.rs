@@ -302,16 +302,17 @@ pub(crate) fn chunk_columns(names: &[String]) -> PyResult<Vec<QuadColumn>> {
             "columns names no column: name at least one of \"s\", \"p\", \"o\" or \"g\"",
         ));
     }
-    names
-        .iter()
-        .map(|name| {
-            QuadColumn::from_name(name).ok_or_else(|| {
-                PyValueError::new_err(format!(
-                    "unknown column {name:?}: expected \"s\", \"p\", \"o\" or \"g\""
-                ))
-            })
-        })
-        .collect()
+    names.iter().map(|name| column_named(name)).collect()
+}
+
+/// The column `name` names (`"s"`, `"p"`, `"o"` or `"g"`); `ValueError` for
+/// any other.
+pub(crate) fn column_named(name: &str) -> PyResult<QuadColumn> {
+    QuadColumn::from_name(name).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "unknown column {name:?}: expected \"s\", \"p\", \"o\" or \"g\""
+        ))
+    })
 }
 
 /// `(s, p, o, g)` code columns as returned by [`VortexRdfStore::match_codes`].

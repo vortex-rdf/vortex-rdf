@@ -105,7 +105,12 @@ gather completes before the cancel is observed, and raises `Cancelled`
 call, while the call waits for data, or, on file, while a read through the
 chunk probes yields between blocks of 65,536 rows; both bindings race their
 tokens, and run their batches of probes, through core's `blocking` module
-(the `blocking` feature).
+(the `blocking` feature). Python's `match_code_bounds` and
+`match_value_counts` given a token raise `Cancelled` when it is cancelled
+before the call, while the call waits for data, or, on file, between the
+blocks of 65,536 rows a pass reads and of the codes a search of boundaries
+finds ([matching.md §15.6](./matching.md#156-a-columns-bounds-and-value-counts)); a
+store in memory answers before a cancel raced with the call can land.
 
 A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and
@@ -211,6 +216,8 @@ sections, each of which has its `index`.
 | `columns::group_ids` | `U64Column.group_ids(*others)` → `(ids, first_rows)` | not exposed | not exposed |
 | `columns::fold_by_group` | `fold_by_group(values, group_ids, groups, *, validity=None)` → `GroupFold` (`sums` a `ValueSums`, or `None`) | not exposed | not exposed |
 | `columns::sum_selections` | `sum_selections(values, rows, offsets, *, all_but=False, validity=None)` → `SelectionSums` | not exposed | not exposed |
+| `VortexRdfStore::probe_code_bounds` | `match_code_bounds(s, p, o, g, *, column, …)` → `(least, greatest)`, or `None` | not exposed | not exposed |
+| `VortexRdfStore::probe_value_counts` | `match_value_counts(s, p, o, g, *, column, …)` → `(codes, counts)` | not exposed | not exposed |
 
 ## 2. Which runtime a read needs
 

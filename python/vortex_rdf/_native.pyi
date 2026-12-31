@@ -1099,6 +1099,56 @@ class VortexRdfStore:
         rows are known to exist. With a `cancel` token the count races it
         (`CancelToken`)."""
         ...
+    def match_code_bounds(
+        self,
+        s: Optional[_Position] = None,
+        p: Optional[_Position] = None,
+        o: Optional[_Position] = None,
+        g: Optional[_Position] = None,
+        *,
+        column: str,
+        keep: Optional[_KeepSpec] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        cancel: Optional[CancelToken] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """The least and the greatest code of `column` (``"s"``, ``"p"``,
+        ``"o"`` or ``"g"``) over the rows matching the pattern, as
+        ``(least, greatest)``, or None for a match with no row. `keep`,
+        `limit` and `offset` narrow the match as for `match_codes`; any other
+        `column` raises ``ValueError``. The read needs the Dictionary layout:
+        a store without term codes raises ``VortexRdfError``, never None.
+        With a `cancel` token the read races it (`CancelToken`): it raises
+        ``Cancelled`` when the token is cancelled before the call, while the
+        call waits for data, or, on file, between the blocks of 65,536 rows a
+        pass over the rows reads; a store in memory answers before a cancel
+        raced with the call can land."""
+        ...
+    def match_value_counts(
+        self,
+        s: Optional[_Position] = None,
+        p: Optional[_Position] = None,
+        o: Optional[_Position] = None,
+        g: Optional[_Position] = None,
+        *,
+        column: str,
+        keep: Optional[_KeepSpec] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        cancel: Optional[CancelToken] = None,
+    ) -> Tuple[U64Column, U64Column]:
+        """The distinct codes of `column` over the rows matching the pattern,
+        ascending, and the number of rows holding each, as
+        ``(codes, counts)``; two empty columns for a match with no row. The
+        arguments are those of `match_code_bounds`. The read needs the
+        Dictionary layout: a store without term codes raises
+        ``VortexRdfError``. With a `cancel` token the read races it
+        (`CancelToken`): it raises ``Cancelled`` when the token is cancelled
+        before the call, while the call waits for data, or, on file, between
+        the blocks of 65,536 rows a pass over the rows reads and of the codes
+        a search of boundaries finds; a store in memory answers before a
+        cancel raced with the call can land."""
+        ...
     def view_statistics(
         self,
         s: Optional[_Position] = None,
@@ -1194,7 +1244,8 @@ def fold_by_group(
     Lengths that differ, a group id not below `groups`, more groups than
     memory holds, and a buffer of other items than `values` and `validity`
     take raise ``ValueError``; an object that is no buffer raises
-    ``TypeError``."""
+    ``TypeError``. A negative `groups`, or one of 2**64 or more, raises
+    ``OverflowError``, as does such an int in a `group_ids` sequence."""
     ...
 
 def sum_selections(

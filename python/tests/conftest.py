@@ -36,6 +36,14 @@ PATTERNS = ({}, {"p": NAME}, {"s": "<http://ex.org/bob>"}, {"o": '"Bob"@en'})
 #: Core's typed terms: 26 triples of `<http://ex.org/v>` whose objects are of
 #: most term classes, 54 terms in all.
 TYPED_TERMS = Path(__file__).parents[2] / "core/src/tests/fixtures/typed-terms.nt"
+#: 12 triples of `<http://ex.org/v>` whose integer objects repeat, four
+#: subjects an object. Codes: 0 the default graph, 1..3 the integers 0, 1 and
+#: 2, 4..15 the subjects, 16 the predicate.
+REPEATS = [
+    f"<http://ex.org/s{i:02}> <http://ex.org/v> "
+    f'"{2 - i % 3}"^^<http://www.w3.org/2001/XMLSchema#integer> .'
+    for i in range(12)
+]
 
 
 def u64s(col):
@@ -137,6 +145,34 @@ def typed_store(request, typed_file):
     dictionary) or loaded whole (an in-memory one)."""
     store = VortexRdfStore(typed_file, in_memory=request.param == "in-memory")
     assert store.term_dict().file_backed == (request.param == "file")
+    return store
+
+
+@pytest.fixture(scope="session")
+def repeats_files(tmp_path_factory):
+    """`REPEATS` serialized under the Dictionary layout, with each secondary
+    index and with none, keyed by the index's name or `"no-index"`."""
+    directory = tmp_path_factory.mktemp("repeats")
+    return {
+        index or "no-index": serialized(
+            directory, index or "no-index", REPEATS, indexes=[index] if index else []
+        )
+        for index in [None, *INDEXES]
+    }
+
+
+@pytest.fixture(params=["file", "in-memory"])
+def repeats_residency(request):
+    return request.param
+
+
+@pytest.fixture(params=["no-index", *INDEXES])
+def repeats_store(request, repeats_files, repeats_residency):
+    """`REPEATS`' store, under each of `repeats_files`, opened from its file
+    or loaded whole."""
+    in_memory = repeats_residency == "in-memory"
+    store = VortexRdfStore(repeats_files[request.param], in_memory=in_memory)
+    assert store.term_dict().file_backed != in_memory
     return store
 
 

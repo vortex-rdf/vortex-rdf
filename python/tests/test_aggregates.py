@@ -1,29 +1,36 @@
 """The kernels of a grouped aggregate: the group ids of key columns, the fold
 of a value column by them, and sums over row selections. The rules are core's;
 these tests pin what crosses the boundary: every value type in, every partial
-and sum out, and the refusals."""
+and sum out, and the refusals. Then the two reads of a pattern's column, its
+code bounds and its value counts."""
 
 import ctypes
 import decimal
 import gc
 import sys
 from array import array
+from collections import Counter
 from decimal import Decimal
 
 import pytest
 
 from vortex_rdf import (
+    CancelToken,
+    Cancelled,
     GroupFold,
     SelectionSums,
     U64Column,
     ValueSums,
+    VortexRdfError,
     VortexRdfStore,
     fold_by_group,
     sum_selections,
 )
 
-from conftest import u64s
+from conftest import REPEATS, serialized, u64s
 
+#: The predicate of every triple of `REPEATS` and of the typed terms.
+V = "<http://ex.org/v>"
 #: The least and the greatest row of a group with no value.
 NO_ROW = 2**64 - 1
 
@@ -293,3 +300,80 @@ def test_a_fold_outlives_its_values(typed_file):
         gc.collect()
         assert view.tolist() == [9007199254740996, 19, 0]
         assert least.tolist() == [0, 1, NO_ROW]
+
+
+def counted(store, *pattern, **options):
+    """`match_value_counts` as two lists, the codes and their counts."""
+    codes, counts = store.match_value_counts(*pattern, **options)
+    assert isinstance(codes, U64Column) and isinstance(counts, U64Column)
+    return u64s(codes), u64s(counts)
+
+
+def test_bounds_and_value_counts_of_the_typed_terms(typed_store):
+    store = typed_store
+    assert store.match_code_bounds(None, V, column="o") == (1, 53)
+    assert counted(store, None, V, column="o") == ([*range(1, 26), 53], [1] * 26)
+    assert store.match_code_bounds(None, V, column="o", keep={"o": range(14, 19)}) == (14, 18)
+    assert store.match_code_bounds(None, V, column="s") == (26, 51)
+    assert store.match_code_bounds(None, V, column="p") == (52, 52)
+    assert counted(store, None, V, column="p") == ([52], [26])
+
+
+def test_bounds_and_value_counts_of_repeated_objects(repeats_store):
+    store = repeats_store
+    assert store.match_code_bounds(None, V, column="o") == (1, 3)
+    assert counted(store, None, V, column="o") == ([1, 2, 3], [4, 4, 4])
+    assert store.match_code_bounds(None, V, column="s") == (4, 15)
+    kept = {"o": range(2, 4)}
+    assert store.match_code_bounds(None, V, column="o", keep=kept) == (2, 3)
+    assert counted(store, None, V, column="o", keep=kept) == ([2, 3], [4, 4])
+    assert counted(store, None, V, column="o", keep={"s": [5, 7]}) == ([2, 3], [1, 1])
+    assert store.match_code_bounds(None, V, column="o", limit=0) is None
+    assert counted(store, None, V, column="o", limit=0) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "narrowed",
+    [
+        {},
+        {"p": V},
+        {"s": "<http://ex.org/s03>"},
+        {"p": V, "offset": 2, "limit": 5},
+        {"p": V, "keep": {"o": [(1, 2), (3, 4)]}},
+    ],
+    ids=["every-quad", "predicate", "subject", "window", "keep"],
+)
+def test_the_reads_agree_with_match_codes(repeats_store, narrowed):
+    rows = repeats_store.match_codes(**narrowed)
+    for column, codes in zip("spog", rows):
+        expected = sorted(Counter(u64s(codes)).items())
+        assert expected, "a case with no row compares nothing"
+        bounds = repeats_store.match_code_bounds(**narrowed, column=column)
+        assert bounds == (expected[0][0], expected[-1][0]), column
+        assert list(zip(*counted(repeats_store, **narrowed, column=column))) == expected, column
+
+
+def test_a_sum_from_the_value_counts(repeats_store):
+    d = repeats_store.term_dict()
+    codes, counts = repeats_store.match_value_counts(None, V, column="o")
+    values = d.values_of_codes("int", codes).to_list()
+    assert sum(value * count for value, count in zip(values, u64s(counts))) == 12
+    rows = d.values_of_codes("int", repeats_store.match_codes(None, V)[2])
+    assert in_one_group(rows).sums.to_list() == [12]
+
+
+@pytest.mark.parametrize("read", ["match_code_bounds", "match_value_counts"])
+def test_the_reads_refuse(repeats_files, tmp_path, read):
+    call = getattr(VortexRdfStore(repeats_files["no-index"]), read)
+    with pytest.raises(TypeError, match="column"):
+        call(None, V)
+    with pytest.raises(ValueError) as refusal:
+        call(None, V, column="x")
+    assert str(refusal.value) == 'unknown column "x": expected "s", "p", "o" or "g"'
+    token = CancelToken()
+    token.cancel()
+    with pytest.raises(Cancelled):
+        call(None, V, column="o", cancel=token)
+    strings = VortexRdfStore(serialized(tmp_path, "strings", REPEATS, layout="default"))
+    with pytest.raises(VortexRdfError, match="needs the Dictionary layout"):
+        getattr(strings, read)(None, V, column="o")
