@@ -158,10 +158,13 @@ class FromRdfTest {
 				() -> VortexRdfStore.fromRdf(new byte[0], "ntriples", "dictionary", List.of(), token));
 	}
 
-	/** The document is one a build reads for seconds, and the cancel comes a tenth of one after the call. */
+	/**
+	 * The document is one a build reads for half a second at the least, and the cancel comes a tenth of one after the
+	 * call. The document's end does not parse: a build that read on to it would say so.
+	 */
 	@Test
 	void aCancelStopsABuildUnderWay() throws InterruptedException {
-		byte[] data = LINE.repeat(1_000_000).getBytes(StandardCharsets.UTF_8);
+		byte[] data = (LINE.repeat(1_000_000) + "no RDF").getBytes(StandardCharsets.UTF_8);
 		CancelToken token = new CancelToken();
 		Thread canceller = new Thread(() -> {
 			try {
