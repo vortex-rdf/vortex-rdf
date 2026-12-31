@@ -418,6 +418,12 @@ pub(crate) enum Event {
     /// A located run's rows read at a checked column to check them, this
     /// many rows.
     CheckRead(u64),
+    /// The two ends of a sorted run read for one column's bounds: the first
+    /// and the last position of the probe's window of it, equal for one row.
+    RunEndsRead { first: u64, last: u64 },
+    /// One column of a probe's rows passed over for its bounds or its value
+    /// counts; `hashed` where the codes descended and a map counted them.
+    ColumnPassed { hashed: bool },
     /// A column's zone map read from its file, for a located run's checks, a
     /// reference index run's graph check, a keep's pass or a file filter's
     /// every-row zones.

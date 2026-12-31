@@ -145,6 +145,12 @@ impl Probe {
         }
     }
 
+    /// The code the probe's pattern binds `column` to, when it binds no term
+    /// ([`code_pattern`](Self::code_pattern)); `None` for a free column.
+    pub(super) fn bound_code(&self, column: QuadColumn) -> Option<TermCode> {
+        self.code_pattern()?.slots()[column.index()]
+    }
+
     /// The probe's pattern as codes, when it binds no term: what a located
     /// run is asked for.
     pub(crate) fn code_pattern(&self) -> Option<CodePattern> {

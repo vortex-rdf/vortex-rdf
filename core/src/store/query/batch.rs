@@ -1,11 +1,12 @@
 //! Probes: a pattern of terms or term codes ([`Slot`]), each with its own
-//! keeps and window, counted, matched to a view, or read as the bindings
-//! read them (code columns, or rows decoded to terms, whole or in chunks);
-//! batches of them answered in input order, a file-backed store overlapping
-//! the probes' I/O. A probe is answered from a located run when one answers
-//! its pattern (`query::located`), its terms looked up as codes first on a
-//! store whose rows are all in its term dictionary, and its keeps applied to
-//! the run where the run can apply them. [`Probe`] is defined in [`probe`].
+//! keeps and window, counted, matched to a view, or read as the bindings read
+//! them (code columns, or rows decoded to terms, whole or in chunks), or one
+//! column's bounds read; batches of them answered in input order, a
+//! file-backed store overlapping the probes' I/O. A probe is answered from a
+//! located run when one answers its pattern (`query::located`), its terms
+//! looked up as codes first on a store whose rows are all in its term
+//! dictionary, and its keeps applied to the run where the run can apply them.
+//! [`Probe`] is defined in [`probe`].
 //!
 //! [`Slot`]: crate::store::schema::Slot
 
@@ -21,6 +22,7 @@ use crate::error::Result;
 use crate::store::indexes::IndexType;
 use crate::store::layouts::Prepared;
 use crate::store::query::keep::in_column_order;
+use crate::store::query::located::{LocatedColumn, PASS_ROWS};
 use crate::store::read::chunks::check_batch;
 use crate::store::read::ending_at_error;
 use crate::store::schema::{QuadColumn, Slot, TermCode};
@@ -29,6 +31,7 @@ use crate::{CodeChunkStream, CodePattern, DictReader, Keep, SharedQuad, ViewStat
 use crate::store::IdsNeed;
 use crate::store::VortexRdfStore;
 
+mod column_pass;
 mod probe;
 
 pub use probe::Probe;
@@ -307,6 +310,51 @@ impl VortexRdfStore {
         self.matched_probe(probe, true)
             .await?
             .code_chunks(columns, batch_rows)
+    }
+
+    /// The least and the greatest code of `column` over one probe's rows, its
+    /// keeps and window applied: those of
+    /// [`probe_codes`](Self::probe_codes)' column, `None` where it has no
+    /// row. Codes rank the terms by type, then by value, so within the valued
+    /// codes of one of the dictionary's sections they are the least and the
+    /// greatest value. A column the pattern binds holds one code, so the
+    /// probe is only counted, as far as its first row; a located run with
+    /// nothing left to check, of a table that sorts the column, is read at
+    /// the window's two ends; any other probe's rows are passed over, that
+    /// column alone, a chunk at a time. An
+    /// [`InvalidOperation`](crate::VortexRdfError::InvalidOperation) on a
+    /// store whose rows are not all in its term dictionary.
+    pub async fn probe_code_bounds(
+        &self,
+        probe: &Probe,
+        column: QuadColumn,
+    ) -> Result<Option<(TermCode, TermCode)>> {
+        self.ensure_code_view("probe_code_bounds")?;
+        if self.has_pending_keeps() {
+            let resolved = self.resolved().await?;
+            return Box::pin(resolved.probe_code_bounds(probe, column)).await;
+        }
+        // Asked first: a probe taken as given builds no lookup future.
+        let coded = match self.coded_as_given(probe) {
+            Some(given) => Some(given),
+            None => self.coded(probe).await?,
+        };
+        let Some(coded) = coded else {
+            return Ok(None);
+        };
+        let probe: &Probe = &coded;
+        if let Some(code) = probe.bound_code(column) {
+            let limit = probe.limit.map_or(1, |limit| limit.min(1));
+            let first = probe.clone().window(probe.offset, Some(limit));
+            let held = self.count_probe(&first).await? > 0;
+            return Ok(held.then_some((code, code)));
+        }
+        let codes = match self.located_code_bounds(probe, column).await? {
+            Some(LocatedColumn::Answer(bounds)) => return Ok(bounds),
+            Some(LocatedColumn::Codes(codes)) => codes,
+            None => (self.matched_probe(probe, true).await?).code_chunks(&[column], PASS_ROWS)?,
+        };
+        column_pass::bounds(codes).await
     }
 
     /// One probe's rows, read whole: on a store whose rows are all in its

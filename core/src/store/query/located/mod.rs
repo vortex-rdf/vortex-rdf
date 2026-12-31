@@ -10,7 +10,8 @@
 //! A [`Probe`] is answered from a located run when one answers its pattern
 //! ([`count_probe`](VortexRdfStore::count_probe),
 //! [`probe_codes`](VortexRdfStore::probe_codes),
-//! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks)) and applies its
+//! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks),
+//! [`probe_code_bounds`](VortexRdfStore::probe_code_bounds)) and applies its
 //! keeps: by a bound slot's code, by a search of the slot the run sorts, by
 //! the rows a set or range lists in its slot's own index, or by a test
 //! of the run's rows, at most [`GAP_ROWS`](statistics::GAP_ROWS) of them.
@@ -25,16 +26,17 @@
 //! the pattern its pending ids are the matches of
 //! ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)).
 //!
-//! The run itself lives in eight modules: [`plan`] chooses the run that answers
+//! The run itself lives in nine modules: [`plan`] chooses the run that answers
 //! a pattern, [`keep`] applies a probe's keeps to it, [`listed`] reads a set or
 //! range keep of it from its slot's own index, [`run`] reads it, [`zoned`] by
 //! the zones its statistics class, [`column`] searches and reads its tables'
 //! columns, a file's or an in-memory base's alike, [`statistics`] asks the
 //! base's whole-column bounds and zone maps which of its rows its checks and
-//! keeps leave, and [`view`] reads a view's rows as one, where they are one run
-//! of base rows that no filter waits on. Only their file variants need the
-//! `file-io` feature: without it (wasm) an in-memory store locates runs as a
-//! native one does.
+//! keeps leave, [`view`] reads a view's rows as one, where they are one run of
+//! base rows that no filter waits on, and [`aggregate`] reads one column of a
+//! run for an aggregate over it, at the run's two ends where its table sorts
+//! the column. Only their file variants need the `file-io` feature: without it
+//! (wasm) an in-memory store locates runs as a native one does.
 
 use std::ops::Range;
 
@@ -203,7 +205,8 @@ impl CodePattern {
         }
     }
 
-    fn slots(&self) -> [Option<TermCode>; 4] {
+    /// The code each slot is bound to, `(s, p, o, g)`.
+    pub(in crate::store::query) fn slots(&self) -> [Option<TermCode>; 4] {
         [self.subject, self.predicate, self.object, self.graph]
     }
 }
@@ -568,6 +571,7 @@ impl VortexRdfStore {
     }
 }
 
+mod aggregate;
 mod column;
 mod keep;
 mod listed;
@@ -577,6 +581,7 @@ mod statistics;
 mod view;
 mod zoned;
 
+pub(in crate::store::query) use aggregate::{LocatedColumn, PASS_ROWS};
 pub(crate) use plan::LocatedTables;
 
 #[cfg(test)]

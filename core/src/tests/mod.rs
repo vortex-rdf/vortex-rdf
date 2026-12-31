@@ -11,6 +11,7 @@ use oxrdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
 use std::sync::OnceLock;
 
 mod adoption;
+mod aggregate_reads;
 mod atomic_write;
 mod batches;
 mod bound_slot_keeps;
