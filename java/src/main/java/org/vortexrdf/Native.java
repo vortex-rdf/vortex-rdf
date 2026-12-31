@@ -61,6 +61,18 @@ final class Native {
 	static native long[] viewStatistics(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
 			long token);
 
+	/**
+	 * The least and the greatest code of the position numbered {@code position} ({@link Probe.Position#ordinal}) over one
+	 * probe's rows, the probe crossing as {@link #count} takes it: two longs, least first, or none where it keeps no
+	 * row, which {@link CodeBounds#of} reads.
+	 */
+	static native long[] matchCodeBounds(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
+			int position, long token);
+
+	/** {codes, counts}: the distinct codes of a position over one probe's rows, as for {@link #matchCodeBounds}. */
+	static native long[][] matchValueCounts(long handle, String[] terms, long s, long p, long o, long g,
+			long[] narrowing, int position, long token);
+
 	/** The native objects held by handle and not yet freed, in this process: term and code streams. */
 	static native long openHandles();
 

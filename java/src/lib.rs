@@ -40,6 +40,7 @@ use convert::{
 };
 use engine::Store;
 use exceptions::{call, call_without_env};
+use folds::java_unsigned;
 use handles::{OPEN_HANDLES, Stream, cancel_token, store, token_of};
 use jni::EnvUnowned;
 use jni::objects::{
@@ -49,13 +50,16 @@ use jni::sys::{jboolean, jbyteArray, jint, jlong};
 use payload::Pace;
 use probes::{call_with_probe, java_probe, java_probes};
 use vortex_rdf_core::blocking::Token;
-use vortex_rdf_core::default_lookahead;
+use vortex_rdf_core::{QuadColumn, default_lookahead};
 
 /// A native call's failure: the store's own, or a JNI call's.
 type Failure = Box<dyn std::error::Error>;
 
 /// The code of a term the dictionary lacks: `VortexRdfStore.ABSENT`, past every dictionary.
 const ABSENT: jlong = jlong::MAX;
+
+/// The refusal of a position `Probe.Position` has no number for: a fault of the binding, not of the caller.
+const UNKNOWN_POSITION: &str = "an unknown position";
 
 /// The most rows a read hands over: what a Java `ArrayList` holds.
 const MAX_JAVA_LIST: usize = i32::MAX as usize - 8;
@@ -164,6 +168,68 @@ pub extern "system" fn Java_org_vortexrdf_Native_viewStatistics<'local>(
             env,
             &engine::statistics_longs(stats.rows, stats.distinct_counts),
         )
+    })
+}
+
+/// The column of the position `position` numbers, `Probe.Position.ordinal()`: 0 to 3, `(s, p, o, g)`.
+fn java_position(position: jint) -> Result<QuadColumn, Failure> {
+    let column = QuadColumn::ALL.get(usize::try_from(position).unwrap_or(usize::MAX));
+    Ok(*column.ok_or(UNKNOWN_POSITION)?)
+}
+
+/// The least and the greatest code of the column at `position` ([`java_position`]) over one probe's rows
+/// ([`java_probe`]), read racing the token ([`token_of`]): two `long`s, least first, or none where it keeps no row.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_matchCodeBounds<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+    terms: JObjectArray<'local, JString<'local>>,
+    s: jlong,
+    p: jlong,
+    o: jlong,
+    g: jlong,
+    narrowing: JLongArray<'local>,
+    position: jint,
+    token: jlong,
+) -> JLongArray<'local> {
+    call(&mut env, |env| {
+        let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
+        let column = java_position(position)?;
+        let token = token_of(token)?;
+        let bounds = store(h).code_bounds(probe, column, token.as_ref())?;
+        let codes = bounds.map_or_else(Vec::new, |(least, greatest)| vec![least, greatest]);
+        java_unsigned(env, &codes)
+    })
+}
+
+/// The distinct codes of the column at `position` over one probe's rows beside their row counts, `{codes, counts}`, the
+/// arguments those of [`Java_org_vortexrdf_Native_matchCodeBounds`].
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_matchValueCounts<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+    terms: JObjectArray<'local, JString<'local>>,
+    s: jlong,
+    p: jlong,
+    o: jlong,
+    g: jlong,
+    narrowing: JLongArray<'local>,
+    position: jint,
+    token: jlong,
+) -> JObjectArray<'local, JLongArray<'local>> {
+    call(&mut env, |env| {
+        let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
+        let column = java_position(position)?;
+        let token = token_of(token)?;
+        let (codes, counts) = store(h).value_counts(probe, column, token.as_ref())?;
+        let answer = JObjectArray::<JLongArray>::new(env, 2, JLongArray::null())?;
+        for (slot, values) in [(0, &codes), (1, &counts)] {
+            let values = java_unsigned(env, values)?;
+            answer.set_element(env, slot, &values)?;
+        }
+        Ok(answer)
     })
 }
 

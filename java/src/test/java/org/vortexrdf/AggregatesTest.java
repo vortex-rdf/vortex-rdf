@@ -7,25 +7,39 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.stream.LongStream;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.vortexrdf.Probe.Position;
 import org.vortexrdf.TermDictionary.CodeRange;
 
 /**
- * The kernels of a grouped aggregate through the native library: the group ids of key columns, the fold of values by
- * them and the sums over row selections. The rules are core's; these tests pin what crosses: every type of values in,
- * every partial and sum out, and the refusals. The values read are those of core's typed terms
- * (core/src/tests/fixtures/typed-terms.nt), and every literal is worked out by hand from them; Python's tests hold the
- * same.
+ * The kernels of a grouped aggregate through the native library (the group ids of key columns, the fold of values by
+ * them and the sums over row selections) and the two reads of a probe's column (its code bounds and value counts). The
+ * rules are core's; these tests pin what crosses: every type of values in, every partial, sum, code and count out, and
+ * the refusals. The values read are those of core's typed terms (core/src/tests/fixtures/typed-terms.nt) and of the
+ * stores of repeated objects (tests/common/mod.rs), and every literal is worked out by hand from them; Python's tests
+ * hold the same.
  */
 class AggregatesTest {
 	/** The least and the greatest row of a group with no value. */
 	private static final long NO_ROW = -1;
+
+	/** The predicate of every quad of the typed terms and of the repeated objects. */
+	private static final String V = "<http://ex.org/v>";
+
+	/** Every quad of the typed terms and of the repeated objects. */
+	private static final Probe OF_V = Probe.of(null, V, null, null);
 
 	@BeforeAll
 	static void loadOracle() throws IOException {
@@ -66,6 +80,119 @@ class AggregatesTest {
 		assertArrayEquals(nulls, got.nulls());
 		assertArrayEquals(new boolean[counts.length], got.overflowed());
 		assertEquals(counts.length, got.length());
+	}
+
+	private static void assertBounds(long least, long greatest, VortexRdfStore store, Probe probe, Position position) {
+		assertEquals(Optional.of(new CodeBounds(least, greatest)), store.matchCodeBounds(probe, position));
+	}
+
+	private static void assertValueCounts(long[] codes, long[] counts, VortexRdfStore store, Probe probe,
+			Position position) {
+		ValueCounts got = store.matchValueCounts(probe, position);
+		assertArrayEquals(codes, got.codes());
+		assertArrayEquals(counts, got.counts());
+		assertEquals(codes.length, got.length());
+	}
+
+	/** The object codes of the rows a probe keeps, of at most 16 rows. */
+	private static long[] objects(VortexRdfStore store, Probe probe) {
+		ByteBuffer rows = ByteBuffer.allocateDirect(16 * VortexRdfStore.ROW_BYTES).order(ByteOrder.nativeOrder());
+		long[] objects = new long[store.matchCodes(probe, rows, 16)];
+		for (int row = 0; row < objects.length; row++) {
+			objects[row] = rows.getLong(row * VortexRdfStore.ROW_BYTES + 16);
+		}
+		return objects;
+	}
+
+	/** The bounds and value counts of the typed terms' positions, each object one row's. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void boundsAndValueCountsOfTheTypedTerms(boolean inMemory) {
+		try (VortexRdfStore store = open(inMemory)) {
+			assertBounds(1, 53, store, OF_V, Position.OBJECT);
+			long[] objects = LongStream.concat(LongStream.range(1, 26), LongStream.of(53)).toArray();
+			long[] once = LongStream.generate(() -> 1).limit(26).toArray();
+			assertValueCounts(objects, once, store, OF_V, Position.OBJECT);
+			assertBounds(14, 18, store, OF_V.keepRange(Position.OBJECT, 14, 19), Position.OBJECT);
+			assertBounds(26, 51, store, OF_V, Position.SUBJECT);
+			assertBounds(52, 52, store, OF_V, Position.PREDICATE);
+			assertValueCounts(longs(52), longs(26), store, OF_V, Position.PREDICATE);
+		}
+	}
+
+	/** Rows that repeat a code count under it, after a probe's keeps and window. */
+	@ParameterizedTest
+	@CsvSource({ "repeats-copy, false", "repeats-copy, true", "repeats-reference, false", "repeats-reference, true" })
+	void boundsAndValueCountsOfRepeatedObjects(String name, boolean inMemory) {
+		try (VortexRdfStore store = VortexRdfStoreTest.open(name, inMemory)) {
+			assertBounds(1, 3, store, OF_V, Position.OBJECT);
+			assertValueCounts(longs(1, 2, 3), longs(4, 4, 4), store, OF_V, Position.OBJECT);
+			assertBounds(4, 15, store, OF_V, Position.SUBJECT);
+			Probe range = OF_V.keepRange(Position.OBJECT, 2, 4);
+			assertBounds(2, 3, store, range, Position.OBJECT);
+			assertValueCounts(longs(2, 3), longs(4, 4), store, range, Position.OBJECT);
+			assertValueCounts(longs(2, 3), longs(1, 1), store, OF_V.keep(Position.SUBJECT, 5, 7), Position.OBJECT);
+			assertEquals(Optional.empty(), store.matchCodeBounds(OF_V.limit(0), Position.OBJECT));
+			assertValueCounts(longs(), longs(), store, OF_V.limit(0), Position.OBJECT);
+		}
+	}
+
+	/** A column's sum is each code's value times its count, the sum of a fold of its rows' values. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aSumFromTheValueCounts(boolean inMemory) {
+		try (VortexRdfStore store = VortexRdfStoreTest.open("repeats-copy", inMemory)) {
+			TermDictionary dictionary = store.dictionary().get();
+			ValueCounts objects = store.matchValueCounts(OF_V, Position.OBJECT);
+			long[] values = dictionary.valuesOfCodes(ValueColumn.INT, objects.codes()).longs();
+			long sum = 0;
+			for (int i = 0; i < objects.length(); i++) {
+				sum += values[i] * objects.counts()[i];
+			}
+			assertEquals(12, sum);
+
+			CodeValues rows = dictionary.valuesOfCodes(ValueColumn.INT, objects(store, OF_V));
+			GroupFold fold = Columns.foldByGroup(rows, new long[rows.length()], 1);
+			assertArrayEquals(longs(12), fold.sums().get().longs());
+		}
+	}
+
+	/** A store without a dictionary has no codes, so each read refuses it rather than answer that no row is there. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aStoreWithoutADictionaryRefusesTheReads(boolean inMemory) {
+		try (VortexRdfStore store = VortexRdfStoreTest.open("default", inMemory)) {
+			Probe every = Probe.of(null, null, null, null);
+			List<Executable> reads = List.of(() -> store.matchCodeBounds(every, Position.OBJECT),
+					() -> store.matchValueCounts(every, Position.OBJECT));
+			for (Executable read : reads) {
+				String message = assertThrows(VortexException.class, read).getMessage();
+				assertTrue(message.contains("needs the Dictionary layout"), message);
+			}
+		}
+	}
+
+	/** A read given a token answers as one given none, and throws once the token is cancelled. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aCancelledReadThrows(boolean inMemory) {
+		try (VortexRdfStore store = open(inMemory)) {
+			CancelToken token = new CancelToken();
+			assertEquals(Optional.of(new CodeBounds(1, 53)), store.matchCodeBounds(OF_V, Position.OBJECT, token));
+			assertEquals(26, store.matchValueCounts(OF_V, Position.OBJECT, token).length());
+			token.cancel();
+			assertThrows(CancellationException.class, () -> store.matchCodeBounds(OF_V, Position.OBJECT, token));
+			assertThrows(CancellationException.class, () -> store.matchValueCounts(OF_V, Position.OBJECT, token));
+		}
+	}
+
+	/** A closed store refuses each read, as it does every read. */
+	@Test
+	void aClosedStoreRefusesTheReads() {
+		VortexRdfStore store = open(false);
+		store.close();
+		assertThrows(IllegalStateException.class, () -> store.matchCodeBounds(OF_V, Position.OBJECT));
+		assertThrows(IllegalStateException.class, () -> store.matchValueCounts(OF_V, Position.OBJECT));
 	}
 
 	/** Groups are numbered as first seen, by every key column at once; a negative code is a group as any other. */
@@ -169,6 +296,12 @@ class AggregatesTest {
 			SelectionSums decimal = Columns.sumSelections(decimals, longs(0, 1), longs(0, 2), false);
 			assertSelections(longs(2), longs(0), decimal);
 			assertEquals(new BigDecimal("0.75"), decimal.sums().get().decimal(0));
+
+			// A negative sum: the high word holds the sign.
+			decimal = Columns.sumSelections(decimals, longs(0), longs(0, 1), false);
+			assertSelections(longs(1), longs(0), decimal);
+			assertEquals(new BigDecimal("-0.50"), decimal.sums().get().decimal(0));
+			assertArrayEquals(longs(-50, -1), decimal.sums().get().decimalWords());
 
 			CodeValues dates = range(store, ValueColumn.DATE, 20, 25);
 			SelectionSums date = Columns.sumSelections(dates, longs(0, 1), longs(0, 2), false);
@@ -280,7 +413,10 @@ class AggregatesTest {
 		assertOtherType("these sums are read with longs(), not decimalWords()", longs::decimalWords);
 	}
 
-	/** A kind no values have, values of another kind and half a decimal are the binding's faults, not the caller's. */
+	/**
+	 * A kind no values have, values of another kind, half a decimal, a position no pattern has and bounds of one code are
+	 * the binding's faults, not the caller's.
+	 */
 	@Test
 	void whatTheJavaSideNeverSendsIsAFault() {
 		long[] none = {};
@@ -294,5 +430,17 @@ class AggregatesTest {
 				() -> Native.sumSelections(new long[3], decimals, null, none, new long[1], false)).getMessage();
 		assertEquals("malformed values of a fold", message);
 		assertThrows(VortexException.class, () -> Native.foldByGroup(new int[0], decimals, null, none, 0));
+		assertThrows(VortexException.class, () -> CodeBounds.of(longs(1)));
+		try (VortexRdfStore store = open(false)) {
+			long any = VortexRdfStore.NONE;
+			for (int position : new int[] { -1, 4 }) {
+				message = assertThrows(VortexException.class, () -> store.call(
+						h -> Native.matchCodeBounds(h, null, any, any, any, any, null, position, 0))).getMessage();
+				assertEquals("an unknown position", message);
+				message = assertThrows(VortexException.class, () -> store.call(
+						h -> Native.matchValueCounts(h, null, any, any, any, any, null, position, 0))).getMessage();
+				assertEquals("an unknown position", message);
+			}
+		}
 	}
 }

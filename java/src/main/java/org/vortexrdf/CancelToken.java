@@ -11,7 +11,10 @@ import java.lang.ref.Reference;
  *
  * <p>The reads that take one are {@link VortexRdfStore#count(Probe, CancelToken)},
  * {@link VortexRdfStore#countMany(java.util.List, int, CancelToken)} (the batch as one read),
- * {@link VortexRdfStore#matchCodes(Probe, java.nio.ByteBuffer, int, CancelToken)}, and
+ * {@link VortexRdfStore#matchCodes(Probe, java.nio.ByteBuffer, int, CancelToken)},
+ * {@link VortexRdfStore#viewStatistics(Probe, CancelToken)},
+ * {@link VortexRdfStore#matchCodeBounds(Probe, Probe.Position, CancelToken)},
+ * {@link VortexRdfStore#matchValueCounts(Probe, Probe.Position, CancelToken)}, and
  * {@link VortexRdfStore#iterateQuads(Probe, int, CancelToken)} and
  * {@link VortexRdfStore#matchCodeChunks(Probe, int, CancelToken)}, whose match and each chunk race it. Its native flag
  * is freed once this token becomes unreachable; the iterators it serves keep their own hold on the flag.

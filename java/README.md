@@ -127,7 +127,7 @@ A store of the `dictionary` layout keeps each term once in a dictionary sorted b
 - A code is a non-negative `long`; a negative one, such as `VortexRdfStore.NONE` (`-1`), is a free position.
 - `encode` answers `VortexRdfStore.ABSENT` for a term the store lacks: a code past every dictionary, which matches nothing, so it can go into a probe as it is.
 
-A code or a keep raises `VortexException` on a store without a dictionary, which `store.dictionary()` tells in advance; so do `matchCodes` and `matchCodeChunks`, which hand out codes. A count of a pattern with every position free reads no code, and answers on every layout.
+A code or a keep raises `VortexException` on a store without a dictionary, which `store.dictionary()` tells in advance; so do `matchCodes`, `matchCodeChunks`, `matchCodeBounds` and `matchValueCounts`, which hand out codes. A count of a pattern with every position free reads no code, and answers on every layout.
 
 ```java
 TermDictionary dict = store.dictionary().orElseThrow();       // absent for other layouts
@@ -158,6 +158,18 @@ try (CodeChunks chunks = store.matchCodeChunks(byName)) {
 - `matchCodeChunks` reads a whole match into the same kind of buffer, the next rows each call, with no offset to keep, and reads each row once; close it, or drain it, when done. Read a long match this way rather than in windows.
 - A pattern that cannot match gives no rows, not an error: `ABSENT`, a code past the dictionary, or a literal in the subject position.
 - `countCodes(s, p, o, g)`, `matchCodes(s, p, o, g, offset, out, maxRows)` and `matchCodeChunks(s, p, o, g)` read the probe `Probe.ofCodes(s, p, o, g)`.
+
+`matchCodeBounds` and `matchValueCounts` read one position of a probe's rows without handing the rows over, so `MIN`, `MAX`, `COUNT` and `SUM` of a pattern's variable take no loop over its rows:
+
+```java
+Probe names = Probe.of(null, "<http://xmlns.com/foaf/0.1/name>", null, null);
+Optional<CodeBounds> ends = store.matchCodeBounds(names, Probe.Position.OBJECT);  // least() and greatest(), empty for no row
+ValueCounts objects = store.matchValueCounts(names, Probe.Position.OBJECT);       // codes() ascending, counts() their rows
+```
+
+- Both take any probe, with its keeps and window, and count rows: a sum over the position is each code's value (`valuesOfCodes`) times its count.
+- Codes rank terms by type, then by value, so the bounds are the least and the greatest value only within the `valued()` codes of one `TypeSection`.
+- A probe with no row has empty bounds and no codes. A store without a dictionary raises `VortexException` instead.
 
 When a store can locate a probe's rows by binary search, a probe is one located run: a prefix of the quad table's `(s, p, o, g)` order, with `secondary-by-copy` one of the predicate- and object-led orders, or with `secondary-by-reference` a predicate's or an object's rows, which its reference index lists in the quad table's order, in a file or in memory. A probe binding codes alone needs no dictionary search; one binding terms needs one search per term, on a store whose rows are all in its dictionary (a term the dictionary lacks matches nothing). Its keeps narrow the run: a keep on a bound position by its code, one on the position the run is sorted by (the first after the bound ones) by binary search, a set of objects on a predicate's reference run (or of predicates on an object's) by reading those codes' own runs in their reference index, merged in the run's order, where that costs less than testing the rows the probe reads (64 rows of the run a code, and 2 a row the codes list), and any other by testing the run's rows. Any other probe takes the general match, which returns the same rows, and so does one with a keep the general match looks up for less than that test: a keep on the position the run is sorted by, or on the subject of a reference run, which it searches, over more than 64 rows of the run a code, or a set of subjects, which it locates, over more than 64 rows a subject; on a `secondary-by-copy` order, only while the general match looks them up rather than reading the whole run: up to 64 codes searched or subjects located, plus one per 128 rows of the run. A pattern with a bound slot past the located prefix (a bound graph after a free position) checks the run's rows against it, a zone at a time: the store's statistics settle most zones whole (none of their rows hold the graph, or all do), so a count reads only the zones holding the graph among other graphs, on their encoding, and a window reads only those zones' rows. A first window that the run's first 4,096 rows fill, such as a 64-row first page, is read from those rows without asking the statistics. Every `matchCodes` window still finds its place anew, while `matchCodeChunks` reads each row it checks once.
 
@@ -280,7 +292,9 @@ try (QuadIterator rows = store.iterateQuads(names, VortexRdfStore.DEFAULT_BATCH_
 cancel.cancel();                                         // from any thread: the reads racing it stop
 ```
 
-`count`, `countMany`, `matchCodes`, `iterateQuads`, `matchCodeChunks` and `viewStatistics` take a `CancelToken`, one token serving any number of reads, of any stores, on any threads. Once it is cancelled, a read waiting for data stops there (on file, at the next split boundary or block of 65,536 rows) and throws `java.util.concurrent.CancellationException`, a `countMany` dropping every probe in flight; an iterator throws so at its next chunk and then answers no more rows; and a read given the token later throws before it reads. A result already complete is returned. Without a token, or with `null`, a read is not raced, and it runs on the calling thread, except `countMany`'s probes, which always run as tasks of their own.
+`count`, `countMany`, `matchCodes`, `iterateQuads`, `matchCodeChunks`, `viewStatistics`, `matchCodeBounds` and `matchValueCounts` take a `CancelToken`, one token serving any number of reads, of any stores, on any threads. Once it is cancelled, a read waiting for data stops there (on file, at the next split boundary or block of 65,536 rows) and throws `java.util.concurrent.CancellationException`, a `countMany` dropping every probe in flight; an iterator throws so at its next chunk and then answers no more rows; and a read given the token later throws before it reads. A result already complete is returned. Without a token, or with `null`, a read is not raced, and it runs on the calling thread, except `countMany`'s probes, which always run as tasks of their own.
+
+A cancel of `matchCodeBounds` or `matchValueCounts` lands before the call, while the call waits for data, or, on file, between the blocks of 65,536 rows a pass reads, or of the codes whose searches cost as much (the value counts alone search); on a store in memory the read runs in one step, so a cancel stops it only before it starts.
 
 ## Threads, memory and lifetime
 

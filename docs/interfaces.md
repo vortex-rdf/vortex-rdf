@@ -106,10 +106,12 @@ call, while the call waits for data, or, on file, while a read through the
 chunk probes yields between blocks of 65,536 rows; both bindings race their
 tokens, and run their batches of probes, through core's `blocking` module
 (the `blocking` feature). Python's `match_code_bounds` and
-`match_value_counts` given a token raise `Cancelled` when it is cancelled
-before the call, while the call waits for data, or, on file, between the
-blocks of 65,536 rows a pass reads and of the codes a search of boundaries
-finds ([matching.md §15.6](./matching.md#156-a-columns-bounds-and-value-counts)); a
+`match_value_counts`, and Java's `matchCodeBounds` and `matchValueCounts`,
+given a token raise `Cancelled` (Java: `CancellationException`) when it is
+cancelled before the call, while the call waits for data, or, on file,
+between the blocks of 65,536 rows a pass reads and of the codes a search of
+boundaries finds
+([matching.md §15.6](./matching.md#156-a-columns-bounds-and-value-counts)); a
 store in memory answers before a cancel raced with the call can land.
 
 A `Probe` binds each position to a term or to its code (`Slot`; a
@@ -216,8 +218,8 @@ sections, each of which has its `index`.
 | `columns::group_ids` | `U64Column.group_ids(*others)` → `(ids, first_rows)` | `Columns.groupIds(columns...)` → `GroupIds` (`ids()`, `firstRows()`, `groups()`) | not exposed |
 | `columns::fold_by_group` | `fold_by_group(values, group_ids, groups, *, validity=None)` → `GroupFold` (`sums` a `ValueSums`, or `None`) | `Columns.foldByGroup(values, groupIds, groups)`, of an array `(values, validity, groupIds, groups)` → `GroupFold` (`sums()` an `Optional<ValueSums>`) | not exposed |
 | `columns::sum_selections` | `sum_selections(values, rows, offsets, *, all_but=False, validity=None)` → `SelectionSums` | `Columns.sumSelections(values, rows, offsets, allBut)`, of an array `(values, validity, rows, offsets, allBut)` → `SelectionSums` | not exposed |
-| `VortexRdfStore::probe_code_bounds` | `match_code_bounds(s, p, o, g, *, column, …)` → `(least, greatest)`, or `None` | not exposed | not exposed |
-| `VortexRdfStore::probe_value_counts` | `match_value_counts(s, p, o, g, *, column, …)` → `(codes, counts)` | not exposed | not exposed |
+| `VortexRdfStore::probe_code_bounds` | `match_code_bounds(s, p, o, g, *, column, …)` → `(least, greatest)`, or `None` | `matchCodeBounds(probe, position)` → `Optional<CodeBounds>` | not exposed |
+| `VortexRdfStore::probe_value_counts` | `match_value_counts(s, p, o, g, *, column, …)` → `(codes, counts)` | `matchValueCounts(probe, position)` → `ValueCounts` (`codes()`, `counts()`, `length()`) | not exposed |
 
 ## 2. Which runtime a read needs
 

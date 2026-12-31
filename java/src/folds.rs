@@ -202,7 +202,7 @@ fn unsigned(env: &Env<'_>, array: &JLongArray<'_>) -> Result<Vec<u64>, Failure> 
 }
 
 /// A `long[]` of the 64 bits of `values`.
-fn java_unsigned<'local>(
+pub(crate) fn java_unsigned<'local>(
     env: &mut Env<'local>,
     values: &[u64],
 ) -> Result<JLongArray<'local>, Failure> {

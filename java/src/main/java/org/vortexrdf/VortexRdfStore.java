@@ -538,6 +538,84 @@ public final class VortexRdfStore implements AutoCloseable {
 		}
 	}
 
+	/**
+	 * {@return the least and the greatest code a position holds over a probe's rows, those it keeps of its match, within
+	 * its window; empty where it keeps none} They are those of the codes {@link #matchCodes} writes at that position. A
+	 * position the pattern binds holds one code, so the probe is only counted, as far as its first row; a run found by
+	 * binary search that ascends in the position is read at its two ends; otherwise the position's codes are passed over.
+	 * Needs a {@code dictionary} store.
+	 *
+	 * @param probe the pattern and what to keep of its match
+	 * @param position the position whose codes to bound
+	 * @throws VortexException on a store without a dictionary
+	 */
+	public Optional<CodeBounds> matchCodeBounds(Probe probe, Probe.Position position) {
+		return matchCodeBounds(probe, position, null);
+	}
+
+	/**
+	 * {@return {@link #matchCodeBounds(Probe, Probe.Position)}, read racing a cancel token}
+	 *
+	 * @param probe the pattern and what to keep of its match
+	 * @param position the position whose codes to bound
+	 * @param cancel the token the call races, or {@code null} for none
+	 * @throws VortexException on a store without a dictionary
+	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the read is done
+	 */
+	public Optional<CodeBounds> matchCodeBounds(Probe probe, Probe.Position position, CancelToken cancel) {
+		int column = position.ordinal();
+		String[] terms = probe.terms();
+		long[] narrowing = probe.narrowing();
+		long token = CancelToken.handle(cancel);
+		long[] longs;
+		try {
+			longs = call(h -> Native.matchCodeBounds(h, terms, probe.code(0), probe.code(1), probe.code(2),
+					probe.code(3), narrowing, column, token));
+		} finally {
+			Reference.reachabilityFence(cancel);
+		}
+		return CodeBounds.of(longs);
+	}
+
+	/**
+	 * {@return the distinct codes a position holds over a probe's rows, ascending, each beside the number of rows holding
+	 * it; none where the probe keeps no row} They count the codes {@link #matchCodes} writes at that position, so a sum
+	 * over the position is each code's value times its count. A position the pattern binds holds one code, so the probe
+	 * is only counted; a sorted run of many rows a code is searched for where each code ends; otherwise the position's
+	 * codes are passed over, in memory that follows the distinct codes. Needs a {@code dictionary} store.
+	 *
+	 * @param probe the pattern and what to keep of its match
+	 * @param position the position whose codes to count
+	 * @throws VortexException on a store without a dictionary
+	 */
+	public ValueCounts matchValueCounts(Probe probe, Probe.Position position) {
+		return matchValueCounts(probe, position, null);
+	}
+
+	/**
+	 * {@return {@link #matchValueCounts(Probe, Probe.Position)}, read racing a cancel token}
+	 *
+	 * @param probe the pattern and what to keep of its match
+	 * @param position the position whose codes to count
+	 * @param cancel the token the call races, or {@code null} for none
+	 * @throws VortexException on a store without a dictionary
+	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the read is done
+	 */
+	public ValueCounts matchValueCounts(Probe probe, Probe.Position position, CancelToken cancel) {
+		int column = position.ordinal();
+		String[] terms = probe.terms();
+		long[] narrowing = probe.narrowing();
+		long token = CancelToken.handle(cancel);
+		long[][] answer;
+		try {
+			answer = call(h -> Native.matchValueCounts(h, terms, probe.code(0), probe.code(1), probe.code(2),
+					probe.code(3), narrowing, column, token));
+		} finally {
+			Reference.reachabilityFence(cancel);
+		}
+		return new ValueCounts(answer[0], answer[1]);
+	}
+
 	// ---- the same reads of a pattern: of terms, or of codes ----
 
 	/**

@@ -14,7 +14,7 @@ use vortex_buffer::Buffer;
 use vortex_rdf_core::blocking::{Batch, Token, pull, runtime};
 use vortex_rdf_core::{
     CodeValues, DictReader, DictSnapshot, FilterRanges, KindRanges, Probe, QuadColumn, Result,
-    TermPredicate, TypeSectionMap, ValueColumn, VortexRdfError, VortexRdfStore,
+    TermCode, TermPredicate, TypeSectionMap, ValueColumn, VortexRdfError, VortexRdfStore,
 };
 
 use crate::payload::{Limits, Payload, ROW_BYTES, encode_lookup, write_rows};
@@ -115,6 +115,34 @@ impl Store {
         let store = Arc::clone(&self.store);
         pull(runtime(), token, async move {
             store.probe_statistics(&probe).await
+        })
+    }
+
+    /// The least and the greatest code of `column` over a probe's rows, `None` where it keeps none, racing `token`:
+    /// core's [`VortexRdfStore::probe_code_bounds`]. Needs a Dictionary store.
+    pub fn code_bounds(
+        &self,
+        probe: Probe,
+        column: QuadColumn,
+        token: Option<&Token>,
+    ) -> Result<Option<(TermCode, TermCode)>> {
+        let store = Arc::clone(&self.store);
+        pull(runtime(), token, async move {
+            store.probe_code_bounds(&probe, column).await
+        })
+    }
+
+    /// The distinct codes of `column` over a probe's rows, ascending, beside the number of rows holding each, racing
+    /// `token`: core's [`VortexRdfStore::probe_value_counts`]. Needs a Dictionary store.
+    pub fn value_counts(
+        &self,
+        probe: Probe,
+        column: QuadColumn,
+        token: Option<&Token>,
+    ) -> Result<(Buffer<TermCode>, Buffer<u64>)> {
+        let store = Arc::clone(&self.store);
+        pull(runtime(), token, async move {
+            store.probe_value_counts(&probe, column).await
         })
     }
 
