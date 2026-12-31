@@ -521,17 +521,10 @@ impl<'a> TermKey<'a> {
         else {
             return None;
         };
-        let spelled = &self.spelling.as_bytes()[1..];
-        let unescaped = match text {
-            Cow::Borrowed(_) => spelled,
-            // The text is a copy because an escape is in its spelling.
-            Cow::Owned(_) => spelled
-                .split(|&byte| byte == b'\\')
-                .next()
-                .unwrap_or_default(),
-        };
         Some(TextOrder {
-            unescaped,
+            spelled: &self.spelling.as_bytes()[1..],
+            // The text is a copy if an escape is in its spelling.
+            escaped: matches!(text, Cow::Owned(_)),
             key: self,
         })
     }
@@ -587,12 +580,14 @@ impl PartOrder<'_> {
 
 /// How the literals of a part in text order compare with a key of that part
 /// ([`TermKey::text_order`]): as their own keys do, but told by the first
-/// bytes at which the two are spelled unlike, with no key read and no byte
-/// past those, unless an escape comes before them.
+/// byte at which the two are spelled unlike, with no key read and no byte
+/// past it, unless that byte is of an escape.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TextOrder<'k> {
-    /// The key's spelling from its text on, up to its first escape.
-    unescaped: &'k [u8],
+    /// The key's spelling from its text on.
+    spelled: &'k [u8],
+    /// Whether an escape is in the text's spelling.
+    escaped: bool,
     key: &'k TermKey<'k>,
 }
 
@@ -607,20 +602,46 @@ impl TextOrder<'_> {
     }
 
     /// The term of the part that starts with the bytes `start` against the
-    /// key; `None` where those do not tell. Up to an escape a text is
-    /// spelled as it is, so the first byte two spellings differ at orders
-    /// them as it orders the texts, but where one is the quote that closes
-    /// its text: then the other goes on, and is above.
+    /// key; `None` where those do not tell. Two spellings that are alike so
+    /// far have the same escapes so far, and outside an escape a text is
+    /// spelled as it is, so the first byte they differ at orders them as it
+    /// orders the texts, but where one is the quote that closes its text:
+    /// then the other goes on, and is above.
     pub(crate) fn cmp_start(self, start: &[u8]) -> Option<Ordering> {
         let spelled = start.get(1..)?;
-        let at = common_prefix(spelled, self.unescaped);
-        match (*spelled.get(at)?, *self.unescaped.get(at)?) {
+        let at = common_prefix(spelled, self.spelled);
+        let (term, key) = (*spelled.get(at)?, *self.spelled.get(at)?);
+        if self.escaped && self.in_escape(at) {
+            return None;
+        }
+        match (term, key) {
             (b'"', _) => Some(Ordering::Less),
             (_, b'"') => Some(Ordering::Greater),
             // An escape, of a character that may sort anywhere.
-            (b'\\', _) => None,
-            (term, key) => Some(term.cmp(&key)),
+            (b'\\', _) | (_, b'\\') => None,
+            _ => Some(term.cmp(&key)),
         }
+    }
+
+    /// Whether byte `at` of the key's spelling is of an escape that starts
+    /// before it. An escape is ten bytes at most and starts with a
+    /// backslash, the only one in it but in an escaped backslash, so the
+    /// last backslash before the byte tells.
+    fn in_escape(self, at: usize) -> bool {
+        let near = at.saturating_sub(9);
+        let backslash = |&byte: &u8| byte == b'\\';
+        let Some(last) = self.spelled[near..at].iter().rposition(backslash) else {
+            return false;
+        };
+        let last = near + last;
+        let width = match self.spelled[last + 1] {
+            b'u' => 6,
+            b'U' => 10,
+            _ => 2,
+        };
+        // Right after an odd number of others, it is an escaped one.
+        let others = self.spelled[..last].iter().rev();
+        last + width > at && others.take_while(|&byte| backslash(byte)).count() % 2 == 0
     }
 }
 

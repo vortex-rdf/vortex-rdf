@@ -381,9 +381,8 @@ fn a_long_terms_start_is_what_it_begins_with() {
         // A byte for every two codes at least.
         assert!(start.len() >= START_CODES / 2 - 1, "{term:?}: {start:?}");
         long += 1;
-        // The code after an escape is the byte it escapes.
-        let lacks = codes[..START_CODES].iter().filter(|&&code| code == 255);
-        cut_in_two += usize::from(codes[START_CODES - 1] == 255 && lacks.count() > 1);
+        // An escape is left out with the byte it stands before.
+        cut_in_two += usize::from(codes[START_CODES - 1] == FSST_ESCAPE);
     }
     assert!(
         short > 50 && long > 100 && cut_in_two > 5,

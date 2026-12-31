@@ -9,7 +9,8 @@
 //! term starts with, where they tell ([`Sought::cmp_row`]). In an FSST
 //! window the search first narrows to the run between two of the window's
 //! search samples ([`SearchSamples`]): every 512th term, held decoded once
-//! a search has decompressed it, within a small, fixed room per window.
+//! a search has decompressed it whole, within a small, fixed room per
+//! window.
 //!
 //! A needle is given as a comparison ([`Sought`]): a term of the column
 //! against it, `Less` for a term below the needle. A comparison that is
@@ -122,7 +123,9 @@ pub(super) enum Bounded {
 /// `needle`, as far as the windows' bounds tell it. The windows whose last
 /// term is in the run are bisected by it, so the search lands in one
 /// window; that window's first and last term answer themselves, and a
-/// needle below its first term, or past the run, is absent.
+/// needle below its first term, or past the run, is absent. A lookup has
+/// it in line, as it has [`search_inside`].
+#[inline]
 pub(super) fn search_bounds(
     windows: &impl WindowBounds,
     ranks: Range<usize>,
@@ -249,11 +252,12 @@ pub(super) fn group_by_window<N: Sought>(
 
 /// Rows from one search sample of a window to the next. A lookup bisects a
 /// window's samples, then the one run of at most `SAMPLE_STRIDE - 1` inner
-/// terms between two of them: with the samples held, nine decompressions at
-/// most, of whole terms or of the starts of long texts, where a bisection
-/// of a 65,536-term window's inner terms takes sixteen. A cold lookup
-/// decompresses the samples it compares, and no more terms than that
-/// bisection.
+/// terms between two of them: seven steps and nine in a window of 65,536
+/// terms, as many as a bisection of its inner terms. A step decompresses
+/// the term it compares, but for a sample that is held, so with the samples
+/// held a lookup decompresses nine terms at most. A lookup of a text
+/// decompresses the start of each long term instead, at a sample too, which
+/// is then not held, and the whole term only where the start does not tell.
 pub(super) const SAMPLE_STRIDE: usize = 512;
 
 /// The bytes a window's samples may hold, per sample: a held sample is
@@ -406,6 +410,7 @@ fn run_of(
 /// row of the term the needle is (`Ok`), or of the first of them not below
 /// it (`Err`), their end when all are below. An FSST window bisects its
 /// samples first, then the run between two.
+#[inline]
 pub(super) fn search_inside(
     cursor: &mut ChunkCursor<'_>,
     rows: Range<usize>,
@@ -652,9 +657,10 @@ mod tests {
         assert_eq!(placed + found.len(), order.len());
     }
 
-    /// A long text is found by the starts of the texts it is compared with:
-    /// a lookup, alone or in a batch, decompresses no term whole but the one
-    /// it finds. Texts that start alike for longer than that are told apart
+    /// A long text is found by the starts of the texts it is compared with,
+    /// also where all of them open with an escape: a lookup, alone or in a
+    /// batch, decompresses no term whole but the one it finds, and holds no
+    /// sample. Texts that start alike for longer than that are told apart
     /// whole, and the terms of another kind are read whole however long.
     #[test]
     fn a_long_text_is_found_by_the_starts_of_others() {
@@ -666,28 +672,32 @@ mod tests {
             (rec.take_count(&Event::TermDecompressed), starts)
         };
         let words = "a text of some hundred bytes, as a review has, ".repeat(12);
-        let texts: Vec<String> = (0..2048)
-            .map(|i| format!("\"{i:04} {words}\"@en"))
-            .collect();
-        let dict = one_window(&texts);
+        let found: Vec<Option<TermCode>> = (0..2048).map(Some).collect();
         // Two of the three samples, then the 511 terms between two.
         let most = 2 + 9;
-        for (i, text) in texts.iter().enumerate() {
-            assert_eq!(dict.encode_exact(text), Some(i as TermCode));
+        for opening in ["", "\\\"", "\\u00e9"] {
+            let texts: Vec<String> = (0..2048)
+                .map(|i| format!("\"{opening}{i:04} {words}\"@en"))
+                .collect();
+            let dict = one_window(&texts);
+            for (i, text) in texts.iter().enumerate() {
+                assert_eq!(dict.encode_exact(text), Some(i as TermCode));
+                let (whole, starts) = read();
+                assert!(whole <= 1 && starts <= most, "{i}: {whole}, {starts}");
+                let past = format!("\"{opening}{i:04} b\"@en");
+                assert_eq!(dict.lower_bound(&past), i as TermCode + 1);
+                let (whole, starts) = read();
+                assert!(whole == 0 && starts <= most, "past {i}: {whole}, {starts}");
+            }
+            let batch: Vec<&str> = texts.iter().map(String::as_str).collect();
+            assert_eq!(dict.encode_many(&batch).unwrap(), found);
             let (whole, starts) = read();
-            assert!(whole <= 1 && starts <= most, "{i}: {whole}, {starts}");
-            let past = format!("\"{i:04} b\"@en");
-            assert_eq!(dict.lower_bound(&past), i as TermCode + 1);
-            let (whole, starts) = read();
-            assert!(whole == 0 && starts <= most, "past {i}: {whole}, {starts}");
+            // The window's bounds find its first and its last.
+            assert_eq!(whole, texts.len() - 2);
+            assert!(starts <= 3 * texts.len(), "{starts} starts");
+            let samples = dict.terms.chunk(0).search_samples().expect("searched");
+            assert_eq!(samples.held(), (0, 0), "{opening:?}");
         }
-        let batch: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let found: Vec<Option<TermCode>> = (0..2048).map(Some).collect();
-        assert_eq!(dict.encode_many(&batch).unwrap(), found);
-        let (whole, starts) = read();
-        // The window's bounds find its first and its last.
-        assert_eq!(whole, texts.len() - 2);
-        assert!(starts <= 3 * texts.len(), "{starts} starts");
 
         let alike: Vec<String> = (0..2048).map(|i| format!("\"{words}{i:04}\"@en")).collect();
         let dict = one_window(&alike);
@@ -698,7 +708,7 @@ mod tests {
             assert_eq!(dict.encode_exact(text), Some(i as TermCode));
         }
         let (whole, starts) = read();
-        assert!(whole > texts.len() && whole == starts, "{whole}, {starts}");
+        assert!(whole > alike.len() && whole == starts, "{whole}, {starts}");
 
         let iris: Vec<String> = (0..2048)
             .map(|i| format!("<http://example.org/{i:04}/{}>", words.replace(' ', "/")))
