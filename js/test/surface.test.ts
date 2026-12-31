@@ -72,7 +72,7 @@ describe('the entries re-export the same names', () => {
         expect(types).toEqual(node);
     });
 
-    test('every function the module exports is re-exported', () => {
+    test('every function api.d.ts declares is re-exported', () => {
         const api = read('../src/api.d.ts');
         const functions = [...api.matchAll(/^export function ([A-Za-z0-9_]+)/gm)].map((m) => m[1]);
         expect(functions).toContain('serializeRdf');
