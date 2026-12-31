@@ -5,13 +5,13 @@
 //! exception is [`DeltaNode`], whose values are running sums: it decodes a
 //! 1024-value block the first time one of its values is read, and keeps it.
 //!
-//! Past those kept blocks, searches and single-value reads allocate nothing.
-//! Batched reads allocate in three cases only: a run-end or a chunked
-//! column read at scattered indices buffers the runs or the indices it
-//! looks up, and a dictionary read whose codes it does not walk in order
-//! decodes the range of compressed values they span into one buffer, or
-//! groups its rows by the chunk of values their codes fall in
-//! ([`crate::dict`]).
+//! Past those kept blocks, single-value reads and the searches of a sorted
+//! column allocate nothing. Batched reads, an equality search's among them,
+//! allocate in three cases only: a run-end or a chunked column read at
+//! scattered indices buffers the runs or the indices it looks up, and a
+//! dictionary read whose codes it does not walk in order decodes the range of
+//! compressed values they span into one buffer, or groups its rows by the
+//! chunk of values their codes fall in ([`crate::dict`]).
 //!
 //! The leaves' word buffers are in [`crate::words`] and the searches the
 //! nodes run in [`crate::search`]. Four encodings have a module of their

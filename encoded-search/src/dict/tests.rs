@@ -218,6 +218,42 @@ fn ascending_runs_over_a_frame_of_reference() {
     assert_eq!(unpacked, 3, "one value a run");
 }
 
+/// A dictionary whose values are a sequence, as a run of consecutive codes is
+/// stored, gives each row its code's value, whatever order the codes come in
+/// and however far they spread.
+#[test]
+fn a_dictionary_over_a_sequence_reads_each_codes_value() {
+    let ascending: Vec<u16> = (0..9_000).map(|row| (row * 5 / 6) as u16).collect();
+    let mut pieces = ascending.clone();
+    pieces.rotate_left(4_000);
+    let scattered: Vec<u16> = (0..9_000u32)
+        .map(|row| (row.wrapping_mul(2_654_435_761) >> 16) as u16)
+        .collect();
+    for (base, multiplier) in [(299_869, 1), (7, 1_000), (u64::from(u32::MAX), 3)] {
+        for (order, codes) in [
+            ("ascending", &ascending),
+            ("in two pieces", &pieces),
+            ("in no order", &scattered),
+        ] {
+            let values = Node::Sequence {
+                base,
+                multiplier,
+                len: 65_536,
+            };
+            let dict = Node::Dict(DictNode::new(Node::Primitive(Words::U16(codes)), values));
+            let want: Vec<u64> = (codes[100..].iter())
+                .map(|&code| base + multiplier * u64::from(code))
+                .collect();
+            let mut read = vec![0; want.len()];
+            dict.read_into(100, &mut read);
+            assert_eq!(read, want, "{order}: read_into");
+            let mut appended = Vec::new();
+            dict.extend_into(100, want.len(), &mut appended);
+            assert_eq!(appended, want, "{order}: extend_into");
+        }
+    }
+}
+
 #[test]
 fn dict_bounds_through_permuted_values() {
     // codes [1, 1, 3, 3, 0, 2, 2] over values [5, 1, 7, 2]
