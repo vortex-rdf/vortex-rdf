@@ -1,21 +1,24 @@
 //! Kernels over [`TermCode`] columns: distinct values and value counts, the
-//! starts of runs of equal rows, an index gather, and an equi-join (its pair
-//! count, its row pairs, refused past a cap before either output is
-//! allocated, and its build side [`CodeGroups`], which joins a left column
-//! slice by slice and can gather the joined columns). All work on plain
-//! slices and preserve order: distinct values come out in first-seen order,
-//! join pairs in nested-loop order (left rows in order, each with its right
-//! matches in their order). Row indices
-//! and counts are `u64`, the codes' width, so one column type carries all
-//! three. Each kernel uses a direct-mapped table when the code range is dense
-//! relative to the column (`dense_table_fits`), else a hash map under the fast
-//! hasher of the code-keyed maps (the join's too).
+//! starts of runs of equal rows, the group ids of one or more key columns
+//! ([`group_ids`]), an index gather, and an equi-join (its pair count, its row
+//! pairs, refused past a cap before either output is allocated, and its build
+//! side [`CodeGroups`], which joins a left column slice by slice and can
+//! gather the joined columns). All work on plain slices and preserve order:
+//! distinct values and groups come out in first-seen order, join pairs in
+//! nested-loop order (left rows in order, each with its right matches in their
+//! order). Row indices and counts are `u64`, the codes' width, so one column
+//! type carries all three. Each kernel uses a direct-mapped table when the
+//! code range is dense relative to the column (`dense_table_fits`), else a
+//! hash map under the fast hasher of the code-keyed maps (the join's too).
 //!
-//! The kernels over one column, and the table rule they share with the join,
-//! are here; the equi-join and its build side are in `join.rs`.
+//! The kernels over one column, and the table rule they share with the others,
+//! are here; the group ids are in `group.rs`, the equi-join and its build side
+//! in `join.rs`.
 
+mod group;
 mod join;
 
+pub use group::{GroupIds, group_ids};
 pub use join::{CodeGroups, equi_join_indices, join_count};
 
 use rustc_hash::{FxHashMap, FxHashSet};
