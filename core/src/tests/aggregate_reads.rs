@@ -588,21 +588,22 @@ async fn test_statistics_are_asked_only_for_a_columns_ends() {
     }
 }
 
-/// A column the pattern binds has its bounds from the match holding a row:
-/// the bound code twice, or `None`, with neither a run's ends read nor a
-/// pass.
+/// A column the pattern binds has its bounds from the match holding a row,
+/// the bound code twice, or `None`, and its value counts from the count of
+/// the match, the bound code beside its rows, or nothing: for either, no
+/// run's ends are read, no code is searched and no pass is made.
 #[tokio::test]
-async fn test_a_bound_columns_bounds_read_no_run() {
+async fn test_a_bound_columns_aggregates_read_no_run() {
     let quads = aggregate_quads();
     // `s400` has no quad of `p1`.
     let unmatched = probe_of([Some(S000 + 400), Some(P1), None, None]);
     for indexes in index_sets() {
         let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes.clone()).await;
         for (residency, store) in &stores {
-            for (probe, want) in [
-                (&of_predicate(P0), Some((P0, P0))),
-                (&of_predicate(P0).window(0, Some(0)), None),
-                (&unmatched, None),
+            for (probe, want, want_counts) in [
+                (&of_predicate(P0), Some((P0, P0)), vec![(P0, 2000)]),
+                (&of_predicate(P0).window(0, Some(0)), None, vec![]),
+                (&unmatched, None, vec![]),
             ] {
                 let tag = format!("{indexes:?}, {residency}: {probe:?}");
                 let rec = Recorder::start();
@@ -611,7 +612,13 @@ async fn test_a_bound_columns_bounds_read_no_run() {
                     want,
                     "{tag}"
                 );
+                assert_eq!(
+                    code_counts(store, probe, QuadColumn::P).await,
+                    want_counts,
+                    "{tag}"
+                );
                 assert!(ends_read(&rec).is_empty(), "{tag}: a run's ends read");
+                assert!(codes_searched(&rec).is_empty(), "{tag}: codes searched");
                 assert!(passes(&rec).is_empty(), "{tag}: a pass");
             }
         }
@@ -891,8 +898,10 @@ async fn test_statistics_are_asked_only_for_a_runs_boundaries() {
 /// reference 19 more, in the one read of their row ids; the 2,300 the
 /// general match reads, 22; and 100 codes searched at the boundaries, 3 rows
 /// each, twice, after the 34th and the 68th. A narrowed view's 2,000 rows,
-/// which no located run reads, yield 19 times at least. A read of a block or less returns on its first poll, and so
-/// does every read in memory. Each answers what it answers without the hook.
+/// which no located run reads, yield 19 times at least. A read of a block or
+/// less, two codes searched for the cost of less than one among them, returns
+/// on its first poll, and so does every read in memory. Each answers what it
+/// answers without the hook.
 #[tokio::test]
 async fn test_a_long_read_on_file_yields_between_blocks() {
     if !locate_enabled() {
@@ -901,9 +910,11 @@ async fn test_a_long_read_on_file_yields_between_blocks() {
     let quads = aggregate_quads();
     let (p0, p1) = (of_predicate(P0), of_predicate(P1));
     let all = Probe::default();
+    // Of two objects each, `a0` up to row 500 of the run by copy and `a1`
+    // after it.
     let (block, less) = (
-        p0.clone().window(0, Some(100)),
-        p0.clone().window(3, Some(50)),
+        p0.clone().window(450, Some(100)),
+        p0.clone().window(475, Some(50)),
     );
     // The probe, its column, the rows a searched code is forced to, and the
     // yields of its counts and, where they pass over the column, its bounds.
@@ -911,9 +922,9 @@ async fn test_a_long_read_on_file_yields_between_blocks() {
         (&p1, QuadColumn::O, 3, 2, 0),
         (&p0, QuadColumn::S, 3, 19, 19),
         (&all, QuadColumn::G, 3, 22, 22),
-        (&block, QuadColumn::O, 1, 0, 0),
+        (&block, QuadColumn::O, 40, 0, 0),
         (&block, QuadColumn::S, 3, 0, 0),
-        (&less, QuadColumn::O, 1, 0, 0),
+        (&less, QuadColumn::O, 20, 0, 0),
         (&less, QuadColumn::S, 3, 0, 0),
     ];
     let by_reference = [
