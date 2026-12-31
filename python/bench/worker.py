@@ -49,14 +49,8 @@ QUERY_WARMUP = int(os.environ.get("PY_BENCH_QUERY_WARMUP", 5))
 HEAVY_ITERS = int(os.environ.get("PY_BENCH_HEAVY_ITERS", 3))
 FULL_SCAN_ITERS = int(os.environ.get("PY_BENCH_FULL_SCAN_ITERS", 3))
 
-#: The time limit for query cells, the same for every library in every suite:
-#: a match or count cell, warm or cold, the full scan included, whose first
-#: run, warmup or sample, takes longer than this is not measured, and reads
-#: "timeout" with that run's time as its tooltip; ``0`` disables it. Builds and
-#: opens are always measured. A query that takes tens of seconds per run is
-#: orders of magnitude slower than the rest of its column, and its repetitions
-#: would cost minutes for one number. Same knob and default as the JS worker,
-#: the Java harness and ``compare.rs``.
+#: If the first query run (warmup or sample) exceeds this limit, report a
+#: timeout and skip repetitions. Zero disables the limit. Builds and opens always run.
 TIMEOUT_NS = float(os.environ.get("BENCH_TIMEOUT_MS", 30_000)) * 1e6
 
 

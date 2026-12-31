@@ -38,9 +38,8 @@ import {
 } from './datasets.js';
 
 // ─── Dataset shape (env-tunable) ─────────────────────────────────────────────
-// Small by default: CodSpeed instrumentation runs under Valgrind (~50× slower)
-// and counts instructions deterministically, so a representative size catches
-// regressions on every path — a larger one only multiplies Valgrind cost.
+// Keep the default dataset small to limit the cost of counting instructions
+// under Valgrind.
 //
 // Two dataset shapes, per task sensitivity: the dense cube (genTriples and
 // friends — 3·DIM distinct terms over DIM³ rows) for the tasks measuring

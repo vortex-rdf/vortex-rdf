@@ -139,9 +139,8 @@ impl Store {
         Ok(TermStream::pulling(chunks, limits, token.cloned()))
     }
 
-    /// The rows of [`term_stream`](Self::term_stream), in its order, read whole now (core's `probe_rows`) and sent
-    /// as packed payloads under `limits`, beside how many there are: one read, which a short match takes faster than
-    /// the chunked one.
+    /// Read all rows in [`term_stream`](Self::term_stream) order. Return
+    /// the packed payloads and the total row count.
     pub fn quads(&self, probe: &Probe, limits: Limits) -> Result<(TermStream, usize)> {
         let rows = runtime().block_on(self.store.probe_rows(probe))?;
         let len = rows.len();

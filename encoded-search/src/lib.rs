@@ -26,17 +26,16 @@ use std::sync::OnceLock;
 
 use vortex_array::ArrayRef;
 
-/// Ablation switch `VORTEX_RDF_ENCODED_SEARCH`, read once per process: `0` makes every place that searches or
-/// point-reads an encoded column decode it first (to a primitive array) and search the decoded values; the chunk
-/// bisection over chunk probes and the zone-map pruning stay as they are. Unset or any other value: the encoded
-/// search as usual.
+/// Whether callers should probe encoded columns rather than decode first.
+/// Reads `VORTEX_RDF_ENCODED_SEARCH` once per process. Only `0` disables it.
+/// [`SortedProbe::resolve`] itself always probes the supplied array.
 pub fn encoded_search_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VORTEX_RDF_ENCODED_SEARCH").as_deref() != Ok("0"))
 }
 
-/// Work counters of the encoded search, for the ablation study: `VORTEX_RDF_COUNTERS=1`, read once per process.
-/// Off, a note costs one relaxed load. Each site has a pair: arrays (leaves, columns) and their values.
+/// Process-wide counts of arrays and values by operation. Set
+/// `VORTEX_RDF_COUNTERS=1` before the first use to enable counting.
 pub mod counters {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -119,7 +118,8 @@ pub struct SortedProbe<'a> {
 impl<'a> SortedProbe<'a> {
     /// Resolves a host-resident, non-nullable unsigned-integer array whose
     /// encoding tree is drawn from the supported set ([`NodeKind`]); `None`
-    /// otherwise. Resolution reads metadata only: nothing is decoded.
+    /// otherwise. Resolution can read patch positions and run-length offsets
+    /// but does not materialize the column.
     pub fn resolve(array: &'a ArrayRef) -> Option<Self> {
         if !array.is_host() {
             return None;
@@ -156,14 +156,8 @@ impl<'a> SortedProbe<'a> {
         self.root.bounds(needle)
     }
 
-    /// [`Self::bounds`] restricted to `range`, in absolute indices: only the
-    /// window must be sorted ascending (as in a column sorted per run of a
-    /// leading key), and the values of rows outside it are never read. A
-    /// run-end column, or a dictionary over run-end codes, finds the runs
-    /// the window reaches in its ends, which ascend whatever its values do,
-    /// and searches those runs' values; a chunked column searches the chunks
-    /// holding the bounds; any other column is bisected through the window's
-    /// values.
+    /// [`Self::bounds`] within `range`, in absolute row indices. Only the
+    /// window must be sorted ascending, as for a secondary key within a group.
     ///
     /// # Panics
     /// Panics if `range.end > self.len()`.
@@ -181,13 +175,9 @@ impl<'a> SortedProbe<'a> {
         self.root.value_at(index)
     }
 
-    /// The exact values at `start..start + out.len()`, widened to `u64`, into
-    /// `out`: what [`Self::value_at`] reads at each index, with the work the
-    /// indices share done once (a run-end column's first run found once and
-    /// the runs walked, a patched column's patches searched once, a chunked
-    /// column's chunks found once each, a dictionary's compressed values
-    /// decoded once over the range of codes the read spans). Needs no sort
-    /// order.
+    /// Reads `start..start + out.len()` into `out`, widening values to `u64`.
+    /// Batches work across rows, for example by locating the first run once
+    /// and walking subsequent runs. No sort order is required.
     ///
     /// # Panics
     /// Panics if `start + out.len() > self.len()`.
@@ -278,12 +268,9 @@ impl<'a> SortedProbe<'a> {
         }
     }
 
-    /// The exact values at the rows of `runs`, in order, into `out` (one a
-    /// row), as `runs` plans them: each run of at least
-    /// [`WHOLE_RUN_MIN_ROWS`] rows read whole ([`Self::read_into`]), and each
-    /// stretch of shorter runs at its listed rows in one batched read
-    /// ([`Self::read_at`]), which unpacks a FastLanes chunk once for every
-    /// run of the stretch inside it. Needs no sort order.
+    /// Reads the ranges in `runs` in order. Uses [`Self::read_into`] for
+    /// ranges of at least [`WHOLE_RUN_MIN_ROWS`] rows and [`Self::read_at`]
+    /// for groups of shorter ranges. No sort order is required.
     ///
     /// # Panics
     /// Panics if a run's rows reach past `self.len()`, or `out` is not as
@@ -305,12 +292,8 @@ impl<'a> SortedProbe<'a> {
         }
     }
 
-    /// The exact values at `start..start + len`, appended to `out`: what
-    /// [`Self::read_into`] reads into a buffer of `len` values, with no
-    /// buffer filled first for the read to write over. Values append as
-    /// they are read, except under a frame of reference a chunk, deltas,
-    /// sparse or run-length values, which read into a zeroed tail. Needs no
-    /// sort order.
+    /// Appends the values at `start..start + len` to `out` in row order.
+    /// Like [`Self::read_into`], this requires no sort order.
     ///
     /// # Panics
     /// Panics if `start + len > self.len()`.
@@ -322,11 +305,7 @@ impl<'a> SortedProbe<'a> {
         self.root.extend_into(start, len, out);
     }
 
-    /// The exact values at the rows of `runs`, in order, appended to `out`
-    /// (one a row): what [`Self::read_runs`] reads into a buffer of their
-    /// rows, each run read whole appended as it is read
-    /// ([`Self::extend_into`]) and each stretch of shorter runs read at its
-    /// rows into a zeroed tail. Needs no sort order.
+    /// Appends the values from [`Self::read_runs`] to `out` in plan order.
     ///
     /// # Panics
     /// Panics if a run's rows reach past `self.len()`.

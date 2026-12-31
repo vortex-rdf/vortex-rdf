@@ -170,8 +170,7 @@ async fn zoned_runs_answer_as_rows_do_on(layout: Graphs) {
         graphs.dedup();
         for g in graphs {
             for pattern in zone_patterns(store, g).await {
-                // Zones decide located runs only; the general match answers
-                // the rest as it always has.
+                // Zone checks apply only to located runs.
                 if store
                     .locate_codes(pattern, 0, Some(0))
                     .await

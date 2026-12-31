@@ -60,16 +60,8 @@ async function bench(
  *  its match count. */
 const matched: Record<string, number> = {};
 
-/** The time limit for query cells, the same for every library: a match or
- *  count cell, warm or cold, the full scan included, whose one probing run
- *  takes longer than this is not measured, and reads "timeout", with that
- *  run's time as its tooltip. `0` disables the limit. Builds and opens are
- *  always measured.
- *
- *  Every query cell runs once before it is measured (see `measure`), so the
- *  limit costs a timed-out cell one run, never its repetitions: a 34 s cell at
- *  10 iterations + 5 warmups would be 8½ minutes for one number, three orders
- *  of magnitude slower than the rest of its column. */
+/** If the first query run exceeds this limit, report a timeout and skip
+ *  repetitions. Zero disables the limit. Builds and opens always run. */
 const TIMEOUT_MS = Number(process.env.BENCH_TIMEOUT_MS ?? 30_000);
 
 /** One run's result, and why it is a timeout when it took longer than the limit. */

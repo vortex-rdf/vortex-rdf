@@ -32,7 +32,7 @@ fn js_array_decode(quads: &Array, mut emit: impl FnMut(Quad)) -> Result<(), JsVa
     let total = quads.length();
     let mut start = 0u32;
     while start < total {
-        let end = (start + PACK_CHUNK).min(total);
+        let end = start.saturating_add(PACK_CHUNK).min(total);
         let packed = pack_quads(quads, start, end)?.to_vec();
         decode_packed(&packed, start as usize, &mut emit)?;
         start = end;
@@ -87,7 +87,7 @@ fn decode_packed(bytes: &[u8], first: usize, emit: &mut impl FnMut(Quad)) -> Res
     impl<'a> Cursor<'a> {
         /// The next `len` bytes.
         fn take(&mut self, len: usize) -> Result<&'a [u8], JsValue> {
-            let end = self.pos + len;
+            let end = self.pos.saturating_add(len);
             let taken = self
                 .bytes
                 .get(self.pos..end)
@@ -135,17 +135,8 @@ fn decode_packed(bytes: &[u8], first: usize, emit: &mut impl FnMut(Quad)) -> Res
     Ok(())
 }
 
-/// Consume an RDF/JS `Stream<Quad>` — a Node-style event emitter with
-/// `'data'`/`'end'`/`'error'` events — by registering listeners that forward
-/// each event into an unbounded channel, and handing back the receiving end
-/// as a plain Rust stream.
-///
-/// The listeners are intentionally leaked (`Closure::forget`): `fromQuads` is
-/// called once per stream and the callbacks must stay valid for as long as
-/// the JS source stream can still fire events, which for a one-shot event
-/// listener has no natural Rust-side owner to drop them. Without an explicit
-/// `close_channel()` on `'end'`, the receiver would otherwise wait forever
-/// for a value that will never come.
+/// Forward RDF/JS stream events to a Rust receiver. The emitter owns each
+/// callback, even if registering a later listener throws.
 pub(crate) fn rdfjs_stream_to_quads(
     stream_val: JsValue,
 ) -> Result<mpsc::UnboundedReceiver<CoreResult<RawQuad>>, JsValue> {
@@ -190,16 +181,10 @@ pub(crate) fn rdfjs_stream_to_quads(
         tx_end.close_channel();
     }) as Box<dyn FnMut()>);
 
-    on.call2(&stream_val, &"data".into(), on_data.as_ref())
-        .map_err(|_| js_err("Failed to attach a 'data' listener to the stream"))?;
-    on.call2(&stream_val, &"error".into(), on_error.as_ref())
-        .map_err(|_| js_err("Failed to attach an 'error' listener to the stream"))?;
-    on.call2(&stream_val, &"end".into(), on_end.as_ref())
-        .map_err(|_| js_err("Failed to attach an 'end' listener to the stream"))?;
-
-    on_data.forget();
-    on_error.forget();
-    on_end.forget();
+    // Adding a data listener can start the source synchronously.
+    on.call2(&stream_val, &"error".into(), &on_error.into_js_value())?;
+    on.call2(&stream_val, &"end".into(), &on_end.into_js_value())?;
+    on.call2(&stream_val, &"data".into(), &on_data.into_js_value())?;
 
     Ok(rx)
 }
