@@ -530,6 +530,13 @@ class TypedDictionaryTest {
 				{ iri, new String[] { "text" }, new long[] { 0, 1, 1, 0, 1 } } }) { // another column
 			assertThrows(VortexException.class, () -> TypeSections.read(answer), Arrays.deepToString(answer));
 		}
+		for (long[] codes : new long[][] { { -1, 1, 1, 0, 0 }, // a negative start
+				{ 0, 2, 1, 0, 0 } }) { // valued codes past the section's end
+			VortexException fault = assertThrows(VortexException.class,
+					() -> TypeSections.read(new Object[] { iri, none, codes }), Arrays.toString(codes));
+			assertEquals("sections: section 0's codes " + codes[0] + ", " + codes[1] + ", " + codes[2]
+					+ " are no ranges", fault.getMessage());
+		}
 	}
 
 	/** Values that drift from what the binding reads are its fault, not read as another column's. */

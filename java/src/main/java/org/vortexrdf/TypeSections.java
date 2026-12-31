@@ -45,6 +45,10 @@ public final class TypeSections {
 			long start = longs[LONGS * i];
 			long valuedEnd = longs[LONGS * i + 1];
 			long end = longs[LONGS * i + 2];
+			if (start < 0 || valuedEnd < start || end < valuedEnd) {
+				throw new VortexException("sections: section " + i + "'s codes " + start + ", " + valuedEnd + ", " + end
+						+ " are no ranges");
+			}
 			List<ValueColumn> columns = new ArrayList<>();
 			for (long left = longs[LONGS * i + 4]; left > 0 && named < names.length; left--) {
 				columns.add(ValueColumn.of(names[named++]));
