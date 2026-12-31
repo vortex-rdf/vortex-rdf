@@ -558,7 +558,7 @@ newer version of the component is skipped the same way.
 **Reading it from a file.** A file store is memory-mapped
 ([`from_file`](../core/src/store/persist/open/file.rs#L75)) and the dictionary stays in
 its child
-([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L203)).
+([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L204)).
 At open the handle reads the window bounds — one small leaf — and keeps, per
 window, its leaf and its first and last term, beside the type section map.
 Windows whose bounds are not in the dictionary's order fail the open.
@@ -593,12 +593,17 @@ flowchart TD
   (FSST is not order-preserving) and comparing it by its key: first its search
   samples, every 512th term, each held decoded once a search has decompressed
   it while the window's room of 128 bytes a sample lasts
-  ([`SearchSamples`](../core/src/store/layouts/dictionary/window_search.rs#L231)),
+  ([`SearchSamples`](../core/src/store/layouts/dictionary/window_search.rs#L275)),
   then the run of at most 511 terms between two. With the samples held, a
   lookup decompresses nine terms at most, where a bisection of a whole
   65,536-term window takes sixteen, and a cold one no more than that
-  bisection. A window's first or last term, and a term falling between
-  windows, read no leaf. A match resolves its bound terms concurrently
+  bisection. Strings and language-tagged strings are compared by their
+  spelling, which gives the order of their keys up to the first escape
+  ([`TextOrder`](../core/src/store/layouts/dictionary/order/key.rs#L593)).
+  For a long one, a step decompresses only its start (its first 16 codes),
+  and the whole term only where the start does not tell the order. A
+  window's first or last term, and a term falling between windows, read no
+  leaf. A match resolves its bound terms concurrently
   ([matching.md §3](matching.md#3-stage-a--prepare_pattern)).
 - **code → term** (`decode`, `decode_many`): the codes are grouped by
   window in one counting pass, not a sort; each touched window comes from the
@@ -850,7 +855,7 @@ before replacement. Mapping network filesystems is unsupported.
 ### What stays in memory
 
 The [file handle](../core/src/store/persist/native_file.rs#L44 "NativeStoreFile")
-and [dictionary reader](../core/src/store/layouts/dictionary/file_backed/mod.rs#L203 "FileBackedDict")
+and [dictionary reader](../core/src/store/layouts/dictionary/file_backed/mod.rs#L204 "FileBackedDict")
 share these structures across a store's views:
 
 | Structure | Lifetime or limit |

@@ -12,13 +12,13 @@ use crate::common::terms::canonical_spelling;
 use crate::error::{Result, VortexRdfError};
 use crate::store::schema::TermCode;
 
-use super::super::order::key::{PartOrder, spelled_text};
+use super::super::order::key::{PartOrder, TextOrder, spelled_text};
 use super::super::order::{TermClass, TermKey, TypeSectionMap};
 
 /// A lookup's needle: a spelling's place in the dictionary's order. The
 /// dictionary holds it, if at all, in one part of one section
 /// ([`codes`](Self::codes)), whose terms compare with it by their value or
-/// their text, or by their spelling in a tail ([`cmp`](Self::cmp)).
+/// their text, or by their spelling in a tail ([`order`](Self::order)).
 pub(in super::super) struct Needle<'a> {
     key: TermKey<'a>,
 }
@@ -46,9 +46,24 @@ impl<'a> Needle<'a> {
     /// How a term among the needle's [`codes`](Self::codes) compares with
     /// the needle: what its searches hold, read once.
     #[inline]
-    pub(in super::super) fn order(&self) -> PartOrder<'_> {
-        self.key.part_order()
+    pub(in super::super) fn order(&self) -> NeedleOrder<'_> {
+        match self.key.text_order() {
+            Some(text) => NeedleOrder::Text(text),
+            None => NeedleOrder::Part(self.key.part_order()),
+        }
     }
+}
+
+/// How the terms a needle is searched among compare with it
+/// ([`Needle::order`]). A window's search is compiled for each of the two
+/// and takes the one inside: a text's reads a long term by its start, and
+/// the choice, made at each comparison, would slow the others'.
+#[derive(Clone, Copy, Debug)]
+pub(in super::super) enum NeedleOrder<'n> {
+    /// Strings, or language-tagged strings of one tag, by their texts.
+    Text(TextOrder<'n>),
+    /// The terms of any other part of a section.
+    Part(PartOrder<'n>),
 }
 
 /// What a batch's order reads of one needle, side by side so that a
