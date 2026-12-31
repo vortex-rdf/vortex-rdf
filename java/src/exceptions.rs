@@ -5,7 +5,11 @@
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use jni::errors::{Error, ErrorPolicy, JniError};
-use jni::exceptions::JOutOfMemoryError;
+use jni::exceptions::{
+    JArrayIndexOutOfBoundsException, JArrayStoreException, JClassCircularityError,
+    JClassFormatError, JClassNotFoundException, JExceptionInInitializerError, JLinkageError,
+    JNoClassDefFoundError, JNoSuchMethodError, JOutOfMemoryError, JSecurityException,
+};
 use jni::objects::{JString, JThrowable, JValue};
 use jni::refs::{LoaderContext, Reference};
 use jni::strings::{JNIStr, JNIString};
@@ -147,6 +151,39 @@ impl<T: Default> ErrorPolicy<T, Failure> for ThrowJavaException {
             .unwrap_or("no message");
         let message = format!("panic in the vortex-rdf native library: {reason}");
         Self::throw(env, Cause::Other, message)
+    }
+}
+
+/// Binds the exception classes the `jni` crate matches a caught exception against, and `Throwable`, which raising one
+/// looks up. The crate binds a class at its first use, which allocates: with the heap full that throws again, inside the
+/// match, and the crate recurses until the stack overflows and the JVM dies. Bound while the heap has room, they let the
+/// first failed allocation be raised. Best effort: a class that cannot be bound is left to its first use, with no
+/// exception pending and no panic.
+pub(crate) fn bind_exceptions(env: &mut EnvUnowned<'_>) {
+    fn bind<T: Reference>(env: &mut Env<'_>) -> jni::errors::Result<()> {
+        T::lookup_class(env, &LoaderContext::None).map(drop)
+    }
+    fn clear(env: &mut Env<'_>) -> jni::errors::Result<()> {
+        env.exception_clear();
+        Ok(())
+    }
+    for bind in [
+        bind::<JSecurityException>,
+        bind::<JOutOfMemoryError>,
+        bind::<JClassNotFoundException>,
+        bind::<JExceptionInInitializerError>,
+        bind::<JLinkageError>,
+        bind::<JNoClassDefFoundError>,
+        bind::<JClassFormatError>,
+        bind::<JClassCircularityError>,
+        bind::<JNoSuchMethodError>,
+        bind::<JArrayIndexOutOfBoundsException>,
+        bind::<JArrayStoreException>,
+        bind::<JThrowable>,
+    ] {
+        // `with_env` catches a panic, and an outcome that is not resolved raises nothing.
+        let _ = env.with_env(bind).into_outcome();
+        let _ = env.with_env(clear).into_outcome();
     }
 }
 

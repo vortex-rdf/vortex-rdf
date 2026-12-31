@@ -39,7 +39,7 @@ use convert::{
     java_strings, java_unsigned, java_unsigned_pair, limits, size,
 };
 use engine::Store;
-use exceptions::{call, call_without_env};
+use exceptions::{bind_exceptions, call, call_without_env};
 use handles::{OPEN_HANDLES, Stream, cancel_token, store, token_of};
 use jni::EnvUnowned;
 use jni::objects::{
@@ -62,6 +62,15 @@ const UNKNOWN_POSITION: &str = "an unknown position";
 
 /// The most rows a read hands over: what a Java `ArrayList` holds.
 const MAX_JAVA_LIST: usize = i32::MAX as usize - 8;
+
+/// Binds the classes a failed allocation is raised through; `Native` calls it once, as soon as the library is loaded.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_bindExceptions<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+) {
+    bind_exceptions(&mut env);
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_open<'local>(
