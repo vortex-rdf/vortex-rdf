@@ -186,6 +186,7 @@ All exceptions are unchecked:
 | `UncheckedIOException` | a file that can't be opened, read or written |
 | `VortexException` | RDF that doesn't parse, a file that isn't a store, or a call this store can't answer |
 | `IllegalStateException` | a call on a store that is already closed |
+| `OutOfMemoryError` | an answer the JVM has no memory for |
 
 ## Probes
 

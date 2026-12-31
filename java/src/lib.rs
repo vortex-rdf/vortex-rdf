@@ -40,7 +40,7 @@ use convert::{
     java_ranges, java_strings, java_unsigned, java_unsigned_pair, limits, nullable, size,
 };
 use engine::Store;
-use exceptions::{call, call_without_env};
+use exceptions::{bind_exceptions, call, call_without_env};
 use handles::{OPEN_HANDLES, Stream, cancel_token, store, token_of};
 use jni::objects::{
     JBooleanArray, JByteArray, JByteBuffer, JClass, JLongArray, JObject, JObjectArray, JString,
@@ -64,6 +64,15 @@ const UNKNOWN_POSITION: &str = "an unknown position";
 
 /// The most rows a read hands over: what a Java `ArrayList` holds.
 const MAX_JAVA_LIST: usize = i32::MAX as usize - 8;
+
+/// Binds the classes a failed allocation is raised through; `Native` calls it once, as soon as the library is loaded.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_bindExceptions<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+) {
+    bind_exceptions(&mut env);
+}
 
 /// Writes an RDF file as a store file ([`serialize_rdf`]): `format` is `null` for the one the input's extension names.
 /// A cancel of the token ([`token_of`]) stops the build.

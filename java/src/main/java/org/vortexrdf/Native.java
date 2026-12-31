@@ -18,6 +18,7 @@ import java.nio.ByteBuffer;
 final class Native {
 	static {
 		NativeLibrary.load();
+		bindExceptions();
 	}
 
 	/** Frees the native objects whose Java owner became unreachable unclosed: streams and cancel tokens. */
@@ -25,6 +26,8 @@ final class Native {
 
 	private Native() {
 	}
+
+	private static native void bindExceptions();
 
 	/**
 	 * Writes the RDF file {@code input} as the store file {@code output}, in the layout and with the secondary indexes of

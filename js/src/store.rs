@@ -28,7 +28,7 @@ use crate::ingest::{js_array_to_dictionary_array, js_array_to_raw_quads, rdfjs_s
 use crate::options::{BuildConfig, parse_build_options};
 use crate::predicates::{filter_ranges_object, parse_predicate};
 use crate::probes::{
-    batch_signal, chunk_probe, parse_probes, quad_column, read_probe, string_arg, type_of,
+    batch_signal, chunk_probe, parse_probes, quad_column, read_probe, shape_of, string_arg,
 };
 use crate::resolve_now;
 use crate::sections::{lang_sections, parse_class, section_array, section_object};
@@ -137,9 +137,11 @@ impl TermDict {
     }
 
     /// Core's [`DictSnapshot::encode`], whose code must also fit a JS number,
-    /// or [`ABSENT`] for a term the dictionary lacks.
-    pub fn encode(&self, term: &str) -> Result<f64, JsValue> {
-        match self.snapshot.encode(term).map_err(core_err)? {
+    /// or [`ABSENT`] for a term the dictionary lacks. Takes the term
+    /// uncoerced, a `TypeError` for a value that is no string.
+    pub fn encode(&self, term: JsValue) -> Result<f64, JsValue> {
+        let term = string_arg(&term, "a term")?;
+        match self.snapshot.encode(&term).map_err(core_err)? {
             Some(code) => code_to_js(code).map_err(js_err),
             None => Ok(ABSENT),
         }
@@ -229,7 +231,7 @@ fn term_code(code: &JsValue) -> Result<TermCode, JsValue> {
         js_type_err(format!(
             "a term code is a number, an integer from 0 to 2^53 - 1 \
              (Number.MAX_SAFE_INTEGER), got {}",
-            type_of(code)
+            shape_of(code)
         ))
     })?;
     code_from_js(number).map_err(js_range_err)
@@ -252,13 +254,17 @@ impl VortexRdfStore {
         Ok(VortexRdfStore::wrap(inner))
     }
 
+    /// Takes the text and the format as `JsValue`s, uncoerced, a `TypeError`
+    /// for either that is no string.
     #[wasm_bindgen(js_name = fromString)]
     pub async fn from_string(
-        input: String,
-        format_name: &str,
+        input: JsValue,
+        format_name: JsValue,
         options: JsValue,
     ) -> Result<VortexRdfStore, JsValue> {
-        let format = format_from_name(format_name).map_err(core_err)?;
+        let input = string_arg(&input, "the RDF text")?;
+        let format_name = string_arg(&format_name, "a format name")?;
+        let format = format_from_name(&format_name).map_err(core_err)?;
         let config = parse_build_options(options)?;
         Self::build(parse_quads_from_reader(Cursor::new(input), format), config).await
     }
@@ -306,9 +312,12 @@ impl VortexRdfStore {
             .map_err(|e| core_err_ctx("Vortex serialization error", e))
     }
 
+    /// Takes the format uncoerced, a `TypeError` for a value that is no
+    /// string.
     #[wasm_bindgen(js_name = toRdf)]
-    pub async fn to_rdf(&self, format_name: &str) -> Result<String, JsValue> {
-        let format = format_from_name(format_name).map_err(core_err)?;
+    pub async fn to_rdf(&self, format_name: JsValue) -> Result<String, JsValue> {
+        let format_name = string_arg(&format_name, "a format name")?;
+        let format = format_from_name(&format_name).map_err(core_err)?;
         let mut buffer = Vec::new();
         export_rdf(self.inner.clone(), &mut buffer, format)
             .await
