@@ -302,9 +302,12 @@ class TermDict:
         """The values `column` holds for the code range `codes`
         (``range(lo, hi)`` or ``(lo, hi)``, as `TypeSection.codes` and
         `TypeSection.valued` give it), a row for every code, ascending, as
-        `values_of_codes` answers a list. A range that is reversed or leaves
-        the dictionary raises ``ValueError``, as does anything that is no
-        code range; an empty range has no row."""
+        `values_of_codes` answers a list. Over a section's `valued` codes
+        every row of the section's column is set and none descends, but for
+        the days of dates with a timezone, which are ordered by their first
+        moments (``date * 1440 - tz_offset``, in minutes). A range that is
+        reversed or leaves the dictionary raises ``ValueError``, as does
+        anything that is no code range; an empty range has no row."""
         ...
     def prefix_range(self, prefix: str) -> Tuple[int, int]:
         """The half-open code range ``(lo, hi)`` of the terms whose
@@ -458,10 +461,11 @@ class TypeSection:
     @property
     def valued(self) -> Tuple[int, int]:
         """The codes of the terms the section orders by value: by the number,
-        boolean or date in its column, or, in a section with no column (the
-        strings', with a language tag or without, the IRIs', the blank
-        nodes'), by their text; equal values in spelling order. The default
-        graph's section, the malformed one and the foreign one have none."""
+        boolean, date or dateTime in its column (a date with a timezone by
+        its first moment), or, in a section with no column (the strings',
+        with a language tag or without, the IRIs', the blank nodes'), by
+        their text; equal values in spelling order. The default graph's
+        section, the malformed one and the foreign one have none."""
         ...
     @property
     def tail(self) -> Tuple[int, int]:

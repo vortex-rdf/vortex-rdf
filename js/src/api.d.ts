@@ -219,10 +219,11 @@ export interface TypeSection {
     codes: CodeRange;
     /**
      * The codes of the terms the section orders by value: by the number,
-     * boolean or date in its column, or, in a section with no column (the
-     * strings', with a language tag or without, the IRIs', the blank nodes'),
-     * by their text; equal values in spelling order. The default graph's
-     * section, the malformed one and the foreign one have none.
+     * boolean, date or dateTime in its column (a date with a timezone by its
+     * first moment), or, in a section with no column (the strings', with a
+     * language tag or without, the IRIs', the blank nodes'), by their text;
+     * equal values in spelling order. The default graph's section, the
+     * malformed one and the foreign one have none.
      */
     valued: CodeRange;
     /**

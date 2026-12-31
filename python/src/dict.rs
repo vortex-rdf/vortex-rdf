@@ -303,8 +303,12 @@ impl TermDict {
 
     /// The values the value column named `column` holds for the code range
     /// `codes` (a `range` with step 1, or a 2-tuple `(lo, hi)`), a row for
-    /// every code, ascending, as `values_of_codes` answers a list. A range
-    /// that is reversed or leaves the dictionary is a `ValueError`.
+    /// every code, ascending, as `values_of_codes` answers a list. Over a
+    /// section's `valued` codes every row of the section's column is set
+    /// and none descends, but for the days of dates with a timezone, which
+    /// are ordered by their first moments (`date * 1440 - tz_offset`, in
+    /// minutes). A range that is reversed or leaves the dictionary is a
+    /// `ValueError`.
     fn values_of_range(
         &self,
         py: Python<'_>,
