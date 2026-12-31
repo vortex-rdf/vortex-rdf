@@ -8,8 +8,11 @@
 //! distinct codes of the same column with the rows of each, and reads a
 //! sorted run of many rows a code at its boundaries, any other by a pass.
 
+use std::num::NonZeroUsize;
+
 use super::*;
 use crate::store::query::located::locate_enabled;
+use crate::store::schema::Slot;
 use crate::store::test_hooks::{ForcedRowsPerSearchedCode, ForcedYieldRows, ForcedZones};
 use crate::{CodePattern, Keep, Probe, QuadColumn, columns};
 
@@ -124,8 +127,9 @@ type Asked = (String, VortexRdfStore, Vec<Probe>);
 /// the dictionary; as they are, windowed (inside the match, to no row and
 /// past its end), kept on `o` and `s`, and both. Of the views, a predicate's
 /// match and that match kept to a range of objects, which no located run
-/// answers: probes of codes, of a term and of a keep. Keep the `TempDir`
-/// alive while the stores are used.
+/// answers: probes of codes, of a keep and of terms of every column, one
+/// beside a code and two windowed. Keep the `TempDir` alive while the stores
+/// are used.
 async fn asked_under(indexes: Indexes) -> (tempfile::TempDir, Vec<Asked>) {
     const MASKS: [u8; 10] = [
         0b0000, 0b0001, 0b0010, 0b0100, 0b1000, 0b0011, 0b0110, 0b1010, 0b0101, 0b1111,
@@ -157,11 +161,24 @@ async fn asked_under(indexes: Indexes) -> (tempfile::TempDir, Vec<Asked>) {
         asked.push((tag.clone(), store, probes));
         for (view, what) in [(matched, "a match"), (kept, "a kept match")] {
             let first = row_list(&view).await[0][0];
+            let graph = |g| Probe::new(None, None, None, Some(g));
             let probes = vec![
                 Probe::default(),
                 probe_of([Some(first), None, None, None]),
                 Probe::new(Some(iri_subject("s000")), None, None, None),
                 Probe::default().keep(QuadColumn::S, Keep::range(150..400)),
+                of_term("p0"),
+                of_term("p1"),
+                Probe::new(None, None, Some(plain_literal("a1")), None),
+                graph(GraphName::DefaultGraph),
+                graph(numbered_graph(1)),
+                Probe {
+                    subject: Some(Slot::Term(iri_subject("s000"))),
+                    predicate: Some(Slot::Code(P0)),
+                    ..Probe::default()
+                },
+                of_term("p0").window(3, Some(100)),
+                of_term("p0").window(5_000, None),
             ];
             asked.push((format!("{tag}, {what}"), view, probes));
         }
@@ -591,7 +608,9 @@ async fn test_statistics_are_asked_only_for_a_columns_ends() {
 /// A column the pattern binds has its bounds from the match holding a row,
 /// the bound code twice, or `None`, and its value counts from the count of
 /// the match, the bound code beside its rows, or nothing: for either, no
-/// run's ends are read, no code is searched and no pass is made.
+/// run's ends are read, no code is searched and no pass is made. A code the
+/// probe gives is looked up nowhere: each read prepares the patterns its
+/// count does, and no other.
 #[tokio::test]
 async fn test_a_bound_columns_aggregates_read_no_run() {
     let quads = aggregate_quads();
@@ -621,6 +640,113 @@ async fn test_a_bound_columns_aggregates_read_no_run() {
                 assert!(codes_searched(&rec).is_empty(), "{tag}: codes searched");
                 assert!(passes(&rec).is_empty(), "{tag}: a pass");
             }
+            let probe = of_predicate(P0);
+            let rec = Recorder::start();
+            assert_eq!(store.count_probe(&probe).await.unwrap(), 2000);
+            let counted = rec.count(&Event::PatternPrepared);
+            drop(rec);
+            let rec = Recorder::start();
+            code_bounds(store, &probe, QuadColumn::P).await;
+            code_counts(store, &probe, QuadColumn::P).await;
+            assert_eq!(
+                rec.count(&Event::PatternPrepared),
+                2 * counted,
+                "{indexes:?}, {residency}: patterns prepared"
+            );
+        }
+    }
+}
+
+/// On a view narrowed to some rows, as on the store itself, a column the
+/// probe binds, to a term or a code, has its bounds and its value counts from
+/// the count of the match: no run's ends are read, no code is searched and no
+/// pass is made.
+#[tokio::test]
+async fn test_a_bound_column_of_a_narrowed_view_is_only_counted() {
+    let quads = aggregate_quads();
+    let graph = |g: GraphName| Probe::new(None, None, None, Some(g));
+    let pair = Probe {
+        subject: Some(Slot::Term(iri_subject("s000"))),
+        predicate: Some(Slot::Code(P0)),
+        ..Probe::default()
+    };
+    let probes = [
+        (of_term("p0"), QuadColumn::P),
+        (
+            Probe::new(Some(iri_subject("s000")), None, None, None),
+            QuadColumn::S,
+        ),
+        (
+            Probe::new(None, None, Some(plain_literal("a1")), None),
+            QuadColumn::O,
+        ),
+        (graph(GraphName::DefaultGraph), QuadColumn::G),
+        (graph(numbered_graph(1)), QuadColumn::G),
+        (pair.clone(), QuadColumn::S),
+        (pair, QuadColumn::P),
+        (of_term("p0").window(3, Some(10)), QuadColumn::P),
+        (
+            of_term("p0").keep(QuadColumn::S, Keep::range(150..400)),
+            QuadColumn::P,
+        ),
+        (of_term("p9"), QuadColumn::P),
+    ];
+    for indexes in index_sets() {
+        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes.clone()).await;
+        for (residency, store) in &stores {
+            let matched = matched_view(store, None, Some(&iri("p0")), None, None).await;
+            let kept = matched
+                .keep(QuadColumn::O, &Keep::range(1..3))
+                .await
+                .unwrap();
+            let window = store.window(100, 1_000).await.unwrap();
+            let thirds = NonZeroUsize::new(3).unwrap();
+            let part = store.partitions(thirds).await.unwrap().swap_remove(1);
+            assert_eq!(
+                code_counts(&matched, &of_term("p0"), QuadColumn::P).await,
+                [(P0, 2000)],
+                "{indexes:?}, {residency}"
+            );
+            let narrowed = [
+                ("a match", matched),
+                ("a kept match", kept),
+                ("a window", window),
+                ("a partition", part),
+            ];
+            let mut found = vec![false; probes.len()];
+            let receivers = std::iter::once(("the store", store))
+                .chain(narrowed.iter().map(|(what, view)| (*what, view)));
+            for (what, view) in receivers {
+                for (at, (probe, column)) in probes.iter().enumerate() {
+                    let tag = format!("{indexes:?}, {residency}, {what}: {column:?} of {probe:?}");
+                    let rows = probe_rows(view, probe).await;
+                    let code = rows.first().map(|row| row[column.index()]);
+                    assert!(
+                        rows.iter().all(|row| Some(row[column.index()]) == code),
+                        "{tag}: one code"
+                    );
+                    found[at] |= what != "the store" && code.is_some();
+                    let want: Vec<_> = code
+                        .map(|code| (code, rows.len() as u64))
+                        .into_iter()
+                        .collect();
+                    let rec = Recorder::start();
+                    assert_eq!(
+                        code_bounds(view, probe, *column).await,
+                        code.map(|code| (code, code)),
+                        "{tag}"
+                    );
+                    assert_eq!(code_counts(view, probe, *column).await, want, "{tag}");
+                    assert!(passes(&rec).is_empty(), "{tag}: a pass");
+                    assert!(ends_read(&rec).is_empty(), "{tag}: a run's ends read");
+                    assert!(codes_searched(&rec).is_empty(), "{tag}: codes searched");
+                }
+            }
+            // Every probe but the last, of a term the dictionary lacks, has a
+            // row on a narrowed view.
+            let mut want = vec![true; probes.len()];
+            want[probes.len() - 1] = false;
+            assert_eq!(found, want, "{indexes:?}, {residency}");
         }
     }
 }

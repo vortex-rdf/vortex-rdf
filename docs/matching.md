@@ -1389,7 +1389,7 @@ report `pending_filter` and the previous upper bound.
 - A full read, export, chained match or split into multiple partitions
   resolves waiting keeps once for the view and its clones.
 - A [probe](#153-batches) can turn a single allowed code on a free
-  subject, predicate or object into a [pattern binding](../core/src/store/query/batch.rs#L573 "keep_bindings")
+  subject, predicate or object into a [pattern binding](../core/src/store/query/batch.rs#L600 "keep_bindings")
   only when that preserves both rows and order. It can apply lookups
   before testing the remaining keeps together. An early stop is valid
   only after all conditions on the rows have been checked.
@@ -1768,16 +1768,18 @@ Otherwise the first of these that applies answers:
 
 | The probe and the column | Read | Cost |
 |---|---|---|
-| the pattern binds the column to a code, given as one or looked up from its term, or a keep of one code bound to it does ([§15.1](#combining-keeps)) | `count_probe` of the window cut to one row: the bound code twice where that row is there | the count's, as far as the window's first row |
+| the pattern binds the column, to a term or a code, or a keep of one code bound to it does ([§15.1](#combining-keeps)) | `count_probe` of the window cut to one row: the bound code twice where that row is there | the count's, as far as the window's first row, beside the lookup of a term |
 | a sorted table's run with nothing left to check, the column the one it sorts, the key after its bound prefix (`o` of `?p??` in `index:posg`, `p` of `s???` and `o` of `sp??` in the quad table) | the codes at the two ends of the window ([`RunEnds`](../core/src/store/query/located/aggregate.rs#L229)) | the searches that locate the run, and two rows of one column, whatever the run's length |
 | a reference run with nothing left to check over a base sorted by subject, the column `s` | the row ids at the two ends of the window, then the subjects at those two rows | the same, and two row ids |
 | anything else | a pass over that column alone ([`bounds`](../core/src/store/query/batch/column_pass.rs#L16)), in chunks of 65,536 rows ([`PASS_ROWS`](../core/src/store/query/located/aggregate.rs#L26)): a located run's, as `probe_code_chunks` streams it, or the general match's view's | every row of the window, one column of it, beside the checks and keeps that find the rows |
 
 A probe's terms are looked up as codes only on a view a located run can read,
 one that selects every row. On a view narrowed to some rows, or with locating
-off (`VORTEX_RDF_LOCATE=0`), a probe binding a term keeps it and takes the
-pass whether or not it binds the column: every row of its window is read, not
-the first alone.
+off (`VORTEX_RDF_LOCATE=0`), the match takes the terms as they are given, and
+the code of a bound column is looked up on its own. The count keeps the terms
+because a view that still holds its pattern's pending matches answers a probe
+binding the same term as one match of both patterns; with the term's code in
+its place, it would read the view's rows.
 
 A run has nothing left to check where its bound slots are a prefix of its
 table's key and its keeps are applied whole. A range, or a set of one code or
@@ -1800,7 +1802,7 @@ subject, and no table a reference store holds sorts a predicate's objects. So
 the objects' bounds of `?p??` take a pass by reference, and two rows' codes by
 copy.
 
-[`probe_value_counts`](../core/src/store/query/batch.rs#L378)`(&Probe, column)`
+[`probe_value_counts`](../core/src/store/query/batch.rs#L381)`(&Probe, column)`
 answers the distinct codes of the column over the same rows, ascending, each
 beside the number of rows holding it: the kernel `value_counts` of the column
 `probe_codes` reads, sorted by code, and two empty columns where it has no
