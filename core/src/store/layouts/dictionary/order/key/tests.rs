@@ -588,6 +588,73 @@ fn a_term_of_a_keys_part_compares_as_its_key_does() {
     assert!(compared > 10 * terms.len(), "{compared} pairs share a part");
 }
 
+/// A literal of a part in text order compares with a key of the part as its
+/// own key does, by its whole spelling or by the bytes it starts with, which
+/// tell that order or nothing: they tell it as soon as they differ from the
+/// key's spelling with no escape before, a text that ends below one that
+/// goes on. Only the literals of such a part have such an order.
+#[test]
+fn a_text_compares_by_the_bytes_it_starts_with() {
+    use crate::store::layouts::dictionary::order::testing::{
+        generated_terms, long_texts, mixed_terms,
+    };
+
+    // Texts of up to two of these, so that each meets each: what sorts on
+    // either side of a quote and of a backslash, those two themselves, and
+    // escapes that decode to a byte below and above the others.
+    let pieces = [
+        "", "a", "b", " ", "#", "]", "\\t", "\\\"", "\\\\", "\\u0061", "\\u00e9", "\u{e9}",
+    ];
+    let mut terms = mixed_terms();
+    terms.extend(generated_terms(100, 7));
+    terms.extend(long_texts(40));
+    for (first, second) in pieces
+        .iter()
+        .flat_map(|a| pieces.iter().map(move |b| (a, b)))
+    {
+        for suffix in ["", "@en", "^^<http://www.w3.org/2001/XMLSchema#string>"] {
+            terms.push(format!("\"{first}{second}\"{suffix}"));
+        }
+    }
+    let unescaped = |term: &str| term.bytes().take_while(|&b| b != b'\\').count();
+    let (mut told, mut untold) = (0, 0);
+    for needle in &terms {
+        let key = TermKey::of(needle);
+        let texts = matches!(key.class(), TermClass::String | TermClass::LangString);
+        let order = key.text_order();
+        assert_eq!(order.is_some(), texts && key.valued(), "{needle:?}");
+        let Some(order) = order else {
+            continue;
+        };
+        for term in &terms {
+            let other = TermKey::of(term);
+            if !key.same_part(&other) {
+                continue;
+            }
+            let want = other.cmp(&key);
+            assert_eq!(order.cmp(term.as_bytes()), want, "{term:?}, {needle:?}");
+            let differ = term.bytes().zip(needle.bytes()).position(|(a, b)| a != b);
+            let tells = differ.filter(|&at| at < unescaped(term).min(unescaped(needle)));
+            for end in 0..=term.len() {
+                let start = order.cmp_start(&term.as_bytes()[..end]);
+                match start {
+                    Some(start) => assert_eq!(start, want, "{term:?} to {end}, {needle:?}"),
+                    None => assert!(
+                        tells.is_none_or(|at| end <= at),
+                        "{term:?} to {end} tells nothing of {needle:?}"
+                    ),
+                }
+                *(if start.is_some() {
+                    &mut told
+                } else {
+                    &mut untold
+                }) += 1;
+            }
+        }
+    }
+    assert!(told > 100_000 && untold > 100_000, "{told}, {untold}");
+}
+
 /// Two keys of one part of a section whose part texts differ stand as those
 /// texts do, byte by byte: the texts of a part sorted by text, the
 /// spellings of a tail. Values order their part with no text.

@@ -512,6 +512,30 @@ impl<'a> TermKey<'a> {
         }
     }
 
+    /// How the literals of this key's part compare with it, in a part they
+    /// stand in by their texts ([`TextOrder`]); `None` in any other.
+    #[inline]
+    pub(crate) fn text_order(&self) -> Option<TextOrder<'_>> {
+        let (Rank::Text { text, .. }, TermClass::String | TermClass::LangString) =
+            (&self.rank, self.class)
+        else {
+            return None;
+        };
+        let spelled = &self.spelling.as_bytes()[1..];
+        let unescaped = match text {
+            Cow::Borrowed(_) => spelled,
+            // The text is a copy because an escape is in its spelling.
+            Cow::Owned(_) => spelled
+                .split(|&byte| byte == b'\\')
+                .next()
+                .unwrap_or_default(),
+        };
+        Some(TextOrder {
+            unescaped,
+            key: self,
+        })
+    }
+
     /// `term` against the key, its own key read: what a [`PartOrder`]
     /// falls to where a term's bytes do not tell the order, kept out of
     /// its line.
@@ -559,6 +583,62 @@ impl PartOrder<'_> {
             PartOrder::Key(key) => key.term_cmp(term),
         }
     }
+}
+
+/// How the literals of a part in text order compare with a key of that part
+/// ([`TermKey::text_order`]): as their own keys do, but told by the first
+/// bytes at which the two are spelled unlike, with no key read and no byte
+/// past those, unless an escape comes before them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TextOrder<'k> {
+    /// The key's spelling from its text on, up to its first escape.
+    unescaped: &'k [u8],
+    key: &'k TermKey<'k>,
+}
+
+impl TextOrder<'_> {
+    /// `term`, a term of the part, against the key.
+    pub(crate) fn cmp(self, term: &[u8]) -> Ordering {
+        match self.cmp_start(term) {
+            Some(order) => order,
+            None if term == self.key.spelling.as_bytes() => Ordering::Equal,
+            None => self.key.term_cmp(term),
+        }
+    }
+
+    /// The term of the part that starts with the bytes `start` against the
+    /// key; `None` where those do not tell. Up to an escape a text is
+    /// spelled as it is, so the first byte two spellings differ at orders
+    /// them as it orders the texts, but where one is the quote that closes
+    /// its text: then the other goes on, and is above.
+    pub(crate) fn cmp_start(self, start: &[u8]) -> Option<Ordering> {
+        let spelled = start.get(1..)?;
+        let at = common_prefix(spelled, self.unescaped);
+        match (*spelled.get(at)?, *self.unescaped.get(at)?) {
+            (b'"', _) => Some(Ordering::Less),
+            (_, b'"') => Some(Ordering::Greater),
+            // An escape, of a character that may sort anywhere.
+            (b'\\', _) => None,
+            (term, key) => Some(term.cmp(&key)),
+        }
+    }
+}
+
+/// How many bytes `a` and `b` have in common before they first differ, read
+/// eight at a time.
+#[inline]
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let len = a.len().min(b.len());
+    let (a_words, a_tail) = a[..len].as_chunks::<8>();
+    let (b_words, b_tail) = b[..len].as_chunks::<8>();
+    for (i, (a, b)) in a_words.iter().zip(b_words).enumerate() {
+        let differ = u64::from_le_bytes(*a) ^ u64::from_le_bytes(*b);
+        if differ != 0 {
+            return i * 8 + differ.trailing_zeros() as usize / 8;
+        }
+    }
+    let tail = a_tail.iter().zip(b_tail);
+    a_words.len() * 8 + tail.take_while(|(a, b)| a == b).count()
 }
 
 /// The text an IRI or a blank node sorts by, read off its spelling `term`:

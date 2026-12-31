@@ -231,6 +231,40 @@ pub(crate) fn generated_terms(n: usize, seed: u64) -> Vec<String> {
     terms
 }
 
+/// `n` strings and language-tagged strings of up to some 700 bytes, in no
+/// order: many begin with the same words, for a few bytes or for hundreds,
+/// some are the start of another, and escapes stand among the words.
+pub(crate) fn long_texts(n: usize) -> Vec<String> {
+    let words = [
+        "the ",
+        "product ",
+        "a review of ",
+        "\\n",
+        "\\\"quoted\\\" ",
+        "caf\u{e9} ",
+        "back\\\\slash ",
+        "\\u00e9t\\u00e9 ",
+        "\u{1F600}",
+        "x",
+    ];
+    let suffixes = [
+        "",
+        "@en",
+        "@en-GB",
+        "^^<http://www.w3.org/2001/XMLSchema#string>",
+    ];
+    (0..n)
+        .map(|i| {
+            // The first words all share, a few of a kind, then its own.
+            let shared = words[..3].iter().cycle().take([0, 4, 30, 60][i % 4]);
+            let kind = (0..i / 4 % 8).map(|at| &words[(i / 32 + at) % words.len()]);
+            let own = (0..i % 11).map(|at| &words[(i / 7 + at * 3) % words.len()]);
+            let text: String = shared.chain(kind).chain(own).copied().collect();
+            format!("\"{text}\"{}", suffixes[i / 3 % suffixes.len()])
+        })
+        .collect()
+}
+
 /// `terms` in the dictionary's order, each once.
 pub(crate) fn in_order(mut terms: Vec<String>) -> Vec<String> {
     terms.sort_by(|a, b| cmp_terms(a, b));
