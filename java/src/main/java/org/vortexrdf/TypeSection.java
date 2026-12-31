@@ -16,9 +16,12 @@ import org.vortexrdf.TermDictionary.CodeRange;
  * @param label the language tag or the datatype IRI of its terms, as spelled; {@code ""} in a class of one section
  * @param columns every column its valued terms fill, {@link #column()} first; empty when they fill none
  * @param codes its terms' codes
- * @param valued the codes of its valued terms, in value order, equal values in spelling order; of a section
- *     sorted by text, such as the strings' or the IRIs', every code
- * @param tail the codes of its terms with no value, in spelling order
+ * @param valued the codes of the terms the section orders by value: by the number, boolean or date in its column, or,
+ *     in a section with no column (the strings', with a language tag or without, the IRIs', the blank nodes'), by their
+ *     text; equal values in spelling order. The default graph's section, the malformed one and the foreign one have
+ *     none
+ * @param tail the codes of its other terms, in spelling order: those with no value its column holds, a string whose
+ *     escapes do not decode, and every term of the default graph's, the malformed and the foreign section
  * @param hasLongFractions whether a valued term of an {@code xsd:decimal} section has a fraction of more than 15
  *     significant digits, which no double holds exactly
  */

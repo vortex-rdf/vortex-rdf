@@ -457,13 +457,18 @@ class TypeSection:
         ...
     @property
     def valued(self) -> Tuple[int, int]:
-        """The codes of its valued terms, in value order, equal values in
-        spelling order."""
+        """The codes of the terms the section orders by value: by the number,
+        boolean or date in its column, or, in a section with no column (the
+        strings', with a language tag or without, the IRIs', the blank
+        nodes'), by their text; equal values in spelling order. The default
+        graph's section, the malformed one and the foreign one have none."""
         ...
     @property
     def tail(self) -> Tuple[int, int]:
-        """The codes of its terms with no value its column holds, in
-        spelling order."""
+        """The codes of its other terms, in spelling order: those with no
+        value its column holds, a string whose escapes do not decode, and
+        every term of the default graph's, the malformed and the foreign
+        section."""
         ...
     @property
     def has_long_fractions(self) -> bool:

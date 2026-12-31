@@ -6,12 +6,12 @@ import java.util.Locale;
 import java.util.Objects;
 
 /**
- * The terms of a store of the {@code dictionary} layout, by code: the translation between a term's N-Triples
- * spelling and the integer the store's columns hold, SPARQL conditions on terms tested over their codes
- * ({@link #filterCodes}, {@link #filterRanges}), which rank them by type ({@link #sections}), and the values of literals
+ * The terms of a store of the {@code dictionary} layout, by code: the translation between a term's N-Triples spelling
+ * and the integer the store's columns hold, SPARQL conditions on terms tested over their codes ({@link #filterCodes},
+ * {@link #filterRanges}), which rank them by type ({@link #sections}), and the values of literals
  * ({@link #valuesOfCodes}, {@link #valuesOfRange}). Obtained from {@link VortexRdfStore#dictionary()}; it lives as long
- * as the store and fails with {@link IllegalStateException} after it is closed. A file store reads terms and values from
- * the mapped file on demand.
+ * as the store and fails with {@link IllegalStateException} after it is closed. A file store reads terms and values
+ * from the mapped file on demand.
  */
 public final class TermDictionary {
 	/**

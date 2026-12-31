@@ -193,9 +193,9 @@ order of their spellings.
 
 **In the bindings.** The section map, its lookups, a predicate's code ranges,
 a value column's values by code and a keep of several ranges go by these
-names. Term classes and value columns cross
-by core's names (`TermClass::name`, `ValueColumn::name`), and every lookup
-answers sections, each of which has its `index`.
+names. Term classes and value columns cross by core's names
+(`TermClass::name`, `ValueColumn::name`), and every lookup answers sections,
+each of which has its `index`.
 
 | Rust | Python | Java | JS |
 |---|---|---|---|
@@ -353,8 +353,10 @@ may descend with the code: those dates sort by their first moments,
 holds no value for the code in that column: a section's tail holds the terms
 whose values the column cannot (an integer past 64 bits, a date whose days
 from 1970 are past 32 bits, a dateTime finer than a microsecond), and an
-engine reads those from their spellings. The bindings offer `filter_codes`
-alone, neither `filter_ranges` nor the reads of values.
+engine reads those from their spellings. Each binding has `filter_ranges` and
+the reads of values under its own names
+([§1](#1-rows-as-columns-without-arrow)); JS has no `filter_codes`, so a JS
+engine decodes the codes a predicate leaves undecided and tests them itself.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the ranges a
