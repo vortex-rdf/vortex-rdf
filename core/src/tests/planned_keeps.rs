@@ -88,18 +88,29 @@ fn keeps_of(rows: &[[TermCode; 4]]) -> [(QuadColumn, Keep); 3] {
 
 /// The lists of keeps of `rows` the cases order every way: the three keeps
 /// of [`keeps_of`], its subjects and graphs (the subjects behind a keep only
-/// a pass answers, in one order), and a range of the middle half of the
-/// run's subjects with its objects (a range `index:posg` passes, objects it
-/// searches).
+/// a pass answers, in one order), a range of the middle half of the run's
+/// subjects with its objects (a range `index:posg` passes, objects it
+/// searches), two ranges of its subjects with its objects (several ranges
+/// `index:posg` passes too), and its subjects and graphs with two ranges of
+/// its objects, the three smallest and the fifth and sixth (which
+/// `index:posg` searches).
 fn lists(rows: &[[TermCode; 4]]) -> Vec<Vec<(QuadColumn, Keep)>> {
     let [subjects, objects, graphs] = keeps_of(rows);
     let all_subjects = codes_of(rows, QuadColumn::S);
-    let range =
-        Keep::range(all_subjects[all_subjects.len() / 4]..all_subjects[all_subjects.len() * 3 / 4]);
+    let subject = |part: usize| all_subjects[all_subjects.len() * part / 8];
+    let range = Keep::range(subject(2)..subject(6));
+    let subject_ranges = Keep::ranges([subject(1)..subject(2), subject(4)..subject(6)]);
+    let o = codes_of(rows, QuadColumn::O);
+    let object_ranges = Keep::ranges([o[0]..o[2] + 1, o[4]..o[5] + 1]);
+    for keep in [&subject_ranges, &object_ranges] {
+        assert!(matches!(keep, Keep::Ranges(_)), "{keep:?}");
+    }
     vec![
         vec![subjects.clone(), objects.clone(), graphs.clone()],
-        vec![subjects, graphs],
-        vec![(QuadColumn::S, range), objects],
+        vec![subjects.clone(), graphs.clone()],
+        vec![(QuadColumn::S, range), objects.clone()],
+        vec![(QuadColumn::S, subject_ranges), objects],
+        vec![subjects, (QuadColumn::O, object_ranges), graphs],
     ]
 }
 

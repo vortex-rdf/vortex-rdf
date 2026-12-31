@@ -241,8 +241,9 @@ pub(crate) fn quad_arg(val: &JsValue) -> Result<Quad, JsValue> {
 
 /// A four-position match pattern as a core [`Probe`] with no narrowing,
 /// parsed from the JS arguments of `match`, `getQuads`, `countQuads`,
-/// `matchCodes` and `matchCodeChunks`, or from a probe of `matchCodesMany`
-/// and `countQuadsMany`. A position is a wildcard when it is
+/// `matchCodes`, `matchCodeChunks`, `matchCodeBounds` and
+/// `matchValueCounts`, or from a probe of `matchCodesMany` and
+/// `countQuadsMany`. A position is a wildcard when it is
 /// `null`/`undefined` or an RDF/JS `Variable` term, and the code of the term
 /// there when it is a number; any other value must parse as a term of the
 /// position's kind (a bare string is a NamedNode IRI). Otherwise the whole

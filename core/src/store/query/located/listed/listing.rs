@@ -1,13 +1,14 @@
 //! [`Listing`]: a set's or a range's codes on `p` or `o` read from the
 //! slot's own index, the rows they hold checked in place and merged by row
 //! id, or left a code's run at a time for a located run's count, unread in
-//! the index where none is checked in place ([`Listing::listed_rows`],
-//! [`ListedRows`]): a set's codes each searched once, a range
-//! as its codes, each searched as a set's is, or as the index's one slice
-//! from its first code up to its end, found by two searches. A set of
-//! consecutive codes is listed as the range it fills
-//! ([`Keep::as_searched`]). A located run's keep and a view's alike list
-//! through it.
+//! the index where none is checked in place, as is a reference index's
+//! range slice, which a count in memory splits into its codes' runs
+//! ([`Listing::listed_rows`], [`ListedRows`]): a set's codes each searched
+//! once, a range as its codes, each searched as a set's is, or as the
+//! index's one slice from its first code up to its end, found by two
+//! searches, and several ranges as a slice each. A set of consecutive codes
+//! is listed as the range it fills ([`Keep::as_searched`]). A located run's
+//! keep and a view's alike list through it.
 
 use std::ops::Range;
 
@@ -18,7 +19,7 @@ use super::super::plan::{REFERENCES, TABLES, Tables};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::indexes::sort_unique_ids;
-use crate::store::query::keep::Keep;
+use crate::store::query::keep::{CodeRanges, Keep};
 use crate::store::schema::{GRAPH_SLOT, TermCode};
 
 /// A set's or a range's codes on `slot` read from the slot's own index,
@@ -47,7 +48,7 @@ pub(super) struct Listing {
     /// that order, each column with its code.
     narrowing: Vec<(Column, TermCode)>,
     /// Whether the index is a reference index, whose searches the events
-    /// name.
+    /// name and each of whose codes' runs lists its row ids ascending.
     reference: bool,
     /// The quad-table row of each of the index's rows.
     rid: Column,
@@ -84,15 +85,19 @@ enum Listed {
     Codes(Range<TermCode>),
     /// A range's slice: the rows from its first code up to its end.
     Slice(Range<TermCode>),
+    /// Several ranges' slices, ascending, each found as a range's one is.
+    Slices(CodeRanges),
 }
 
 impl Listed {
-    /// A set's codes, or a range's, a set of consecutive codes listed as the
-    /// range it fills ([`Keep::as_searched`]).
+    /// A set's codes, a range's, or several ranges' slices, a set of
+    /// consecutive codes listed as the range it fills
+    /// ([`Keep::as_searched`]).
     fn of(keep: &Keep) -> Self {
         match &*keep.as_searched() {
             Keep::Set(codes) => Self::Set(codes.clone()),
             Keep::Range(lo, hi) => Self::Codes(*lo..*hi),
+            Keep::Ranges(ranges) => Self::Slices(ranges.clone()),
         }
     }
 }
@@ -103,16 +108,17 @@ impl Listing {
     /// `span`'s quad-table rows, every one of which holds the pins of the
     /// span's bits: from a copy whose key leads with `slot`, else from the
     /// slot's reference index. A copy lists rows holding every pin, a
-    /// reference index those holding the span's pins and a graph it checks
-    /// in place. `sorted` says the base is in global `(s, p, o, g)` order, so
-    /// a copy's run of its bound prefix lists its row ids ascending where its
+    /// reference index those holding the span's pins and a graph it checks in
+    /// place. `sorted` says the base is in global `(s, p, o, g)` order, so a
+    /// copy's run of its bound prefix lists its row ids ascending where its
     /// key order past the prefix ascends in `(s, p, o, g)` position too
     /// (`index:ospg` past `o` or `(o, s)`, `index:posg` past `(p, o)`), as a
     /// reference index's run of a code always does. A range of more than two
     /// codes is listed as its codes where the index narrows each code's run
     /// past its search and `pays(codes)` (the planner takes a listing that
-    /// searches that many codes before any search), else as its slice.
-    /// `None` for any other slot, or with neither index.
+    /// searches that many codes before any search), else as its slice, as
+    /// each of several ranges always is. `None` for any other slot, or with
+    /// neither index.
     pub(super) fn of(
         tables: &Tables<'_>,
         slot: usize,
@@ -166,8 +172,9 @@ impl Listing {
     /// range of more than two codes is listed as its slice, and so is a set
     /// of as many consecutive codes on an uncut run; within a span, each of
     /// such a set's codes' runs is cut to it by binary search, as any set's
-    /// ([`reference_searches`](Self::reference_searches)). `None` for a slot
-    /// with no reference index, or a base without one.
+    /// ([`reference_searches`](Self::reference_searches)). Several ranges are
+    /// listed as a slice each. `None` for a slot with no reference index, or
+    /// a base without one.
     pub(super) fn by_reference(
         tables: &Tables<'_>,
         slot: usize,
@@ -205,18 +212,22 @@ impl Listing {
 
     /// This listing, a range of more than two codes listed as its slice
     /// unless the index narrows each code's run past its search and
-    /// `pays(codes)`: the slice's rows are then checked in place for the
-    /// bound slots its codes' runs would be narrowed to, and dropped as read
-    /// outside the span, their row ids ascending only code by code.
+    /// `pays(codes)`, and several ranges as a slice each: a slice's rows are
+    /// then checked in place for the bound slots its codes' runs would be
+    /// narrowed to, and dropped as read outside the span, their row ids
+    /// ascending only code by code.
     fn sliced(mut self, pays: impl FnOnce(usize) -> bool) -> Self {
-        let Listed::Codes(range) = &self.listed else {
-            return self;
-        };
-        let codes = range_codes(range);
-        if codes <= 2 || self.narrows() && pays(codes) {
-            return self;
+        match &self.listed {
+            Listed::Codes(range) => {
+                let codes = range_codes(range);
+                if codes <= 2 || self.narrows() && pays(codes) {
+                    return self;
+                }
+                self.listed = Listed::Slice(range.clone());
+            }
+            Listed::Slices(_) => {}
+            Listed::Set(_) | Listed::Slice(_) => return self,
         }
-        self.listed = Listed::Slice(range.clone());
         self.checked.append(&mut self.narrowing);
         self.ascending = false;
         self
@@ -231,24 +242,26 @@ impl Listing {
     }
 
     /// The codes the listing searches its index for: a set's, a range's
-    /// listed code by code, or two, a range's slice's first code and end.
+    /// listed code by code, or two a slice, its first code and its end.
     pub(super) fn searches(&self) -> usize {
         match &self.listed {
             Listed::Set(codes) => codes.len(),
             Listed::Codes(range) => range_codes(range),
             Listed::Slice(_) => 2,
+            Listed::Slices(ranges) => 2 * ranges.iter().len(),
         }
     }
 
     /// The fewest codes a listing of `keep` searches its index for, which
     /// a caller weighs before building it: a set's codes, and a range's up
     /// to two, its slice's, where a listing narrowing each code's run may
-    /// search them all; a set of consecutive codes counts as the range it
-    /// fills ([`Listed::of`]).
+    /// search them all, and two a range of several, a slice each; a set of
+    /// consecutive codes counts as the range it fills ([`Listed::of`]).
     pub(super) fn least_searches(keep: &Keep) -> usize {
         match &*keep.as_searched() {
             Keep::Set(codes) => codes.len(),
             Keep::Range(lo, hi) => range_codes(&(*lo..*hi)).min(2),
+            Keep::Ranges(ranges) => 2 * ranges.iter().len(),
         }
     }
 
@@ -270,17 +283,18 @@ impl Listing {
         self.covered
     }
 
-    /// The runs the listing's codes hold in the index, and the rows they
-    /// list between them, `weigh(searched, listed)` asked with the codes
-    /// searched so far and the rows their runs list: `false` ends the
-    /// listing. A set's or a range's codes (ascending) are each searched once
-    /// and then [`narrowed`](Self::narrowed), the weighing asked after each
-    /// search; a code repeated, in a set built as `Keep::Set` directly, is
-    /// searched once and counted with its repeats, so `searched` counts the
-    /// codes as given, as the weighing's code count does. A range's slice is
-    /// one run, found by searching its first code and its end, the weighing
-    /// asked once, after both, as of two codes. `None` where it ends, or a
-    /// file chunk declines a search.
+    /// The runs the listing's codes hold in the index, and the rows they list
+    /// between them, `weigh(searched, listed)` asked with the codes searched
+    /// so far and the rows their runs list: `false` ends the listing. A set's
+    /// or a range's codes (ascending) are each searched once and then
+    /// [`narrowed`](Self::narrowed), the weighing asked after each search; a
+    /// code repeated, in a set built as `Keep::Set` directly, is searched
+    /// once and counted with its repeats, so `searched` counts the codes as
+    /// given, as the weighing's code count does. A range's slice is one run,
+    /// found by searching its first code and its end, the weighing asked
+    /// once, after both, as of two codes, and after each slice of several
+    /// ranges, as of two more. `None` where it ends, or a file chunk declines
+    /// a search.
     pub(super) async fn searched_runs(
         &self,
         mut weigh: impl FnMut(usize, u64) -> bool,
@@ -299,6 +313,21 @@ impl Listing {
             Listed::Slice(range) => {
                 let found = self.found_slice(range.clone()).await?;
                 Ok(found.filter(|&(_, listed)| weigh(2, listed)))
+            }
+            Listed::Slices(ranges) => {
+                let mut runs = Vec::with_capacity(ranges.iter().len());
+                let mut listed = 0;
+                for (at, range) in ranges.iter().enumerate() {
+                    let Some((slice, rows)) = self.found_slice(range).await? else {
+                        return Ok(None);
+                    };
+                    listed += rows;
+                    if !weigh(2 * (at + 1), listed) {
+                        return Ok(None);
+                    }
+                    runs.extend(slice);
+                }
+                Ok(Some((runs, listed)))
             }
         }
     }
@@ -447,7 +476,12 @@ impl Listing {
     /// checked in place, every row of each run is a row listed, and the
     /// runs are left unread in the index ([`ListedRows::InPlace`]), for a
     /// count to read them in place where they are long enough on average,
-    /// and any other read to list them first; otherwise read now: where the
+    /// and any other read to list them first; a reference index's range
+    /// slice whose every row is listed, none checked in place and no span
+    /// to drop rows outside of, is left unread too ([`ListedRows::Slice`]),
+    /// for a count in memory to split into its codes' runs and walk in
+    /// place where they are long enough on average, and any other read to
+    /// read and merge as below; otherwise read now: where the
     /// codes' runs each ascend but come out of row-id order, as they come,
     /// with where each that the checks in place leave rows of ends, which a
     /// count, keeping no row, may take unmerged, and any other read merges
@@ -469,6 +503,21 @@ impl Listing {
             };
             debug_assert_eq!(rows.len(), listed, "the rows the runs list");
             return Ok(rows);
+        }
+        if let Listed::Slice(codes) = &self.listed
+            && self.reference
+            && self.checked.is_empty()
+            && self.span.is_none()
+            && let [slice] = &runs[..]
+        {
+            debug_assert_eq!(slice.end - slice.start, listed, "the rows the slice lists");
+            return Ok(ListedRows::Slice {
+                lead: self.lead.clone(),
+                rid: self.rid.clone(),
+                slot: self.slot,
+                codes: codes.clone(),
+                slice: slice.clone(),
+            });
         }
         let (mut ids, ends) = self.listed_runs(&runs, listed).await?;
         let rows = match self.ascending {
@@ -495,9 +544,7 @@ impl Listing {
         // order (a tree's), set as the bits of a bitmap over their span when
         // it holds under 64 rows per id, merged as the runs they come in
         // when they spread wider in two, or in up to four from 2,048 ids
-        // (two to four codes' ascending rows), and compared otherwise. A
-        // heap's k-way merge was slower on every shape measured, and a
-        // stable sort faster only on a few long runs.
+        // (two to four codes' ascending rows), and compared otherwise.
         sort_unique_ids(&mut ids);
         debug_assert!(ids.is_sorted_by(|a, b| a < b), "a row listed twice");
         Ok(ids)
@@ -505,8 +552,9 @@ impl Listing {
 }
 
 /// The quad-table rows a listing lists for a located run
-/// ([`Listing::listed_rows`]), one a position: read into one list, or the
-/// codes' runs left unread in the index, every row of each listed.
+/// ([`Listing::listed_rows`]), one a position: read into one list, or left
+/// unread in the index, every row listed: the codes' runs, or a range's
+/// slice holding them one after another.
 #[derive(Clone)]
 pub(in crate::store::query::located) enum ListedRows {
     /// `ids` ascending, or, where `ends` holds where each of the codes' runs
@@ -528,6 +576,24 @@ pub(in crate::store::query::located) enum ListedRows {
         runs: Box<[Range<u64>]>,
         ends: Box<[u64]>,
     },
+    /// A range's slice of a reference index, unread: `slice` of `rid`,
+    /// every row of it listed, the runs of `codes` in `lead`, the index's
+    /// kept column, one after another, each listing its rows' ids
+    /// ascending, out of row-id order between them; `slot`, the kept slot,
+    /// named only by the events of the searches that split it, which tests
+    /// alone record. A count that checks its rows in memory splits it into
+    /// those runs ([`split`](Self::split)) where they are long enough on
+    /// average to walk in place; any other read reads and merges it
+    /// ([`read`](Self::read)). Where its runs end is not known until then,
+    /// so no walk or read takes rows of it as it is.
+    Slice {
+        lead: Column,
+        rid: Column,
+        #[cfg_attr(not(test), allow(dead_code))]
+        slot: usize,
+        codes: Range<TermCode>,
+        slice: Range<u64>,
+    },
 }
 
 impl ListedRows {
@@ -536,24 +602,27 @@ impl ListedRows {
         match self {
             ListedRows::Read { ids, .. } => ids.len() as u64,
             ListedRows::InPlace { ends, .. } => ends.last().copied().unwrap_or(0),
+            ListedRows::Slice { slice, .. } => slice.end - slice.start,
         }
     }
 
     /// Where each of the codes' runs ends among the rows listed, where they
     /// come as the index lists them, each ascending: always for runs left
     /// in the index, whatever their order; `None` for rows read that ascend
-    /// as one.
+    /// as one. A slice is split or read first.
     pub(in crate::store::query::located) fn ends(&self) -> Option<&[u64]> {
         match self {
             ListedRows::Read { ends, .. } => ends.as_deref(),
             ListedRows::InPlace { ends, .. } => Some(ends),
+            ListedRows::Slice { .. } => unreachable!("a slice's runs asked before it is split"),
         }
     }
 
     /// The rows listed at positions `at`, ascending: within one of the
     /// codes' runs where they come as the index lists them, as every read
     /// takes them. Sliced off the list where it is read, so shared with
-    /// it, else read in place from the index.
+    /// it, else read in place from the index. A slice is split or read
+    /// first.
     pub(in crate::store::query::located) async fn at(&self, at: Range<u64>) -> Result<Buffer<u64>> {
         match self {
             ListedRows::Read { ids, .. } => {
@@ -572,21 +641,75 @@ impl ListedRows {
                 let from = runs[run].start + (at.start - start);
                 rid.read(from..from + (at.end - at.start)).await
             }
+            ListedRows::Slice { .. } => unreachable!("a slice read before it is split"),
         }
     }
 
-    /// The rows read into one list where left in the index
-    /// ([`InPlace`](Self::InPlace)), the codes' runs one after another, as
-    /// a listing that checks rows in place reads them: where each ends kept
-    /// where they come out of row-id order.
+    /// The rows read into one list where left in the index, as a listing
+    /// that checks rows in place reads them: the codes' runs one after
+    /// another ([`InPlace`](Self::InPlace)), where each ends kept where
+    /// they come out of row-id order; a range's slice
+    /// ([`Slice`](Self::Slice)), whose runs' ends are not known, merged
+    /// into row-id order.
     pub(in crate::store::query::located) async fn read(&mut self) -> Result<()> {
-        let ListedRows::InPlace { rid, runs, ends } = self else {
-            return Ok(());
-        };
-        let ids = read_ids(rid, runs, ends.last().copied().unwrap_or(0)).await?;
-        *self = ListedRows::of_runs(ids, std::mem::take(ends));
+        match self {
+            ListedRows::Read { .. } => return Ok(()),
+            ListedRows::InPlace { rid, runs, ends } => {
+                let ids = read_ids(rid, runs, ends.last().copied().unwrap_or(0)).await?;
+                *self = ListedRows::of_runs(ids, std::mem::take(ends));
+            }
+            ListedRows::Slice { rid, slice, .. } => {
+                let listed = slice.end - slice.start;
+                let mut ids = read_ids(rid, std::slice::from_ref(slice), listed).await?;
+                sort_unique_ids(&mut ids);
+                let ids = Buffer::from(ids);
+                *self = ListedRows::Read { ids, ends: None };
+            }
+        }
         debug_assert!(self.ascend(), "a listing's rows out of order");
         Ok(())
+    }
+
+    /// A range's slice left in the index ([`Slice`](Self::Slice)) split
+    /// into its codes' runs, left there too ([`InPlace`](Self::InPlace)),
+    /// for a count to walk in place, where the index is held in memory and
+    /// the range's codes hold `run_rows` rows or more on average: a run a
+    /// code the slice holds, each found by a search of the index's kept
+    /// column ([`Column::runs_now`]). Left whole otherwise, for the count
+    /// to read and merge as any other read does ([`merge`](Self::merge)):
+    /// on file, and where the range's codes, those the slice lacks too,
+    /// hold fewer rows, which tells without a search that its runs do.
+    pub(in crate::store::query::located) fn split(&mut self, run_rows: u64) {
+        let ListedRows::Slice {
+            lead,
+            rid,
+            codes,
+            slice,
+            ..
+        } = &*self
+        else {
+            return;
+        };
+        let listed = slice.end - slice.start;
+        if run_rows.saturating_mul(range_codes(codes) as u64) > listed {
+            return;
+        }
+        let Some(runs) = lead.runs_now(slice.clone()) else {
+            return;
+        };
+        #[cfg(test)]
+        if let ListedRows::Slice { slot, .. } = &*self {
+            for _ in &runs {
+                observe!(ReferenceSearched { slot: *slot });
+            }
+        }
+        let rows = ListedRows::InPlace {
+            rid: rid.clone(),
+            ends: run_ends(&runs).into_boxed_slice(),
+            runs: runs.into_boxed_slice(),
+        };
+        debug_assert_eq!(rows.len(), listed, "the rows the slice's runs list");
+        *self = rows;
     }
 
     /// The codes' runs read into one list, `ids`, one after another, each
@@ -647,7 +770,7 @@ async fn read_ids(rid: &Column, runs: &[Range<u64>], listed: u64) -> Result<Vec<
 /// Where each of `runs` ends among the rows they list, one after another:
 /// each holds a row, as each run a listing reads does
 /// ([`searched_codes`](Listing::searched_codes),
-/// [`found_slice`](Listing::found_slice)).
+/// [`found_slice`](Listing::found_slice), [`ListedRows::split`]).
 fn run_ends(runs: &[Range<u64>]) -> Vec<u64> {
     debug_assert!(runs.iter().all(|run| !run.is_empty()), "an empty run");
     let mut end = 0;

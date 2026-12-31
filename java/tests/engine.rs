@@ -4,13 +4,16 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use common::{
-    Built, JAVA_LIMITS, Quad, as_refs, builds, filter_cases, filter_stores, patterns, probe,
-    quads as make_quads, reference_filter, reference_quads, scan, term, write,
+    Built, JAVA_LIMITS, Quad, as_refs, builds, filter_cases, filter_stores, in_base_order,
+    patterns, probe, quads as make_quads, reference_filter, reference_quads, reference_ranges,
+    reference_sections, reference_values_of_codes, reference_values_of_range, scan, term,
+    typed_terms, write,
 };
 use vortex_rdf_core::{
-    CodePattern, IndexType, LayoutStrategy, Probe, TermPredicate, VortexRdfError,
+    CodePattern, IndexType, LayoutStrategy, Probe, TermPredicate, ValueColumn, VortexRdfError,
 };
 use vortex_rdf_jni::engine::Store;
 use vortex_rdf_jni::payload::{Limits, ROW_BYTES};
@@ -60,8 +63,9 @@ fn term_patterns_match_a_scan_on_every_layout() {
 }
 
 /// The per-term read the tests compare the packed transfer against is itself right: on every build, both
-/// residencies and every pattern it gives the scan's rows, once each, in base order (the scan's set is sorted as
-/// the base is, `(s, p, o, g)`) on a build without the copy index, which reads a pattern it serves in its order.
+/// residencies and every pattern it gives the scan's rows, once each, in base order
+/// ([`in_base_order`](common::in_base_order)) on a build without the copy index, which reads a pattern it serves
+/// in its order.
 #[test]
 fn reference_reads_the_scan_on_every_build() {
     let quads = quads();
@@ -87,7 +91,7 @@ fn reference_reads_the_scan_on_every_build() {
                 } else {
                     assert_eq!(
                         rows,
-                        want.into_iter().collect::<Vec<_>>(),
+                        in_base_order(&path, &built, want),
                         "{tag}: base order"
                     );
                 }
@@ -322,6 +326,104 @@ fn filter_codes_answer_as_the_dictionary_does() {
     }
 }
 
+/// `Store::sections` and `Store::filter_ranges` answer as core's dictionary does on the same file, from the file and
+/// from memory: the same section map and, for every filter case, the same passed and undecided code ranges, or the same
+/// refusal. The typed terms' numbers below 10 are of two runs of codes.
+#[test]
+fn sections_and_filter_ranges_answer_as_the_dictionary_does() {
+    let dir = tempfile::tempdir().unwrap();
+    for (built, quads) in filter_stores().into_iter().chain([typed_terms()]) {
+        let path = write(dir.path(), &built, &quads);
+        for in_memory in [false, true] {
+            let tag = format!("{} (in memory: {in_memory})", built.name);
+            let store = Store::open(&path, in_memory).unwrap();
+            assert_eq!(
+                store.sections().unwrap(),
+                &reference_sections(&path, in_memory),
+                "{tag}"
+            );
+            let (mut passing, mut refused) = (0, 0);
+            for case in filter_cases() {
+                let got = case
+                    .predicate()
+                    .and_then(|predicate| store.filter_ranges(&predicate))
+                    .map_err(|e| e.to_string());
+                let want = reference_ranges(&path, in_memory, &case);
+                assert_eq!(got, want, "{tag} {case:?}");
+                passing += usize::from(got.as_ref().is_ok_and(|ranges| !ranges.passed.is_empty()));
+                refused += usize::from(got.is_err());
+            }
+            assert!(
+                passing >= 5 && refused >= 50,
+                "{tag}: {passing} cases pass a range, {refused} are refused"
+            );
+            if built.name == "typed-terms" {
+                let below_ten = TermPredicate::parse("num_lt", "10").unwrap();
+                let ranges = store.filter_ranges(&below_ten).unwrap();
+                assert_eq!(ranges.passed, [8..10, 13..16], "{tag}");
+            }
+        }
+    }
+}
+
+/// The engine reads each value column as core's dictionary does, over every code as a range and over a list that
+/// neither ascends nor is unique, read from the file and from memory, and refuses a code outside the dictionary and a
+/// reversed range with its message.
+#[test]
+fn values_answer_as_the_dictionary_does() {
+    // Each column beside the number of typed terms with a value in it.
+    let columns = [
+        (ValueColumn::Boolean, 2),
+        (ValueColumn::Int, 5),
+        (ValueColumn::Decimal, 3),
+        (ValueColumn::Float, 1),
+        (ValueColumn::Double, 1),
+        (ValueColumn::Number, 1),
+        (ValueColumn::Datetime, 2),
+        (ValueColumn::Date, 3),
+        (ValueColumn::TzOffset, 3),
+    ];
+    assert_eq!(columns.map(|(column, _)| column), ValueColumn::ALL);
+    let dir = tempfile::tempdir().unwrap();
+    let (built, quads) = typed_terms();
+    let path = write(dir.path(), &built, &quads);
+    for in_memory in [false, true] {
+        let store = Store::open(&path, in_memory).unwrap();
+        for (column, valued) in columns {
+            let tag = format!("{column:?} (in memory: {in_memory})");
+            let of_range = |codes: Range<u64>| {
+                let got = store.values_of_range(column, codes.clone());
+                let got = got.map_err(|e| e.to_string());
+                let want = reference_values_of_range(&path, in_memory, column, codes);
+                assert_eq!(got, want, "{tag}");
+                got
+            };
+            let of_codes = |codes: &[u64]| {
+                let got = store.values_of_codes(column, codes);
+                let got = got.map_err(|e| e.to_string());
+                let want = reference_values_of_codes(&path, in_memory, column, codes);
+                assert_eq!(got, want, "{tag}");
+                got
+            };
+            let every = of_range(0..54).unwrap().validity;
+            assert_eq!((every.len(), every.true_count()), (54, valued), "{tag}");
+            assert_eq!(of_range(54..54).unwrap().validity.len(), 0, "{tag}");
+            let listed = of_codes(&[18, 14, 18, 19, 0]).unwrap();
+            assert_eq!(listed.validity.len(), 5, "{tag}");
+
+            let outside = "Invalid input: code 54 is outside the dictionary (54 terms)";
+            assert_eq!(of_codes(&[54]).unwrap_err(), outside, "{tag}");
+            assert_eq!(of_range(0..55).unwrap_err(), outside, "{tag}");
+            let end = 3;
+            assert_eq!(
+                of_range(5..end).unwrap_err(),
+                "Invalid input: the code range 5..3 ends before it starts",
+                "{tag}"
+            );
+        }
+    }
+}
+
 /// A missing file is an I/O error (the Java side raises `UncheckedIOException` for one); the default graph is
 /// `""`, a free graph is `None`.
 #[test]
@@ -503,6 +605,10 @@ fn a_store_without_a_dictionary_refuses_code_calls_only() {
             .map(|_| ()),
         store.decode_payload(&[0], JAVA_LIMITS).map(|_| ()),
         store.filter_codes(&TermPredicate::IsIri, &[0]).map(|_| ()),
+        store.sections().map(|_| ()),
+        store.filter_ranges(&TermPredicate::IsIri).map(|_| ()),
+        store.values_of_codes(ValueColumn::Int, &[0]).map(|_| ()),
+        store.values_of_range(ValueColumn::Int, 0..1).map(|_| ()),
     ] {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("no term dictionary"), "{error}");
@@ -673,13 +779,13 @@ fn a_keep_only_a_pass_answers_waits_and_bounds_the_rows() {
     }
 }
 
-/// A Dictionary file written before the per-predicate counts (core's 0.12.0 fixture) has no distinct counts, and its
-/// row-count hints are core's.
+/// A Dictionary file written without the optional per-predicate counts (core's fixture of one) has no distinct
+/// counts, and its row-count hints are core's.
 #[test]
 fn a_file_without_predicate_counts_has_no_distinct_counts() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../core/src/tests/fixtures/store-dictionary-both-indexes.vortex"
+        "/../core/src/tests/fixtures/store-dictionary-without-counts.vortex"
     );
     for in_memory in [false, true] {
         let store = Store::open(path, in_memory).unwrap();
@@ -726,4 +832,51 @@ fn statistics_cross_as_ten_longs() {
         statistics_longs(RowCountHint::at_most(usize::MAX), [None; 4]),
         [-1, i64::MAX, -1, -1, -1, -1, -1, -1, -1, -1]
     );
+}
+
+/// A probe's code bounds and value counts of a column are those of the rows `match_codes` reads of it: on every
+/// build with a dictionary, both residencies, every pattern and each position.
+#[test]
+fn code_bounds_and_value_counts_are_the_rows() {
+    use std::collections::BTreeMap;
+
+    use vortex_rdf_core::QuadColumn;
+
+    let quads = quads();
+    let dir = tempfile::tempdir().unwrap();
+    for built in builds() {
+        if built.layout != LayoutStrategy::Dictionary {
+            continue;
+        }
+        let path = write(dir.path(), &built, &quads);
+        for in_memory in [false, true] {
+            let store = Store::open(&path, in_memory).unwrap();
+            let mut rows = vec![[0u8; ROW_BYTES]; quads.len()];
+            for pattern in patterns(&quads) {
+                let probe = probe(as_refs(&pattern));
+                let len = store.match_codes(probe.clone(), &mut rows, None).unwrap();
+                for (position, column) in QuadColumn::ALL.into_iter().enumerate() {
+                    let tag = format!(
+                        "{} in_memory={in_memory} {pattern:?} {column:?}",
+                        built.name
+                    );
+                    let mut want: BTreeMap<u64, u64> = BTreeMap::new();
+                    for row in &rows[..len] {
+                        *want.entry(code_at(row, position)).or_default() += 1;
+                    }
+                    let bounds = want.keys().next().copied().zip(want.keys().last().copied());
+                    assert_eq!(
+                        store.code_bounds(probe.clone(), column, None).unwrap(),
+                        bounds,
+                        "{tag}: bounds"
+                    );
+                    let (codes, counts) = store.value_counts(probe.clone(), column, None).unwrap();
+                    let got: Vec<(u64, u64)> =
+                        codes.iter().copied().zip(counts.iter().copied()).collect();
+                    assert_eq!(codes.len(), counts.len(), "{tag}: a count a code");
+                    assert_eq!(got, want.into_iter().collect::<Vec<_>>(), "{tag}: counts");
+                }
+            }
+        }
+    }
 }

@@ -1,11 +1,13 @@
-//! What a keep admits ([`Keep`]): a set of term codes or a half-open range
-//! of them. A row loop tests codes against the keep compiled for it
-//! ([`KeepTest`]): a range compare, a bitmap over a set's span, or a binary
-//! search of a set too sparse for one, each kind with its own loop. A set of
-//! consecutive codes is searched, priced and tested as the range it fills
-//! ([`Keep::as_searched`]).
+//! What a keep admits ([`Keep`]): a set of term codes, a half-open range of
+//! them, or several such ranges ([`CodeRanges`]). A row loop tests codes
+//! against the keep compiled for it ([`KeepTest`]): a range compare, a
+//! bitmap over a set's span, a binary search of a set too sparse for one, or
+//! a binary search of several ranges' bounds, each kind with its own loop. A
+//! set of consecutive codes is searched, priced and tested as the range it
+//! fills ([`Keep::as_searched`]).
 
 use std::borrow::Cow;
+use std::fmt;
 use std::ops::Range;
 
 use vortex_buffer::Buffer;
@@ -22,9 +24,57 @@ pub enum Keep {
     /// read as the set `Keep::set` builds of its codes.
     Set(Buffer<TermCode>),
     /// Any code in the half-open range `lo..hi`. Codes rank the dictionary's
-    /// spellings in byte order, so a term kind or an IRI namespace is one
-    /// such range (see `DictReader::prefix_range`).
+    /// terms by type and then by value, so a term kind, an IRI namespace
+    /// (see `DictReader::prefix_range`) and the literals of one type section
+    /// (see `DictReader::sections`: a language tag's, or a datatype's, those
+    /// of `xsd:date` and of `xsd:dateTime` in two each by whether they have
+    /// a timezone) are each one such range.
     Range(TermCode, TermCode),
+    /// Any code in one of several such ranges, as [`Keep::ranges`] builds
+    /// them: what a term predicate passes (see `DictReader::filter_ranges`),
+    /// a comparison of numbers reaching one range in each numeric datatype's
+    /// literals.
+    Ranges(CodeRanges),
+}
+
+/// Several half-open ranges of term codes, as [`Keep::ranges`] builds them:
+/// two or more, ascending, each holding a code, and apart, a code that none
+/// holds between any two.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CodeRanges {
+    /// Each range's first code and then its end, range after range:
+    /// ascending, no two alike.
+    bounds: Buffer<TermCode>,
+}
+
+impl CodeRanges {
+    /// The ranges, ascending.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Range<TermCode>> + '_ {
+        ranges_of(&self.bounds)
+    }
+
+    /// Whether `code` lies in one of the ranges.
+    pub fn admits(&self, code: TermCode) -> bool {
+        in_ranges(&self.bounds)(code)
+    }
+
+    /// Each range's first code and then its end, range after range, as a
+    /// zone check and a row loop's test take them.
+    pub(in crate::store::query) fn bounds(&self) -> &Buffer<TermCode> {
+        &self.bounds
+    }
+
+    /// The first range's first code and the last one's end: the codes
+    /// between them hold every code the ranges admit.
+    pub(in crate::store::query) fn span(&self) -> Range<TermCode> {
+        self.bounds[0]..self.bounds[self.bounds.len() - 1]
+    }
+}
+
+impl fmt::Debug for CodeRanges {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
 }
 
 impl Keep {
@@ -41,28 +91,64 @@ impl Keep {
         Keep::Range(range.start, range.end.max(range.start))
     }
 
+    /// The keep admitting every code of `ranges`, given in any order: those
+    /// that overlap or abut are one range, and one of no code is dropped.
+    /// One range is kept as [`Keep::Range`]. Ranges of one or two codes each
+    /// are kept as the set of their codes, which a search finds a code at a
+    /// time where a range takes two searches. Any others are
+    /// [`Keep::Ranges`].
+    pub fn ranges(ranges: impl IntoIterator<Item = Range<TermCode>>) -> Self {
+        let mut ranges: Vec<Range<TermCode>> = ranges
+            .into_iter()
+            .filter(|range| range.start < range.end)
+            .collect();
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut bounds: Vec<TermCode> = Vec::with_capacity(2 * ranges.len());
+        for range in ranges {
+            match bounds.last_mut() {
+                Some(end) if range.start <= *end => *end = range.end.max(*end),
+                _ => bounds.extend([range.start, range.end]),
+            }
+        }
+        let ranges = || ranges_of(&bounds);
+        match bounds[..] {
+            [] => Keep::Range(0, 0),
+            [lo, hi] => Keep::Range(lo, hi),
+            _ if ranges().all(|range| range.end - range.start <= 2) => {
+                Keep::Set(ranges().flatten().collect())
+            }
+            _ => Keep::Ranges(CodeRanges {
+                bounds: Buffer::from(bounds),
+            }),
+        }
+    }
+
     /// Whether the keep admits no code at all.
     pub fn is_empty(&self) -> bool {
         match self {
             Keep::Set(codes) => codes.is_empty(),
             Keep::Range(lo, hi) => hi <= lo,
+            Keep::Ranges(_) => false,
         }
     }
 
-    /// Whether `code` is admitted.
+    /// Whether `code` is admitted. A set is binary searched as it is, so
+    /// build it with [`Keep::set`]: unlike a store query, this lookup does
+    /// not sort codes given out of order.
     pub fn admits(&self, code: TermCode) -> bool {
         match self {
             Keep::Set(codes) => codes.as_slice().binary_search(&code).is_ok(),
             Keep::Range(lo, hi) => (*lo..*hi).contains(&code),
+            Keep::Ranges(ranges) => ranges.admits(code),
         }
     }
 
     /// Whether this keep's codes are ascending and unique, as [`Keep::set`]
-    /// builds a set's; a range's always are.
+    /// builds a set's; a range's always are, and several ranges'.
     pub(in crate::store::query) fn is_ascending(&self) -> bool {
         match self {
             Keep::Set(codes) => codes.is_sorted_by(|a, b| a < b),
-            Keep::Range(..) => true,
+            Keep::Range(..) | Keep::Ranges(_) => true,
         }
     }
 
@@ -110,16 +196,32 @@ impl Keep {
                 rest.iter().all(|&code| code == first).then_some(first)
             }
             Keep::Range(lo, hi) => (lo.checked_add(1) == Some(*hi)).then_some(*lo),
+            Keep::Ranges(_) => None,
+        }
+    }
+
+    /// The code searches a rule prices the keep at, searched in a column
+    /// that sorts it ([`as_searched`](Self::as_searched) first): a set's one
+    /// a code, and several ranges' two a range, its first code's and its
+    /// end's. `None` for one range, whose two searches every rule takes as
+    /// paid.
+    pub(in crate::store::query) fn searched_codes(&self) -> Option<usize> {
+        match self {
+            Keep::Set(codes) => Some(codes.len()),
+            Keep::Range(..) => None,
+            Keep::Ranges(ranges) => Some(ranges.bounds.len()),
         }
     }
 
     /// The keep compiled for a row loop over at most `rows` rows: a range,
     /// or a set of consecutive codes ([`as_searched`](Self::as_searched)),
     /// as a compare; any other set as a bitmap over its span or a binary
-    /// search ([`bitmap_span_cap`]).
+    /// search ([`bitmap_span_cap`]); several ranges as a binary search of
+    /// their bounds.
     pub(in crate::store::query) fn test(&self, rows: usize) -> KeepTest {
         match &*self.as_searched() {
             Keep::Range(lo, hi) => KeepTest::Range(*lo, *hi),
+            Keep::Ranges(ranges) => KeepTest::Ranges(ranges.bounds().clone()),
             Keep::Set(set) => {
                 let codes = set.as_slice();
                 let (Some(&lo), Some(&hi)) = (codes.first(), codes.last()) else {
@@ -151,8 +253,8 @@ impl Keep {
     /// The keep as a test of chunks of term codes ([`ChunkTest`]) holding at
     /// most `rows` rows between them: a range, or a set of consecutive codes
     /// ([`as_searched`](Self::as_searched)), by Vortex's `between` kernel
-    /// over the chunk as it is encoded, any other set over the decoded codes,
-    /// each tested as [`test`](Self::test) does.
+    /// over the chunk as it is encoded, any other set, and several ranges,
+    /// over the decoded codes, each tested as [`test`](Self::test) does.
     #[cfg(feature = "file-io")]
     pub(super) fn chunk_test(&self, rows: usize) -> ChunkTest {
         use std::sync::Arc;
@@ -180,7 +282,7 @@ impl Keep {
                     Ok(Mask::from_buffer(admitted.into_bit_buffer()))
                 })
             }
-            Keep::Set(_) => {
+            Keep::Set(_) | Keep::Ranges(_) => {
                 let test = self.test(rows);
                 Arc::new(move |chunk, ctx| {
                     let codes = chunk.execute::<PrimitiveArray>(ctx)?;
@@ -239,8 +341,8 @@ fn bitmap_span_cap(rows: usize) -> usize {
 }
 
 /// A [`Keep`] as a per-row test: a range compare, a bitmap over a set's span
-/// (see [`bitmap_span_cap`]), or a binary search of a set too sparse for
-/// one.
+/// (see [`bitmap_span_cap`]), a binary search of a set too sparse for one,
+/// or a binary search of several ranges' bounds ([`CodeRanges`]).
 pub(in crate::store::query) enum KeepTest {
     Range(TermCode, TermCode),
     Bitmap {
@@ -249,6 +351,7 @@ pub(in crate::store::query) enum KeepTest {
         bits: Vec<u64>,
     },
     Sorted(Buffer<TermCode>),
+    Ranges(Buffer<TermCode>),
 }
 
 impl KeepTest {
@@ -263,6 +366,7 @@ impl KeepTest {
             KeepTest::Range(lo, hi) => in_range(*lo, *hi)(code),
             KeepTest::Bitmap { lo, hi, bits } => in_bitmap(*lo, *hi, bits)(code),
             KeepTest::Sorted(codes) => in_set(codes)(code),
+            KeepTest::Ranges(bounds) => in_ranges(bounds)(code),
         }
     }
 
@@ -281,6 +385,7 @@ impl KeepTest {
                 retain_admitted(items, code_of, in_bitmap(*lo, *hi, bits))
             }
             KeepTest::Sorted(codes) => retain_admitted(items, code_of, in_set(codes)),
+            KeepTest::Ranges(bounds) => retain_admitted(items, code_of, in_ranges(bounds)),
         }
     }
 
@@ -300,6 +405,7 @@ impl KeepTest {
                 push_admitted(kept, items, in_bitmap(*lo, *hi, bits))
             }
             KeepTest::Sorted(codes) => push_admitted(kept, items, in_set(codes)),
+            KeepTest::Ranges(bounds) => push_admitted(kept, items, in_ranges(bounds)),
         }
     }
 }
@@ -331,6 +437,28 @@ fn in_bitmap(lo: TermCode, hi: TermCode, bits: &[u64]) -> impl Fn(TermCode) -> b
 fn in_set(codes: &Buffer<TermCode>) -> impl Fn(TermCode) -> bool + '_ {
     let codes = codes.as_slice();
     move |code| codes.binary_search(&code).is_ok()
+}
+
+/// Several ranges' test, by their bounds, each range's first code and then
+/// its end, ascending ([`KeepTest::admits`]): a code past either end of
+/// them all fails on one unsigned compare, as a range's does; any other
+/// lies in a range where the bounds at or below it are odd in number, by a
+/// binary search.
+#[inline]
+fn in_ranges(bounds: &[TermCode]) -> impl Fn(TermCode) -> bool + '_ {
+    let lo = bounds.first().copied().unwrap_or(0);
+    let width = bounds.last().copied().unwrap_or(0).saturating_sub(lo);
+    move |code| {
+        code.wrapping_sub(lo) < width && bounds.partition_point(|&bound| bound <= code) % 2 == 1
+    }
+}
+
+/// The ranges `bounds` holds, each one's first code and then its end, in
+/// their order.
+fn ranges_of(bounds: &[TermCode]) -> impl ExactSizeIterator<Item = Range<TermCode>> + '_ {
+    // The bounds come two a range, so none is left over.
+    let (ranges, _) = bounds.as_chunks::<2>();
+    ranges.iter().map(|&[lo, hi]| lo..hi)
 }
 
 /// [`KeepTest::retain`] by one kind's test, `admits`: a plain loop over the

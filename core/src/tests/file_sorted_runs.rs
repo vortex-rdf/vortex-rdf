@@ -3,7 +3,8 @@
 //! subject-bound match leaves — is a binary search inside the run, as in
 //! memory: a range always, a set of at most one code per 16 rows of the run
 //! or, if fewer, 64 codes plus one per 24 of its first 87,382 rows and one
-//! per 128 past them. Every keep equals brute force over the view's rows.
+//! per 128 past them, and several ranges as a set of two codes a range.
+//! Every keep equals brute force over the view's rows.
 
 use super::*;
 use crate::store::query::located::locate_enabled;
@@ -33,6 +34,21 @@ fn subjects_by_predicate_runs() -> Vec<Quad> {
                 &format!("http://example.org/s{}", i / 64),
                 &format!("http://example.org/p{}", i / 16 % 4),
                 &format!("o{:02}", i % 16),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect()
+}
+
+/// 192 quads: subjects `s0`, `s1`, each with 96 predicates `p00`..`p95`, an
+/// object `o0`..`o2` a row: a subject's run is 96 rows, one row a predicate.
+fn subjects_by_many_predicates() -> Vec<Quad> {
+    (0..192)
+        .map(|i| {
+            make_quad(
+                &format!("http://example.org/s{}", i / 96),
+                &format!("http://example.org/p{:02}", i % 96),
+                &format!("o{}", i % 3),
                 GraphName::DefaultGraph,
             )
         })
@@ -139,7 +155,8 @@ async fn assert_kept(
 /// up to two codes (one per 16 rows of the run) are searched inside the
 /// run; a set of three takes the next way the file keeps a view (point
 /// reads, a listing or the pass), unless its codes are consecutive: it is
-/// searched as the range they fill.
+/// searched as the range they fill. Two ranges, priced as four codes, take
+/// the next way too.
 #[tokio::test]
 async fn sorted_run_keeps_engage_on_file() {
     for index in IndexConfig::ALL {
@@ -158,7 +175,32 @@ async fn sorted_run_keeps_engage_on_file() {
             (Keep::set(every_other(2)), true),
             (Keep::set(every_other(3)), false),
             (Keep::set(p[4..12].iter().copied()), true),
+            (Keep::ranges([p[2]..p[5], p[8]..p[12]]), false),
         ] {
+            assert_kept(&run, &rows, QuadColumn::P, &keep, searched, tag).await;
+        }
+    }
+}
+
+/// Inside a subject run of 96 rows on file, several ranges on `p` are
+/// searched at their two ends each while their searches, two a range, are
+/// within the run's one code per 16 rows: three ranges are searched, and
+/// four take the next way the file keeps a view.
+#[tokio::test]
+async fn several_ranges_are_searched_in_a_file_run_two_codes_a_range() {
+    for index in IndexConfig::ALL {
+        let tag = index.name();
+        let (_dir, store) = file_store(subjects_by_many_predicates(), index.types()).await;
+        let run = matched_view(&store, Some(&iri_subject("s1")), None, None, None).await;
+        assert_eq!(run.debug_selection_range(), Some(96..192), "{tag}");
+        let rows = sorted_rows(&run).await;
+        let terms = (0..96).map(|i| format!("<http://example.org/p{i:02}>"));
+        let p = codes(&store, terms).await;
+        assert!(p.windows(2).all(|pair| pair[1] == pair[0] + 1), "{tag}");
+        // Ranges of four codes, six codes between any two.
+        let ranges = |n: usize| Keep::ranges((0..n).map(|i| p[10 * i + 1]..p[10 * i + 5]));
+        for (keep, searched) in [(ranges(2), true), (ranges(3), true), (ranges(4), false)] {
+            assert!(matches!(keep, Keep::Ranges(_)), "{tag}: {keep:?}");
             assert_kept(&run, &rows, QuadColumn::P, &keep, searched, tag).await;
         }
     }

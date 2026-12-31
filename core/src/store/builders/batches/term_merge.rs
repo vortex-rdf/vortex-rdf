@@ -1,10 +1,12 @@
 //! The global term merge of a build of several batches (#224). Each closed
-//! batch spilled its distinct terms in byte order (`terms_{b}.bin`); the
-//! merge reads them back in one byte order, hands each distinct term to a
-//! sink once (the dictionary's window builder), and records the global rank
-//! it gave the term for every batch that held it (`granks.bin`), so each
-//! batch's runs of ids can be rewritten as runs of global ranks
-//! ([`rewrite_batch`](super::rewrite::rewrite_batch)).
+//! batch spilled its distinct terms in the build's order ([`TermOrder`],
+//! `terms_{b}.bin`); the merge reads them back in that one order, hands each
+//! distinct term to a sink once (the dictionary's window builder), and
+//! records the global rank it gave the term for every batch that held it
+//! (`granks.bin`), so each batch's runs of ids can be rewritten as runs of
+//! global ranks ([`rewrite_batch`](super::rewrite::rewrite_batch)). In the
+//! dictionary's order a term's sort key is read once as the term is, and
+//! the merge compares the keys.
 //!
 //! Like every merge of the build it reads at most the fan-in's runs at
 //! once: past that many batches, the oldest term files pre-merge
@@ -22,8 +24,11 @@ use std::path::{Path, PathBuf};
 use super::{ClosedBatch, term_record_len};
 use crate::error::{Result, VortexRdfError};
 use crate::observe::observe;
+use crate::store::array::trusted_str;
+use crate::store::builders::interner::{TermOrder, cmp_keyed};
 use crate::store::builders::runs::{RecordReader, RecordWriter, pre_merge};
 use crate::store::builders::spill::{spill_io_error, spill_open_error};
+use crate::store::layouts::dictionary::order::sort::SortKey;
 use crate::store::layouts::dictionary::windows::{WindowBuilder, WindowSink};
 
 /// Bytes of a global rank in `granks.bin`.
@@ -49,7 +54,7 @@ const MAX_GRANKS: usize = 8_192;
 /// readers do, besides the terms they hold now.
 const KEPT_TERM_BYTES: usize = 8 << 10;
 
-/// Where the merge sends each distinct term, in byte order, once.
+/// Where the merge sends each distinct term, in the build's order, once.
 pub(crate) trait TermSink {
     fn push(&mut self, term: &str) -> Result<()>;
 }
@@ -61,7 +66,7 @@ impl<S: WindowSink> TermSink for WindowBuilder<S> {
 }
 
 /// Where a term came from: its batch, and its place among the batch's
-/// terms in byte order (its rank within the batch).
+/// terms in the build's order (its rank within the batch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Origin {
     batch: u32,
@@ -153,11 +158,50 @@ fn cut_short(what: &str) -> VortexRdfError {
     VortexRdfError::Deserialization(format!("Unexpected EOF while reading spill record {what}"))
 }
 
-/// A run's head in a term merge: its term, the term's origin, and the run.
+/// A spilled term as the merge compares it: its bytes, and its sort key in
+/// the dictionary's order (`None` in byte order).
+type Spilled<'a> = (&'a [u8], Option<&'a SortKey>);
+
+/// A spilled term as its spelling: one that is not UTF-8 is a corrupt spill
+/// file.
+fn spelled(term: &[u8]) -> Result<&str> {
+    std::str::from_utf8(term)
+        .map_err(|e| VortexRdfError::Deserialization(format!("spilled term is not UTF-8: {e}")))
+}
+
+/// What `term`'s comparisons take beside it in `order`
+/// ([`TermOrder::key_of`]): its sort key in the dictionary's order, read off
+/// its spelling, which is checked for that.
+fn key_of(order: TermOrder, term: &[u8]) -> Result<Option<SortKey>> {
+    match order {
+        TermOrder::Bytes => Ok(None),
+        TermOrder::Dictionary => Ok(order.key_of(spelled(term)?)),
+    }
+}
+
+/// Two spilled terms in the build's order: by their keys in the
+/// dictionary's order, else by their bytes.
+fn cmp_spilled(a: Spilled<'_>, b: Spilled<'_>) -> Ordering {
+    match (a.1, b.1) {
+        // A keyed term's bytes were checked when its key was read.
+        (Some(_), Some(_)) => cmp_keyed((trusted_str(a.0), a.1), (trusted_str(b.0), b.1)),
+        _ => a.0.cmp(b.0),
+    }
+}
+
+/// A run's head in a term merge: its term, the term's sort key in the
+/// dictionary's order, the term's origin, and the run.
 struct Head {
     term: Vec<u8>,
+    key: Option<SortKey>,
     origin: Origin,
     run: usize,
+}
+
+impl Head {
+    fn spilled(&self) -> Spilled<'_> {
+        (&self.term, self.key.as_ref())
+    }
 }
 
 impl Eq for Head {}
@@ -166,10 +210,11 @@ impl PartialEq for Head {
         self.term == other.term && self.origin == other.origin
     }
 }
-/// By term, then origin, both reversed so `BinaryHeap` pops the least.
+/// By term in the build's order, then origin, both reversed so `BinaryHeap`
+/// pops the least.
 impl Ord for Head {
     fn cmp(&self, other: &Self) -> Ordering {
-        (other.term.as_slice(), other.origin).cmp(&(self.term.as_slice(), self.origin))
+        cmp_spilled(other.spilled(), self.spilled()).then_with(|| other.origin.cmp(&self.origin))
     }
 }
 impl PartialOrd for Head {
@@ -179,40 +224,66 @@ impl PartialOrd for Head {
 }
 
 /// A K-way merge of term runs: every term of every run, repeats kept, in
-/// byte order, a term's origins in batch order. Each head's buffer is read
-/// into again once its term is visited, so the merge allocates nothing a
-/// term.
+/// the build's order, a term's origins in batch order. Each head's buffer is
+/// read into again once its term is visited, so the merge allocates nothing
+/// a term.
 struct TermMerger {
     readers: Vec<TermRunReader>,
     heap: BinaryHeap<Head>,
+    order: TermOrder,
 }
 
 impl TermMerger {
-    fn open(runs: &[TermRun]) -> Result<Self> {
+    fn open(runs: &[TermRun], order: TermOrder) -> Result<Self> {
         observe!(MergeOpened(runs.len()));
         let mut readers = runs.iter().map(TermRun::open).collect::<Result<Vec<_>>>()?;
         let mut heap = BinaryHeap::with_capacity(readers.len());
         for (run, reader) in readers.iter_mut().enumerate() {
             let mut term = Vec::new();
             if let Some(origin) = reader.next(&mut term)? {
-                heap.push(Head { term, origin, run });
+                let key = key_of(order, &term)?;
+                heap.push(Head {
+                    term,
+                    key,
+                    origin,
+                    run,
+                });
             }
         }
-        Ok(Self { readers, heap })
+        Ok(Self {
+            readers,
+            heap,
+            order,
+        })
     }
 
-    /// Hand the least term and its origin to `visit`, then put its run's
-    /// next term in its place: `false` once every run is drained.
-    fn next(&mut self, visit: impl FnOnce(&[u8], Origin) -> Result<()>) -> Result<bool> {
+    /// Hand the least term, its key and its origin to `visit`, then put its
+    /// run's next term in its place: `false` once every run is drained.
+    fn next(&mut self, visit: impl FnOnce(Spilled<'_>, Origin) -> Result<()>) -> Result<bool> {
         let Some(mut head) = self.heap.peek_mut() else {
             return Ok(false);
         };
-        visit(&head.term, head.origin)?;
+        visit(head.spilled(), head.origin)?;
         let run = head.run;
-        match self.readers[run].next(&mut head.term)? {
+        // The next term is read over the head's, whose key then names
+        // another spelling: a head that cannot be keyed again leaves the
+        // heap before it is compared.
+        let next = match self.readers[run].next(&mut head.term) {
+            Ok(Some(origin)) => key_of(self.order, &head.term).map(|key| Some((key, origin))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match next {
             // The head sinks to its place when `head` drops.
-            Some(origin) => head.origin = origin,
-            None => drop(PeekMut::pop(head)),
+            Ok(Some((key, origin))) => {
+                head.key = key;
+                head.origin = origin;
+            }
+            Ok(None) => drop(PeekMut::pop(head)),
+            Err(e) => {
+                drop(PeekMut::pop(head));
+                return Err(e);
+            }
         }
         Ok(true)
     }
@@ -226,12 +297,12 @@ fn remove_runs(dir: &Path, runs: &[TermRun]) -> Result<()> {
     Ok(())
 }
 
-/// One pre-merge pass: `runs` merged into `out`, each term written with its
-/// origin, repeats kept; `runs` deleted once it ends.
-fn merge_pass(dir: &Path, runs: Vec<TermRun>, out: PathBuf) -> Result<TermRun> {
-    let mut merger = TermMerger::open(&runs)?;
+/// One pre-merge pass: `runs` merged in `order` into `out`, each term
+/// written with its origin, repeats kept; `runs` deleted once it ends.
+fn merge_pass(dir: &Path, runs: Vec<TermRun>, out: PathBuf, order: TermOrder) -> Result<TermRun> {
+    let mut merger = TermMerger::open(&runs, order)?;
     let mut writer = RecordWriter::create(&out)?;
-    while merger.next(|term, origin| {
+    while merger.next(|(term, _), origin| {
         writer.write(&term_record_len(term.len())?.to_le_bytes())?;
         writer.write(term)?;
         writer.write(&origin.batch.to_le_bytes())?;
@@ -249,7 +320,7 @@ fn merge_pass(dir: &Path, runs: Vec<TermRun>, out: PathBuf) -> Result<TermRun> {
 }
 
 /// The global ranks a term merge gave each batch's terms, in `granks.bin`:
-/// batch `b`'s ranks, one `u64` a term in its byte order, from slot
+/// batch `b`'s ranks, one `u64` a term in the batch's order, from slot
 /// `starts[b]` on.
 #[derive(Debug)]
 pub(crate) struct GlobalRanks {
@@ -260,8 +331,8 @@ pub(crate) struct GlobalRanks {
 }
 
 impl GlobalRanks {
-    /// The global ranks of batch `batch`'s `terms` terms, in their byte
-    /// order: what rank `r` within the batch is among every batch's terms.
+    /// The global ranks of batch `batch`'s `terms` terms, in their order:
+    /// what rank `r` within the batch is among every batch's terms.
     pub(crate) fn granks_of(&self, batch: usize, terms: usize) -> Result<Vec<u64>> {
         let dir = self.granks.parent().unwrap_or(&self.granks);
         let mut file = File::open(&self.granks).map_err(|e| spill_open_error(dir, e))?;
@@ -396,39 +467,38 @@ impl GranksWriter {
     }
 }
 
-/// The last pass: `runs` merged, each distinct term given the next global
-/// rank from 0 and pushed to `sink` once, its rank recorded for every
-/// origin in `granks.bin`. A term that comes out before the last one, which
-/// only a run out of byte order yields, is a corrupt spill file.
+/// The last pass: `runs` merged in `order`, each distinct term given the
+/// next global rank from 0 and pushed to `sink` once, its rank recorded for
+/// every origin in `granks.bin`. A term that comes out before the last one,
+/// which only a run out of order yields, is a corrupt spill file.
 fn rank_terms(
     dir: &Path,
     runs: &[TermRun],
     batches: &[ClosedBatch],
+    order: TermOrder,
     sink: &mut dyn TermSink,
 ) -> Result<GlobalRanks> {
     let path = dir.join("granks.bin");
     let mut granks = GranksWriter::create(&path, batches)?;
-    let mut merger = TermMerger::open(runs)?;
-    let mut last = Vec::new();
+    let mut merger = TermMerger::open(runs, order)?;
+    let mut last: (Vec<u8>, Option<SortKey>) = (Vec::new(), None);
     let mut len = 0u64;
-    while merger.next(|term, origin| {
+    while merger.next(|(term, key), origin| {
         let new = len == 0
-            || match term.cmp(last.as_slice()) {
+            || match cmp_spilled((term, key), (&last.0, last.1.as_ref())) {
                 Ordering::Greater => true,
                 Ordering::Equal => false,
                 Ordering::Less => {
                     return Err(VortexRdfError::Deserialization(
-                        "spilled terms are out of byte order".into(),
+                        "spilled terms are out of order".into(),
                     ));
                 }
             };
         if new {
-            let spelled = std::str::from_utf8(term).map_err(|e| {
-                VortexRdfError::Deserialization(format!("spilled term is not UTF-8: {e}"))
-            })?;
-            sink.push(spelled)?;
-            last.clear();
-            last.extend_from_slice(term);
+            sink.push(spelled(term)?)?;
+            last.0.clear();
+            last.0.extend_from_slice(term);
+            last.1 = key.copied();
             len += 1;
         }
         granks.record(origin, len - 1)
@@ -442,14 +512,15 @@ fn rank_terms(
     })
 }
 
-/// Merge the term files of `batches` (`terms_{b}.bin` under `dir`) into
-/// one byte order, at most `fan_in` runs at once: each distinct term goes
-/// to `sink` once, in order, and each batch's terms get their global ranks
-/// ([`GlobalRanks`]). The term files are deleted.
+/// Merge the term files of `batches` (`terms_{b}.bin` under `dir`), each in
+/// `order`, into that one order, at most `fan_in` runs at once: each
+/// distinct term goes to `sink` once, in order, and each batch's terms get
+/// their global ranks ([`GlobalRanks`]). The term files are deleted.
 pub(crate) fn merge_terms(
     dir: &Path,
     batches: &[ClosedBatch],
     fan_in: usize,
+    order: TermOrder,
     sink: &mut dyn TermSink,
 ) -> Result<GlobalRanks> {
     let mut runs = (0..batches.len())
@@ -469,9 +540,9 @@ pub(crate) fn merge_terms(
     pre_merge(&mut runs, fan_in, |inputs| {
         let out = dir.join(format!("terms_merged_{passes}.bin"));
         passes += 1;
-        merge_pass(dir, inputs, out)
+        merge_pass(dir, inputs, out, order)
     })?;
-    let ranks = rank_terms(dir, &runs, batches, sink)?;
+    let ranks = rank_terms(dir, &runs, batches, order, sink)?;
     remove_runs(dir, &runs)?;
     log::debug!(
         "[TermMerge] Ranked {} distinct terms of {} batches",

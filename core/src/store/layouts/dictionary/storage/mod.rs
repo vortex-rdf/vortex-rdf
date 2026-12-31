@@ -2,18 +2,16 @@
 //! how they are held ([`ResidentChunks`]) and read (single-term reads and
 //! cursors), built (FSST-compressed in windows) or adopted from a written
 //! term column ([`build`](mod@build)), and written as the `dictionary` child
-//! with its windows' zone-map bounds ([`write`](mod@write)).
+//! with its windows' bounds beside it ([`write`](mod@write)).
 
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::OnceLock;
 
 use vortex_array::arrays::primitive::PrimitiveArrayExt as _;
-use vortex_array::arrays::struct_::StructArray;
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::PType;
 use vortex_array::match_each_integer_ptype;
-use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_fsst::{FSST, FSSTArray, FSSTArraySlotsExt as _};
 
@@ -29,9 +27,11 @@ use super::window_search::{SearchSamples, WindowBounds};
 mod build;
 mod write;
 
-/// The `dictionary` child's single column: non-nullable utf8, row i the term
-/// with code i, globally sorted. Wire contract, owned here per the rule in
-/// [`crate::store::schema`].
+pub(crate) use build::check_in_memory_terms;
+
+/// The `dictionary` child's term column: non-nullable utf8, row i the term
+/// with code i, in the dictionary's order. Wire contract, owned here per the
+/// rule in [`crate::store::schema`].
 pub(crate) const COL_DICT_TERM: &str = "_dict_term";
 
 /// Terms per FSST window of a built dictionary
@@ -162,10 +162,6 @@ pub(super) struct ChunkStarts {
     /// `starts[c]` = global index of chunk c's first term, ascending from 0,
     /// and one entry more, the column's length, where the last chunk ends.
     starts: Vec<usize>,
-    /// The length every chunk but the last holds, and the last at most. A
-    /// lone chunk is its own window; chunks of uneven length, and an empty
-    /// column, have none.
-    window: Option<NonZeroUsize>,
     /// `Some(s)` when chunk `c` holds the indices from `c << s` up to
     /// `(c + 1) << s`, the last chunk cut at the column's length: windows of
     /// a power of two of terms, or a lone chunk.
@@ -187,16 +183,7 @@ impl ChunkStarts {
             2 => Some(w.get().next_power_of_two().trailing_zeros()),
             _ => w.is_power_of_two().then(|| w.trailing_zeros()),
         });
-        Self {
-            starts,
-            window,
-            shift,
-        }
-    }
-
-    /// The length every chunk but the last holds, and the last at most.
-    pub(super) fn window(&self) -> Option<NonZeroUsize> {
-        self.window
+        Self { starts, shift }
     }
 
     /// The column's length.
@@ -237,23 +224,9 @@ fn uniform_window(starts: &[usize]) -> Option<NonZeroUsize> {
     uniform.then(|| NonZeroUsize::new(window)).flatten()
 }
 
-/// `terms`, one window of a dictionary, as a chunk of the `dictionary`
-/// child: a `{_dict_term: utf8}` struct holding it as stored.
-pub(super) fn dict_child_chunk(terms: ArrayRef) -> Result<ArrayRef> {
-    let rows = terms.len();
-    StructArray::try_new(
-        [COL_DICT_TERM].into(),
-        vec![terms],
-        rows,
-        Validity::NonNullable,
-    )
-    .map_err(VortexRdfError::Vortex)
-    .map(|a| a.into_array())
-}
-
 impl ResidentChunks {
     /// The column `chunks` concatenate to; at least one chunk, and an empty
-    /// one only alone.
+    /// one only alone. Each chunk's first and last term are decoded from it.
     fn new(chunks: Vec<TermChunk>) -> Self {
         debug_assert!(!chunks.is_empty(), "a term column holds at least one chunk");
         let starts = ChunkStarts::new(chunks.iter().map(TermChunk::len));
@@ -274,6 +247,28 @@ impl ResidentChunks {
             chunks,
             starts,
             bounds,
+        }
+    }
+
+    /// The column `chunks` concatenate to, none of them empty, each one's
+    /// first and last term given in `bounds` by the builder that cut it.
+    fn with_bounds(chunks: Vec<TermChunk>, bounds: Vec<(Box<str>, Box<str>)>) -> Self {
+        debug_assert!(chunks.iter().all(|chunk| chunk.len() > 0), "an empty chunk");
+        debug_assert_eq!(
+            chunks.len(),
+            bounds.len(),
+            "a first and a last term a chunk"
+        );
+        Self {
+            starts: ChunkStarts::new(chunks.iter().map(TermChunk::len)),
+            chunks,
+            bounds: bounds
+                .into_iter()
+                .map(|(first, last)| ChunkBounds {
+                    first: first.into_boxed_bytes(),
+                    last: last.into_boxed_bytes(),
+                })
+                .collect(),
         }
     }
 
@@ -325,6 +320,10 @@ impl WindowBounds for ResidentChunks {
     fn extent(&self, w: usize) -> (usize, usize) {
         let span = self.starts.span(w);
         (span.start, span.len())
+    }
+
+    fn window_of(&self, rank: usize) -> usize {
+        self.starts.chunk_of(rank).0
     }
 }
 

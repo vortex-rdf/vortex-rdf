@@ -620,6 +620,58 @@ impl std::io::Write for FailingWriter {
     }
 }
 
+impl vortex_io::VortexWrite for FailingWriter {
+    async fn write_all<B: vortex_io::IoBuf>(&mut self, buffer: B) -> std::io::Result<B> {
+        std::io::Write::write_all(self, buffer.as_slice())?;
+        Ok(buffer)
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    async fn shutdown(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A build whose writer fails reports the writer's own `Io` error, with its
+/// kind, wherever the failure falls, from the file's first bytes to its last,
+/// and removes its spill directory before it returns.
+#[tokio::test]
+async fn test_a_build_reports_a_failing_writer_as_its_io_error() {
+    async fn build(writer: impl vortex_io::VortexWrite + Unpin) -> crate::error::Result<()> {
+        quads_stream_to_vortex_writer(
+            quad_stream(modular_quads(60, 3, 5)),
+            writer,
+            LayoutStrategy::Dictionary,
+            vec![IndexType::SecondaryByCopy, IndexType::SecondaryByReference],
+        )
+        .await
+    }
+    let _spills = every_build_spills();
+    let mut whole = Vec::new();
+    build(&mut whole).await.unwrap();
+    let last = whole.len() - 1;
+    for budget in (0..last).step_by(last / 8).chain([last]) {
+        let rec = Recorder::start();
+        let result = build(FailingWriter { budget }).await;
+        assert!(
+            matches!(&result, Err(VortexRdfError::Io(e))
+                if e.kind() == std::io::ErrorKind::StorageFull
+                    && e.to_string().contains(FailingWriter::MESSAGE)),
+            "a writer failing after {budget} of {} bytes: {result:?}",
+            whole.len()
+        );
+        let spill = last_spill_dir(&rec);
+        assert!(
+            !spill.exists(),
+            "a writer failing after {budget} of {} bytes left {spill:?}",
+            whole.len()
+        );
+    }
+}
+
 /// Both export paths, the structured serializer (TriG) and the N-Quads fast
 /// path, report a writer that fails as the writer's own `Io` error, with its
 /// kind: wherever the failure falls, from the first byte to the closing of the

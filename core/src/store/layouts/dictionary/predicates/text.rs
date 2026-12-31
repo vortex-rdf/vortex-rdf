@@ -7,9 +7,10 @@ use std::borrow::Cow;
 use crate::common::vocab::{XSD, XSD_STRING};
 use crate::error::{Result, VortexRdfError};
 
-use super::Verdict;
+use super::super::order::TermClass;
 use super::literal::{Kind, LiteralView};
 use super::regex_filter::RegexTest;
+use super::{PartVerdict, Verdict};
 
 /// The options of a string kind beyond `(kind, arg)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -232,6 +233,39 @@ impl TextPredicate {
                     Ok((lexical, lit.lang))
                 } else {
                     Err(Verdict::False)
+                }
+            }
+        }
+    }
+
+    /// What the test decides for a part of the section of `class` and
+    /// `label` ([`TermPredicate::part_verdict`]), which is what
+    /// [`text_of`](Self::text_of) gives its terms: a part none of whose
+    /// terms has a text fails or is undecided whole, and any other is read.
+    pub(super) fn part_verdict(&self, class: TermClass, label: &str, valued: bool) -> PartVerdict {
+        use PartVerdict::{All, ByText};
+        match class {
+            TermClass::DefaultGraph | TermClass::Foreign | TermClass::Malformed => {
+                All(Verdict::Unknown)
+            }
+            TermClass::Iri if self.as_str => ByText,
+            TermClass::Blank if self.as_str => All(Verdict::Unknown),
+            TermClass::Iri | TermClass::Blank => All(Verdict::False),
+            // A tail's lexical form does not decode.
+            TermClass::String | TermClass::LangString if valued => ByText,
+            TermClass::String | TermClass::LangString => All(Verdict::Unknown),
+            TermClass::Boolean
+            | TermClass::Numeric
+            | TermClass::Temporal
+            | TermClass::TemporalZoned
+            | TermClass::Datatype => {
+                match (self.as_str, valued) {
+                    (true, _) if rdflib_normalizes(label) => All(Verdict::Unknown),
+                    (true, _) => ByText,
+                    // A valued term's lexical form decodes, and `string()`
+                    // rejects its datatype.
+                    (false, true) => All(Verdict::False),
+                    (false, false) => ByText,
                 }
             }
         }

@@ -13,16 +13,8 @@ use std::ops::Range;
 /// one block, whatever the order of its codes ([`resolve_compressed_values`]).
 const DICT_BLOCK: usize = 256;
 
-/// The fewest rows ascending codes average for each value their range
-/// spans for a dictionary read to read one value a run of equal codes and
-/// fill the run with it ([`resolve_runs`]), as a read of a sorted index
-/// column across a set's or a range's runs meets them: fewer, and the codes
-/// are resolved as before. Measured with reads of 1,024, 8,192 and 65,536
-/// rows over values bit-packed in 7 bits, in runs of 8 to 1,024 rows over
-/// every value or every fourth: the fill cost less than decoding the
-/// codes' range or walking them from runs of about 48 rows on, at every
-/// read size, and about half as much over runs of 1,024 rows; over runs of
-/// 16 rows it cost up to twice as much.
+/// Minimum average rows per code in an ascending span for [`resolve_runs`]
+/// to look up each distinct code once and fill its run.
 const DICT_RUN_ROWS: usize = 64;
 
 /// The fewest codes the ascending pieces of a dictionary read's codes
@@ -31,14 +23,9 @@ const DICT_RUN_ROWS: usize = 64;
 /// order.
 const DICT_PIECE_MIN: usize = 64;
 
-/// What walking the ascending pieces of a dictionary read's codes costs
-/// per row, in the values a decode of their range takes as long to read
-/// ([`Codes::ascending_pieces`]), beside the values the pieces span and
-/// [`DICT_WALK_STRETCH`] for each stretch of them read at once. Measured
-/// with 8,192-row reads over 65,536 values bit-packed in 18 bits: pieces of
-/// 64 to 2,048 codes, each spread over a quarter of, as many as, or four
-/// times as many values as it has codes, their range from 1,024 values to
-/// the whole dictionary.
+/// Estimated per-row cost of walking ascending pieces, in units of decoded
+/// values. [`Codes::ascending_pieces`] also charges for the values spanned
+/// and a fixed setup cost per stretch ([`DICT_WALK_STRETCH`]).
 const DICT_WALK_ROW: usize = 1;
 
 /// The most values a walk over ascending codes decodes per code

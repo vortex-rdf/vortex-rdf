@@ -4,13 +4,14 @@
 //! hold, and every path that takes or returns a code — the build's code map,
 //! the written code columns, matches through each index, keeps, batched
 //! probes, the dictionary handles under both residencies, the view
-//! statistics' code bounds, the chunk exports and the column kernels — has
-//! to carry them unchanged.
+//! statistics' code bounds, a column's bounds and value counts, the chunk
+//! exports and the column kernels — has to carry them unchanged.
 //! A code narrowed anywhere on the way lands below the base, where no term
 //! is, so a truncation fails loudly instead of answering with another term.
 
 use std::collections::BTreeSet;
 
+use super::aggregate_reads::{assert_bounds_of_rows, assert_counts_of_rows, code_counts};
 use super::*;
 use crate::store::test_hooks::CodeBase;
 use crate::store::{Keep, Probe, QuadColumn, TermCode, TermPredicate};
@@ -72,15 +73,17 @@ fn dataset() -> Vec<Quad> {
     ]
 }
 
-/// The dataset's distinct terms in N-Triples spelling, sorted — so term `i`
-/// must carry code `BASE + i`.
+/// The dataset's distinct terms in N-Triples spelling, in the dictionary's
+/// order — so term `i` must carry code `BASE + i`.
 fn sorted_terms(quads: &[Quad]) -> Vec<String> {
     let mut terms = BTreeSet::new();
     for q in quads {
         let raw = crate::store::RawQuad::from_quad(q);
         terms.extend([raw.s, raw.p, raw.o, raw.g]);
     }
-    terms.into_iter().collect()
+    let mut terms: Vec<String> = terms.into_iter().collect();
+    terms.sort_by(|a, b| crate::store::layouts::dictionary::order::cmp_terms(a, b));
+    terms
 }
 
 fn as_set(quads: Vec<Quad>) -> BTreeSet<String> {
@@ -230,7 +233,7 @@ async fn check_store(store: &VortexRdfStore, quads: &[Quad], label: &str) {
         );
         assert_eq!(snapshot.decode_many(&probe), decoded, "{label}");
         assert_eq!(snapshot.lower_bound("<"), iri_lo);
-        assert_eq!(snapshot.prefix_range("<"), (iri_lo, iri_hi));
+        assert_eq!(snapshot.prefix_range("<").unwrap(), (iri_lo, iri_hi));
         assert_eq!(snapshot.kind_ranges(), kinds);
         let (passed, _) = snapshot.filter_codes(&lang, &codes).unwrap();
         assert_eq!(passed.as_slice(), &[bob]);
@@ -403,6 +406,17 @@ async fn check_store(store: &VortexRdfStore, quads: &[Quad], label: &str) {
     assert_eq!(views[2].size().await.unwrap(), 0, "{label}: run_probe");
     assert_eq!(views[3].size().await.unwrap(), 2, "{label}: run_probe");
 
+    // ── a column's bounds and value counts ──────────────────────────────
+    for predicate in ["name", "age", "knows"] {
+        let tag = format!("{label}: {predicate}");
+        let probe = Probe::new(None, Some(iri(predicate)), None, None);
+        assert_bounds_of_rows(store, &probe, &tag).await;
+        assert_counts_of_rows(store, &probe, &tag).await;
+        let counts = code_counts(store, &probe, QuadColumn::O).await;
+        assert!(!counts.is_empty(), "{tag}: no object");
+        assert!(counts.iter().all(|&(code, _)| code >= BASE), "{tag}");
+    }
+
     // ── the column kernels over wide codes ──────────────────────────────
     let [s, p, _, _] = store.code_columns_gathered().await.unwrap();
     let distinct = crate::columns::distinct_first_seen(s.as_slice());
@@ -507,8 +521,9 @@ async fn codes_past_u32_round_trip_through_a_file() {
 
 /// `code_chunks` and `row_chunks` of `store`, built or opened under the
 /// [`BASE`] guard, over the whole store, an index-served predicate match and
-/// a subject run: each export answers the gathered codes in base row order,
-/// and every code it yields is at least the base.
+/// a subject run: each export answers the gathered codes in the order the
+/// view's reads yield them ([`read_order_codes`]), and every code it yields
+/// is at least the base.
 async fn check_chunk_exports(store: &VortexRdfStore, label: &str) {
     let name = iri("name");
     let alice = iri_subject("alice");
@@ -524,7 +539,7 @@ async fn check_chunk_exports(store: &VortexRdfStore, label: &str) {
         ),
     ];
     for (tag, view) in &views {
-        let expected = base_ordered_codes(view).await;
+        let expected = read_order_codes(view).await;
         assert!(!expected.is_empty(), "{label} {tag}");
         let (codes, _) = collect_code_chunks(view, &QuadColumn::ALL, 2).await;
         assert!(

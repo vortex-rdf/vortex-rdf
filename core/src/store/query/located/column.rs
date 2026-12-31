@@ -26,7 +26,7 @@ use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::probes::probe_buffer;
 #[cfg(feature = "file-io")]
 use crate::store::scan::column_reads::{
-    PastPointCap, leaves_holding, listed_in, read_codes, take_codes,
+    PastPointCap, Yields, leaves_holding, listed_in, read_codes, take_codes,
 };
 use crate::store::schema::TermCode;
 use crate::store::view::selection::point_sized;
@@ -34,9 +34,7 @@ use crate::store::view::selection::point_sized;
 /// A table's `(s, p, o, g)` columns.
 pub(super) type Columns = [Column; 4];
 
-/// How many searches of a reference run's `rid`s cost about as much as
-/// reaching one more quad-table leaf to read a slot there (about 250 ns
-/// against 4 µs per leaf on WatDiv 100M's reference store, warm).
+/// Estimated cost of reading one more quad-table leaf, in row-id searches.
 #[cfg(feature = "file-io")]
 const SEARCHES_PER_LEAF: usize = 16;
 
@@ -76,6 +74,29 @@ impl Column {
     /// The in-memory column whose probe is `probe`.
     pub(super) fn in_memory(probe: Arc<OwnedSortedProbe>) -> Self {
         Column(Arc::new(Probes::Memory(probe)))
+    }
+
+    /// The runs of `rows`, which the column sorts, one a code there, found
+    /// now in memory: each from its first row in `rows`, the code read
+    /// there, to the end of that code's rows in `rows`, a search each.
+    /// `None` on file, where each search may fetch leaves.
+    pub(super) fn runs_now(&self, rows: Range<u64>) -> Option<Vec<Range<u64>>> {
+        match &*self.0 {
+            #[cfg(feature = "file-io")]
+            Probes::File { .. } => None,
+            Probes::Memory(probe) => {
+                let probe = probe.probe();
+                let mut runs = Vec::new();
+                let mut start = rows.start;
+                while start < rows.end {
+                    let code = probe.value_at(start as usize);
+                    let end = (probe.upper_bound(code) as u64).min(rows.end);
+                    runs.push(start..end);
+                    start = end;
+                }
+                Some(runs)
+            }
+        }
     }
 
     /// The rows holding `code`, the whole column sorted: empty, at the
@@ -177,6 +198,35 @@ impl Column {
                 Ok(Some([from, to]))
             }
         }
+    }
+
+    /// The row past those of `within`, which the column sorts, holding
+    /// `code`: `within`'s end where no later code follows. Searched here for
+    /// the reason [`bounds_of`](Self::bounds_of) is. `None` declines: a file
+    /// chunk the search crosses has no probe.
+    pub(super) async fn end_in(&self, within: Range<u64>, code: TermCode) -> Result<Option<u64>> {
+        match &*self.0 {
+            #[cfg(feature = "file-io")]
+            Probes::File {
+                chunks,
+                source,
+                session,
+            } => {
+                let found = chunks.bounds_in(within, code, source, session).await?;
+                Ok(found.map(|rows| rows.end))
+            }
+            Probes::Memory(probe) => {
+                let within = within.start as usize..within.end as usize;
+                Ok(Some(rows(probe.probe().bounds_in(within, code)).end))
+            }
+        }
+    }
+
+    /// The pacing of a loop of searches of the column on file, where none of
+    /// them waits; `None` in memory, where no read yields to the runtime.
+    #[cfg(feature = "file-io")]
+    pub(super) fn yields(&self) -> Option<Yields> {
+        matches!(&*self.0, Probes::File { .. }).then(Yields::new)
     }
 
     /// The codes at `rows`: on file a run of any length, read through the

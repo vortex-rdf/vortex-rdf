@@ -8,13 +8,16 @@
 
 mod decode;
 mod dict;
+mod folds;
 mod iterators;
 mod kernels;
 mod probes;
+mod sections;
 mod serialize;
 mod statistics;
 mod store;
 mod u64s;
+mod values;
 
 use std::future::Future;
 use std::pin::pin;
@@ -64,6 +67,15 @@ pub(crate) fn py_err(e: CoreError) -> PyErr {
         CoreError::Io(io) => io.into(),
         CoreError::Cancelled => Cancelled::new_err("cancelled through its CancelToken"),
         other => VortexRdfError::new_err(other.to_string()),
+    }
+}
+
+/// `names` as the choices a refusal of an unknown name gives: "a, b or c".
+pub(crate) fn one_of(names: impl IntoIterator<Item = &'static str>) -> String {
+    let names: Vec<&str> = names.into_iter().collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => names.concat(),
     }
 }
 
@@ -152,10 +164,18 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CancelToken>()?;
     m.add_class::<dict::TermDict>()?;
     m.add_class::<dict::TermPredicate>()?;
+    m.add_class::<sections::TypeSections>()?;
+    m.add_class::<sections::TypeSection>()?;
+    m.add_class::<values::CodeValues>()?;
     m.add_class::<kernels::U64Column>()?;
     m.add_class::<kernels::CodeGroups>()?;
+    m.add_class::<folds::GroupFold>()?;
+    m.add_class::<folds::SelectionSums>()?;
+    m.add_class::<folds::ValueSums>()?;
     m.add_class::<statistics::ViewStatistics>()?;
     m.add_class::<statistics::CountHint>()?;
+    m.add_function(wrap_pyfunction!(folds::fold_by_group, m)?)?;
+    m.add_function(wrap_pyfunction!(folds::sum_selections, m)?)?;
     m.add_function(wrap_pyfunction!(serialize::serialize_rdf, m)?)?;
     m.add_function(wrap_pyfunction!(engine_counters, m)?)?;
     m.add("VortexRdfError", m.py().get_type::<VortexRdfError>())?;

@@ -2,9 +2,9 @@
 //! whose zone table records each zone's exact bounds
 //! ([`exact_bound_aggregates`]), and for a graph column the values each zone
 //! holds (`vortexrdf.value_counts`). A quad child's code columns are zoned
-//! every [`ZONE_ROWS`] rows, a dictionary's term column once per window. A
-//! build computes the zone table the writer records for a column
-//! ([`zone_table`]), so one decoder reads a built and a read map.
+//! every [`ZONE_ROWS`] rows. A build computes the zone table the writer
+//! records for a column ([`zone_table`]), so one decoder reads a built and a
+//! read map.
 
 use std::sync::Arc;
 
@@ -28,9 +28,7 @@ pub(crate) const ZONE_ROWS: usize = 8_192;
 
 /// The zone aggregates recording a zone's exact bounds, in the order a zone
 /// table holds them: `vortex.max()`, then `vortex.min()`. A primitive
-/// column's default zone map records these; a dictionary's term column names
-/// them in place of the bounded string aggregates Vortex writes by default,
-/// which truncate long terms.
+/// column's default zone map records these.
 pub(crate) fn exact_bound_aggregates() -> Arc<[AggregateFnRef]> {
     use vortex_aggregates::{max::Max, min::Min};
     use vortex_array::aggregate_fn::{AggregateFnVTableExt as _, NumericalAggregateOpts};
@@ -60,17 +58,6 @@ impl ExactZoneMap {
     /// per aggregate.
     pub(crate) async fn read_table(&self, source: &Arc<dyn SegmentSource>) -> Result<StructArray> {
         read_zone_table(&self.table, source).await
-    }
-
-    #[cfg(feature = "file-io")]
-    /// Each zone's `(max, min)` columns, read through `source` and executed
-    /// to `A`: `None` when the table lacks either or either holds a null.
-    pub(crate) async fn read_bounds<A: Executable>(
-        &self,
-        source: &Arc<dyn SegmentSource>,
-    ) -> Result<Option<(A, A)>> {
-        let table = self.read_table(source).await?;
-        bounds_of(&table, &mut VORTEX_SESSION.create_execution_ctx())
     }
 }
 
@@ -426,10 +413,8 @@ impl ColumnZones {
 /// rows' bounds are) settle nothing. The store's one rule for `x = c` on exact bounds,
 /// a file's footer and zones and an in-memory column's statistics alike: it
 /// refutes where Vortex's own falsifier of `x = c` does, and proves where
-/// its satisfier does on a column without nulls. Read off the bounds
-/// directly, for a read asks it of a column and of every zone it touches on
-/// every call, where building and evaluating Vortex's proofs cost tens of
-/// µs a column, more than many reads' whole compare.
+/// its satisfier does on a column without nulls. Use the bounds directly
+/// to avoid building a proof for every zone touched by the read.
 pub(crate) fn eq_on_bounds(min: u64, max: u64, code: u64) -> Option<bool> {
     if min > max {
         None

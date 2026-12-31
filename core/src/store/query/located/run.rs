@@ -19,6 +19,8 @@ use crate::zone_stats::zone_set::{ZoneClass, ZoneSet};
 
 mod window;
 
+pub(super) use window::GAP_BLOCK;
+
 /// The run answering a pattern, as [`located_run`](VortexRdfStore::located_run)
 /// finds it: its positions in a table ([`RunTable`]) and the checks a
 /// position passes to match ([`Check`]). It holds handles to its tables'
@@ -85,13 +87,15 @@ pub(super) enum RunTable {
     /// table's columns (`quads`) read them, as a reference run's are read at
     /// its `rid`s. They ascend, but where [`ListedRows`] keeps where each
     /// run of the keep's codes that the checks in place leave rows of ends
-    /// among them: those runs, each ascending, then come as the index lists
+    /// among them, or leaves a range's slice holding those runs unread:
+    /// those runs, each ascending, then come as the index lists
     /// them, for a count to take unmerged, unread where nothing is left to
     /// check, else walked a run at a time where they are long enough
     /// ([`counts_unmerged`](LocatedRun::counts_unmerged)), and where the
     /// listing checked none of their rows in place, read in place from the
-    /// index. A count over shorter runs, and any other read, lists and
-    /// merges them first ([`merge_listed`](LocatedRun::merge_listed)).
+    /// index, a range's slice split into them first in memory. A count over
+    /// shorter runs, and any other read, lists and merges them first
+    /// ([`merge_listed`](LocatedRun::merge_listed)).
     Listed { rows: ListedRows, quads: Columns },
 }
 
@@ -483,9 +487,7 @@ impl LocatedRun {
 
     /// The `(s, p, o, g)` code columns of a block's `rows`, each read as
     /// [`column`](Self::column) reads a chunk's but ids past the point-read
-    /// cap, taken at once ([`Column::take`]), written out here: a probe of a
-    /// few rows reads all four, and a call for each cost it 2% more
-    /// instructions.
+    /// cap, taken at once ([`Column::take`]).
     pub(super) async fn columns(&self, rows: &Rows) -> Result<[Buffer<TermCode>; 4]> {
         let mut out: [Buffer<TermCode>; 4] = Default::default();
         for (slot, column) in out.iter_mut().enumerate() {

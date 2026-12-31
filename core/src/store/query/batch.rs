@@ -1,11 +1,12 @@
 //! Probes: a pattern of terms or term codes ([`Slot`]), each with its own
-//! keeps and window, counted, matched to a view, or read as the bindings
-//! read them (code columns, or rows decoded to terms, whole or in chunks);
-//! batches of them answered in input order, a file-backed store overlapping
-//! the probes' I/O. A probe is answered from a located run when one answers
-//! its pattern (`query::located`), its terms looked up as codes first on a
-//! store whose rows are all in its term dictionary, and its keeps applied to
-//! the run where the run can apply them. [`Probe`] is defined in [`probe`].
+//! keeps and window, counted, matched to a view, or read as the bindings read
+//! them (code columns, or rows decoded to terms, whole or in chunks), or one
+//! column's bounds or value counts read; batches of them answered in input
+//! order, a file-backed store overlapping the probes' I/O. A probe is answered
+//! from a located run when one answers its pattern (`query::located`), its
+//! terms looked up as codes first on a store whose rows are all in its term
+//! dictionary, and its keeps applied to the run where the run can apply them.
+//! [`Probe`] is defined in [`probe`].
 //!
 //! [`Slot`]: crate::store::schema::Slot
 
@@ -21,14 +22,17 @@ use crate::error::Result;
 use crate::store::indexes::IndexType;
 use crate::store::layouts::Prepared;
 use crate::store::query::keep::in_column_order;
+use crate::store::query::located::{LocatedColumn, pass_rows};
 use crate::store::read::chunks::check_batch;
 use crate::store::read::ending_at_error;
 use crate::store::schema::{QuadColumn, Slot, TermCode};
 use crate::{CodeChunkStream, CodePattern, DictReader, Keep, SharedQuad, ViewStatistics};
 
+use crate::store::Backend;
 use crate::store::IdsNeed;
 use crate::store::VortexRdfStore;
 
+mod column_pass;
 mod probe;
 
 pub use probe::Probe;
@@ -142,24 +146,17 @@ impl VortexRdfStore {
         }
     }
 
-    /// The row count of one probe's match through the general match, its
-    /// window included, counted as its view: with a limit,
-    /// [`size_capped`](Self::size_capped) at `offset + limit`, which stops
-    /// reading at the cap, less the offset; without one, [`size`](Self::size)
-    /// less the offset, a located index run leaving its ids to the count.
+    /// Count the general match up to the end of the window, then subtract
+    /// the offset. A zero limit needs no matches, regardless of the offset.
     pub(crate) async fn matched_count(&self, probe: &Probe) -> Result<usize> {
-        let need = IdsNeed::CountOrWindow {
-            reach: probe.reach(),
-        };
+        let reach = probe.reach();
+        let need = IdsNeed::CountOrWindow { reach };
         let view = self.run_pattern_and_keeps(probe, need, true).await?;
-        match probe.limit {
-            // An offset consumes rows before the cap counts them.
-            Some(limit) => Ok(view
-                .size_capped(probe.offset.saturating_add(limit))
-                .await?
-                .saturating_sub(probe.offset)),
-            None => Ok(view.size().await?.saturating_sub(probe.offset)),
-        }
+        let count = match probe.limit {
+            Some(_) => view.size_capped(reach).await?,
+            None => view.size().await?,
+        };
+        Ok(count.saturating_sub(probe.offset))
     }
 
     /// The [`view_statistics`](Self::view_statistics) of one probe's view,
@@ -309,6 +306,123 @@ impl VortexRdfStore {
             .code_chunks(columns, batch_rows)
     }
 
+    /// The least and the greatest code of `column` over one probe's rows, its
+    /// keeps and window applied: those of
+    /// [`probe_codes`](Self::probe_codes)' column, `None` where it has no
+    /// row. Codes rank the terms by type, then by value, so within the valued
+    /// codes of one of the dictionary's sections they are the least and the
+    /// greatest value. A window of no row answers `None` at once, nothing
+    /// looked up. A column the pattern binds to a code holds that code alone,
+    /// so the probe is only counted, as far as its first row; a located run
+    /// with nothing left to check that ascends in the column is read at the
+    /// window's two ends; any other probe's rows are passed over, that column
+    /// alone, a chunk at a time, a pass on file yielding to the runtime
+    /// between blocks of 65,536 matching rows. A probe's terms are looked up
+    /// as codes first where a located run can read the view; on any other view
+    /// (one narrowed to some rows) a probe binding a term keeps it, and is
+    /// passed over whether or not it binds the column. An
+    /// [`InvalidOperation`](crate::VortexRdfError::InvalidOperation) on a
+    /// store whose rows are not all in its term dictionary.
+    pub async fn probe_code_bounds(
+        &self,
+        probe: &Probe,
+        column: QuadColumn,
+    ) -> Result<Option<(TermCode, TermCode)>> {
+        self.ensure_code_view("probe_code_bounds")?;
+        if probe.limit == Some(0) {
+            return Ok(None);
+        }
+        if self.has_pending_keeps() {
+            let resolved = self.resolved().await?;
+            return Box::pin(resolved.probe_code_bounds(probe, column)).await;
+        }
+        // Asked first: a probe taken as given builds no lookup future.
+        let coded = match self.coded_as_given(probe) {
+            Some(given) => Some(given),
+            None => self.coded(probe).await?,
+        };
+        let Some(coded) = coded else {
+            return Ok(None);
+        };
+        let probe: &Probe = &coded;
+        if let Some(code) = probe.bound_code(column) {
+            let first = probe.clone().window(probe.offset, Some(1));
+            let held = self.count_probe(&first).await? > 0;
+            return Ok(held.then_some((code, code)));
+        }
+        let codes = match self.located_code_bounds(probe, column).await? {
+            Some(LocatedColumn::Answer(bounds)) => return Ok(bounds),
+            Some(LocatedColumn::Codes(codes)) => codes,
+            None => (self.matched_probe(probe, true).await?).code_chunks(&[column], pass_rows())?,
+        };
+        column_pass::bounds(self.paced(codes)).await
+    }
+
+    /// The distinct codes of `column` over one probe's rows, its keeps and
+    /// window applied, ascending, beside the number of rows holding each:
+    /// the [`value_counts`](crate::columns::value_counts) of
+    /// [`probe_codes`](Self::probe_codes)' column, sorted by code; two empty
+    /// columns where it has no row. The counts are of rows, so a sum over the
+    /// column is each code's value times its count. A window of no row is
+    /// answered at once, nothing looked up. A column the pattern binds to a
+    /// code holds that code alone, so the probe is only counted; a sorted
+    /// run with nothing left to check that ascends in the column and holds
+    /// many rows a code is read at its boundaries, a search a code; any other
+    /// probe's rows are passed over, that column alone, a chunk at a time, in
+    /// memory that follows the distinct codes. On file both yield to the
+    /// runtime between blocks of 65,536 matching rows, or of the codes whose
+    /// searches cost as much. A probe's terms are looked up as
+    /// [`probe_code_bounds`](Self::probe_code_bounds) looks them up. An
+    /// [`InvalidOperation`](crate::VortexRdfError::InvalidOperation) on a
+    /// store whose rows are not all in its term dictionary.
+    pub async fn probe_value_counts(
+        &self,
+        probe: &Probe,
+        column: QuadColumn,
+    ) -> Result<(Buffer<TermCode>, Buffer<u64>)> {
+        self.ensure_code_view("probe_value_counts")?;
+        if probe.limit == Some(0) {
+            return Ok((Buffer::empty(), Buffer::empty()));
+        }
+        if self.has_pending_keeps() {
+            let resolved = self.resolved().await?;
+            return Box::pin(resolved.probe_value_counts(probe, column)).await;
+        }
+        // Asked first: a probe taken as given builds no lookup future.
+        let coded = match self.coded_as_given(probe) {
+            Some(given) => Some(given),
+            None => self.coded(probe).await?,
+        };
+        let Some(coded) = coded else {
+            return Ok((Buffer::empty(), Buffer::empty()));
+        };
+        let probe: &Probe = &coded;
+        if let Some(code) = probe.bound_code(column) {
+            return Ok(match self.count_probe(probe).await? {
+                0 => (Buffer::empty(), Buffer::empty()),
+                rows => (Buffer::from(vec![code]), Buffer::from(vec![rows as u64])),
+            });
+        }
+        let codes = match self.located_value_counts(probe, column).await? {
+            Some(LocatedColumn::Answer(counts)) => return Ok(counts),
+            Some(LocatedColumn::Codes(codes)) => codes,
+            None => (self.matched_probe(probe, true).await?).code_chunks(&[column], pass_rows())?,
+        };
+        column_pass::value_counts(self.paced(codes)).await
+    }
+
+    /// `chunks` of this store's codes for a pass over them all: on file they
+    /// yield to the runtime between blocks of rows
+    /// ([`paced`](crate::store::scan::column_reads::paced)); in memory they
+    /// are as they come, and a read of them never suspends.
+    fn paced(&self, chunks: CodeChunkStream) -> CodeChunkStream {
+        match &self.quads.backend {
+            Backend::InMemory(_) => chunks,
+            #[cfg(feature = "file-io")]
+            Backend::File(_) => crate::store::scan::column_reads::paced(chunks),
+        }
+    }
+
     /// One probe's rows, read whole: on a store whose rows are all in its
     /// term dictionary their four code columns
     /// ([`probe_codes`](Self::probe_codes)) beside that dictionary, on any
@@ -415,14 +529,8 @@ impl VortexRdfStore {
         Ok(Some(Coded::Codes(Box::new(coded))))
     }
 
-    /// The probe as the reads take it when [`coded`](Self::coded) has nothing
-    /// to look up: one binding codes alone, its keeps of one code bound where
-    /// they bind ([`keep_bindings`](Self::keep_bindings)), or one on a view
-    /// no located run reads ([`can_locate`](Self::can_locate)). The reads ask
-    /// it first, and inline it, so such a probe (every search by codes is
-    /// one) builds and polls no lookup future: awaited for every probe, that
-    /// future cost a search through the Java binding 64 to 80 instructions,
-    /// up to 0.8% (callgrind).
+    /// Skip the dictionary lookup future for code-only probes and views
+    /// without a located read. Bind eligible single-code keeps directly.
     #[inline]
     fn coded_as_given<'p>(&self, probe: &'p Probe) -> Option<Coded<'p>> {
         if probe.code_pattern().is_none() {

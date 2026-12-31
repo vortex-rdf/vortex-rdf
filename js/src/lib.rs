@@ -10,13 +10,18 @@ use wasm_bindgen::prelude::*;
 mod chunks;
 mod codes;
 mod error;
+mod folds;
 mod ingest;
 mod options;
+mod predicates;
 mod probes;
+mod sections;
 mod store;
 mod terms;
+mod values;
 
 pub use chunks::{CodeChunks, ProbeAnswers, QuadChunks};
+pub use folds::{fold_by_group, group_ids, sum_selections};
 pub use store::{TermDict, VortexRdfStore};
 
 /// The hand-written TypeScript surface of this crate (the Rust items carry
@@ -35,11 +40,12 @@ fn start() {
 /// One-shot conversion: RDF text in, native-container bytes out. The store
 /// entry points it delegates to define the semantics — including that the
 /// bytes are a complete container carrying, under the Dictionary layout, the
-/// term dictionary and index copies.
+/// term dictionary and index copies. An input or a format that is no string
+/// is a `TypeError`.
 #[wasm_bindgen(js_name = serializeRdf, skip_typescript)]
 pub async fn serialize_rdf(
-    input: String,
-    format_name: &str,
+    input: JsValue,
+    format_name: JsValue,
     options: JsValue,
 ) -> Result<Vec<u8>, JsValue> {
     VortexRdfStore::from_string(input, format_name, options)
@@ -49,9 +55,11 @@ pub async fn serialize_rdf(
 }
 
 /// One-shot conversion: native-container bytes in, RDF text out. `Vec<u8>`
-/// for the same one-copy reason as [`VortexRdfStore::from_bytes`].
+/// for the same one-copy reason as [`VortexRdfStore::from_bytes`]. A format
+/// that is no string is a `TypeError`, before the bytes are read.
 #[wasm_bindgen(js_name = deserializeRdf, skip_typescript)]
-pub async fn deserialize_rdf(bytes: Vec<u8>, format_name: &str) -> Result<String, JsValue> {
+pub async fn deserialize_rdf(bytes: Vec<u8>, format_name: JsValue) -> Result<String, JsValue> {
+    probes::string_arg(&format_name, "a format name")?;
     VortexRdfStore::from_bytes(bytes)
         .await?
         .to_rdf(format_name)

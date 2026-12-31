@@ -1,6 +1,8 @@
 use super::*;
+use crate::common::formats::format_from_name;
 use crate::tests::escaping::escaped_literal_cases;
 use futures::StreamExt;
+use std::io::Read;
 
 #[test]
 fn stored_term_named_and_blank_nodes() {
@@ -275,4 +277,104 @@ async fn parse_quads_from_reader_reports_a_malformed_document() {
         }
         other => panic!("expected a Deserialization error, got {other:?}"),
     }
+}
+
+/// An input whose reads fail, as those of a file on a failing disk do, each
+/// with the error the function makes.
+struct FailingReader(fn() -> std::io::Error);
+
+impl Read for FailingReader {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err((self.0)())
+    }
+}
+
+/// The quads `reader` yields before its first error, and that error. The
+/// stream is dropped there: a reader that fails goes on failing.
+async fn quads_before_the_error(
+    reader: impl Read + Send + 'static,
+    format: &str,
+) -> (usize, VortexRdfError) {
+    let mut quads = parse_quads_from_reader(reader, format_from_name(format).unwrap());
+    let mut read = 0;
+    loop {
+        match quads.next().await {
+            Some(Ok(_)) => read += 1,
+            Some(Err(e)) => return (read, e),
+            None => panic!("{format}: the input ended without an error after {read} quads"),
+        }
+    }
+}
+
+/// A read of the input that fails is the reader's error, its kind kept, in
+/// every format: the document is not to blame. The quads read before it come
+/// first.
+#[tokio::test]
+async fn parse_quads_from_reader_reports_a_failed_read_as_io() {
+    let failing = || {
+        FailingReader(|| {
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "the input went away")
+        })
+    };
+    let gone = |format: &str, error: VortexRdfError| match error {
+        VortexRdfError::Io(e) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{format}");
+            assert!(
+                e.to_string().contains("the input went away"),
+                "{format}: {e}"
+            );
+        }
+        other => panic!("{format}: expected an Io error, got {other:?}"),
+    };
+    for format in [
+        "ntriples", "nquads", "turtle", "trig", "n3", "rdfxml", "jsonld",
+    ] {
+        let (read, error) = quads_before_the_error(failing(), format).await;
+        assert_eq!(read, 0, "{format}");
+        gone(format, error);
+    }
+    let partial = NQUADS.as_bytes().chain(failing());
+    let (read, error) = quads_before_the_error(partial, "nquads").await;
+    assert_eq!(read, 4);
+    gone("nquads", error);
+}
+
+/// A term longer than the parser's buffer is the document's fault, though the
+/// parser reports it as an I/O error.
+#[tokio::test]
+async fn parse_quads_from_reader_reports_a_term_past_the_parsers_buffer_as_a_parse_error() {
+    for (format, start) in [
+        (
+            "ntriples",
+            "<http://example.org/s> <http://example.org/p> \"",
+        ),
+        ("jsonld", "[{\"http://example.org/p\": \""),
+    ] {
+        let input = std::io::Cursor::new(start).chain(std::io::repeat(b'x').take(32 << 20));
+        let (read, error) = quads_before_the_error(input, format).await;
+        assert_eq!(read, 0, "{format}");
+        match error {
+            VortexRdfError::Deserialization(msg) => {
+                assert!(
+                    msg.contains("Parse error: Reached the buffer"),
+                    "{format}: {msg}"
+                )
+            }
+            other => panic!("{format}: expected a Deserialization error, got {other:?}"),
+        }
+    }
+}
+
+/// A read the system has no memory for is the reader's error, of the kind the
+/// parsers give a term too long for their buffer.
+#[cfg(unix)]
+#[tokio::test]
+async fn parse_quads_from_reader_reports_a_read_out_of_memory_as_io() {
+    const ENOMEM: i32 = 12;
+    let input = FailingReader(|| std::io::Error::from_raw_os_error(ENOMEM));
+    let (_, error) = quads_before_the_error(input, "nquads").await;
+    assert!(
+        matches!(&error, VortexRdfError::Io(e) if e.raw_os_error() == Some(ENOMEM)),
+        "{error:?}"
+    );
 }

@@ -1,6 +1,10 @@
 # JS benchmarks
 
-Three instruments, kept separate because they answer different questions and are trustworthy in different ways. Run them from `js/`. `npm run bench:codspeed` needs `npm run build`. `npm run bench` and `bench:dict-memory` run on `npm run build:bench-wasm`, the bench's own build of the bindings in `pkg/bench`. `npm run bench` also needs `hdt-pkg/` (`npm run build:hdt-wasm`), `oxigraph-pkg/` (`npm run build:oxigraph-wasm`) and the HDT file. `scripts/refresh.sh --only js` builds `pkg/bench`, `hdt-pkg/`, `oxigraph-pkg/` and the HDT file.
+Run npm commands from `js/`. Use `npm run build` for CodSpeed and
+`npm run build:bench-wasm` for memory measurements. The comparative
+suite also needs the HDT and Oxigraph modules and an HDT file. From the
+repository root, `scripts/refresh.sh --only js` prepares these inputs
+and runs the comparison.
 
 | Command | Question | Output |
 | --- | --- | --- |
@@ -39,7 +43,7 @@ These knobs mean the same in every suite that reads one, in all four languages. 
 | `BENCH_DIM` | unset | JS, Python and Java compare | optional cube shorthand, `D³` rows; an explicit `BENCH_SIZE` wins |
 | `BENCH_GRAPHS_QUADS` | 8 | JS, Python and Java compare | named graphs the comparative bench asks for, before the generator's coprimality nudge |
 | `BENCH_TIMEOUT_MS` | 30000 | JS, Python, Java and Rust compare | the time limit for query cells, the same for every library: a match or count (the full scan included) whose first run takes longer than this is not measured, and reads `timeout`; builds and opens are always measured; `0` disables it |
-| `BENCH_MEMORY_RUNS` | 3 | JS, Python, Java and Rust compare | memory runs per adapter, each in a fresh process after the timed runs; `0` runs none, and the page then shows the old peak table |
+| `BENCH_MEMORY_RUNS` | 3 | JS, Python, Java and Rust compare | memory runs per adapter, each in a fresh process after the timed runs; `0` shows query peaks instead |
 | `BENCH_SUBJ_RATIO` | 0.1 | JS and Python compare and CodSpeed; Java compare | distinct subjects / rows — the reciprocal of triples per subject |
 | `BENCH_OBJ_RATIO` | 0.5 | JS and Python compare and CodSpeed; Java compare | distinct objects / rows |
 | `BENCH_PREDICATES` | 32 | JS and Python compare and CodSpeed; JS dict-memory; Java compare | distinct predicates (a closed vocabulary) |
@@ -73,7 +77,8 @@ Each adapter process peaks at several GB at the default scale — check availabl
 
 ## Memory runs
 
-The dashboard's Store memory panels come from separate memory runs, not from the timed process. That process's peak is mostly harness: it holds collected reads and in-process builds, counts mapped pages twice (as anonymous and as file memory), and moves by about 60 MB from one run to the next. All four comparative suites (JS, Python, Java and Rust compare) therefore measure each adapter's store on its own, the same way.
+The timed process also holds build inputs and query results. To isolate the
+store's memory use, all four suites run separate memory tests for each adapter.
 
 After the timed runs, each suite makes `BENCH_MEMORY_RUNS` memory runs per adapter (default 3), each in a fresh process. One run:
 
@@ -85,10 +90,17 @@ After the timed runs, each suite makes `BENCH_MEMORY_RUNS` memory runs per adapt
 
 The figures are in MiB to one decimal, clamped at 0, and `null` where one does not apply:
 
-- **Store:** the live bytes right after the store is obtained minus those after its dispose, on a store no read has touched, so it leaves out the caches reads fill. The reads then run on a second store, obtained the same way. The suites' own sections give the figures.
-- **Peaks:** the highest memory reached during the reads, above the baseline taken before the first open. Rust, Python and Java sample `/proc/self/status` every 2 ms and report `RssAnon` (process memory) and `RssFile` (mapped pages) at the sample with the highest sum. On Rust, Python and Java, the reads run on the second store, so a peak can include memory the allocator kept from the first. JS reports the peak of its live bytes. Mapped pages include the program's own code pages that the open and the reads first touch, a few MB to a few tens of MB by library, and the same for a library's file and in-memory rows. A store held in memory therefore reads that much there, not 0, and the gap between a pair's rows is the file's own pages.
+- **Store:** live bytes after building or opening the store minus live bytes
+  after freeing it, before any query fills its caches.
+- **Peaks:** memory during reads on a second store, relative to the baseline
+  before the first open. This can include memory retained by the allocator.
+  JavaScript reports peak live bytes. Rust, Python and Java sample
+  `/proc/self/status` every 2 ms and report `RssAnon` and `RssFile` at their
+  highest combined value. `RssFile` includes program code as well as mapped
+  data, so it can increase even for an in-memory store.
 
-With `BENCH_MEMORY_RUNS=0` no suite writes memory entries, and the page shows the old table of query peaks. With 1 or more, every adapter gets an entry even if all its runs fail, and its row then reads "—".
+With `BENCH_MEMORY_RUNS=0` the page shows query peaks instead. Otherwise,
+every adapter gets an entry. A dash means none of its runs succeeded.
 
 On the page, each cell is the median over the runs, and its tooltip gives the range, the number of runs and how the store was obtained. Each column is ranked with the smallest green and the others as a multiple of it; a figure under 1 MB reads "< 1 MB" and ranks as 1 MB, and "—" is never ranked. A "≈" marks a file / in-memory pair whose medians differ by less than the wider of their two ranges, which is run-to-run spread. Result files written without memory runs keep the query-peak table. A query entry's `peakRssMb` stays in the JSON, as the timed process's peak, for the memory-pressure warning.
 
@@ -106,14 +118,19 @@ After the timed roles, `compare.bench.ts` runs each adapter's `memory` role `BEN
 - **Self-check:** before anything else, each counter must see an 8 MiB block held, from the module's own allocator for a wasm counter and an array of doubles for the JS heap. A run that fails it exits 1, naming the counter.
 - **The store:** built from the flattened dataset, which is passed inline so nothing keeps it alive; hdt is loaded from its HDT file. It is the store the timed cells query, which `obtained` names: `built` for Vortex, rdf-stores and oxigraph, `loaded` for hdt. The run obtains it twice: first to measure Store, then freed before any read, and again for the reads.
 - **The reads:** on the second store, each probe and the full scan once, read the way the timed cells read them, with their row counts recorded. A `fromBytes` store is loaded again and given the same reads, which must count the built store's rows, or the run fails.
-- **Settling:** before each reading and at each probe's start, rounds of GC, a 50 ms event-loop turn and GC again, repeated until a round frees less than 1 MiB of live bytes, and 10 rounds at most. The turn lets FinalizationRegistry callbacks run: `free()` leaves a Vortex store's term dictionary to one, and every oxigraph quad and term a read returns is freed by one. V8 runs one registry's callbacks per task, so after a large read one turn is not enough: after oxigraph's full scan at 1,048,576 rows they take seconds and several rounds.
+- **Settling:** before each reading and probe, run GC, wait 50 ms for
+  `FinalizationRegistry` callbacks, then run GC again. Stop after 10 rounds
+  or when a round frees less than 1 MiB.
 - **Vortex:** once the built store's reads are done, the run takes its `toBytes()` before freeing it, loads that with `fromBytes`, measures the loaded store right after the load with no read, frees it, and loads it again for the same reads, whose counts must be the built store's.
 
 The figures, in MiB to one decimal, clamped at 0 and `null` where they do not apply:
 
-- **Store, built from the triples** (`storeBuiltMb`: Vortex, rdf-stores and oxigraph) and **Store, loaded from a file** (`storeLoadedMb`: Vortex's `fromBytes`, and hdt): the live bytes right after the store is built or loaded, minus those after its free, both settled, on a store no read has touched, so it leaves out the caches reads fill. The reads then run on a second store, obtained the same way. Vortex Dict at 1,048,576 rows reads about 23 MiB built and 17 MiB loaded, the store's own wasm memory. The reads then fill two caches that Store leaves out and the peak includes:
-  - **the term cache:** about 70 MiB of term strings in the JS heap. The store's `LazyDict` keeps each term a read decoded, and the full scan decodes all 629k;
-  - **a built store's decoded code columns:** 32 MiB of wasm. A build keeps its four code columns compressed behind `vortex.shared` wrappers, and the first `match()` decodes each into its wrapper's cache, at 8 bytes per row. A `fromBytes` store keeps its columns encoded and decodes them on every read, so it holds no such cache.
+- **Store:** `storeBuiltMb` measures Vortex, rdf-stores and oxigraph built
+  from triples. `storeLoadedMb` measures Vortex loaded with `fromBytes` and
+  hdt loaded from a file. Neither includes caches populated by reads:
+  - Vortex's `LazyDict` caches decoded terms on the JavaScript heap.
+  - A built Dictionary store caches decoded code columns in WebAssembly.
+    A `fromBytes` store keeps the columns encoded and decodes them on demand.
 - **Peak: live memory** (`peakLiveMb`): per probe, `resetMemoryPeak()`, the read, GC, then the counter's peak plus `heapUsed`; the highest of these above the baseline, which is read before the first store is obtained. oxigraph's `match()` collects its result, which the run holds until that reading. A streaming read's quads are collected by then, so its current chunk's JS objects are not seen.
 - No RSS figure: wasm memory never shrinks, so a freed store's pages stay with the process.
 

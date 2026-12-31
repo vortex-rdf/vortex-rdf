@@ -3,6 +3,7 @@
 //! demand. Beside the seam are the public handles on a store's dictionary,
 //! [`DictSnapshot`] and [`DictReader`].
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_buffer::Buffer;
@@ -12,8 +13,11 @@ use crate::store::layouts::{PatternCodes, QuadPattern};
 use crate::store::schema::TermCode;
 
 use super::FileBackedDict;
+use super::order::{TypeSectionMap, ValueColumn};
 use super::predicates::{KindRanges, TermPredicate};
 use super::term_dict::TermDictionary;
+use super::values::CodeValues;
+use super::verdicts::FilterRanges;
 
 /// How a resolved Dictionary layout reaches its term dictionary: whole in
 /// memory (`Resident`), or left in the file's `dictionary` child and read on
@@ -195,20 +199,25 @@ impl DictSnapshot {
         self.0.decode_many_with(codes, visit);
     }
 
-    /// The code of the first term not below `term` in byte order: a present
+    /// The code of the first term not below `term` in the dictionary's
+    /// order (by type, then by value: see [`sections`](Self::sections)),
+    /// `term` standing where its own type and value put it: a present
     /// term's own code, or where an absent one would sort; the dictionary's
     /// size when every term is below it.
     pub fn lower_bound(&self, term: &str) -> TermCode {
-        self.0.lower_bound(term.as_bytes())
+        self.0.lower_bound(term)
     }
 
     /// The half-open code range `(lo, hi)` of the terms spelled with
-    /// `prefix`. Codes are lexicographic ranks of the N-Triples spelling, so
-    /// a term kind (`"` for literals, `<` for IRIs, `_:` for blank nodes)
-    /// and an IRI namespace (`<http://example.org/`) are each one range.
-    pub fn prefix_range(&self, prefix: &str) -> (TermCode, TermCode) {
-        let range = self.0.prefix_range(prefix);
-        (range.start, range.end)
+    /// `prefix`: a term kind's (`"` for literals, `<` for IRIs, `_` for
+    /// blank nodes), or the IRIs or the blank nodes spelled with a longer
+    /// prefix (an IRI namespace, `<http://example.org/`), which sort by
+    /// their text. Literals sort by type and value, so the literals spelled
+    /// with a longer prefix are not one range: an
+    /// [`InvalidInput`](crate::VortexRdfError::InvalidInput) error.
+    pub fn prefix_range(&self, prefix: &str) -> Result<(TermCode, TermCode)> {
+        let range = self.0.prefix_range(prefix)?;
+        Ok((range.start, range.end))
     }
 
     /// The code ranges of the term kinds.
@@ -216,19 +225,100 @@ impl DictSnapshot {
         self.0.kind_ranges().clone()
     }
 
+    /// The type section map: the dictionary's sections in code order, each
+    /// the terms of one class and one language tag or datatype. Codes rank
+    /// the terms by section, and inside one by value or by text, so a type's
+    /// terms are a code range read off the map with no term read.
+    pub fn sections(&self) -> &TypeSectionMap {
+        self.0.sections()
+    }
+
     /// `predicate` over the candidate `codes`, which must ascend strictly
-    /// inside the dictionary (else an `InvalidInput` error): `(passed,
-    /// undecided)`, both ascending subsets of `codes`. An undecided candidate
-    /// is for a full SPARQL engine to decide; one in neither fails the
-    /// predicate. Only the candidates their kind does not decide are read,
-    /// each once: a conjunction ([`TermPredicate::All`]) evaluates all its
-    /// members on that one read. Nothing is memoized.
+    /// inside the dictionary (else an `InvalidInput` error):
+    /// `(passed, undecided)`, both ascending subsets of `codes`. An undecided
+    /// candidate is for a full SPARQL engine to decide; one in neither fails
+    /// the predicate. A candidate is decided with no term read where its type
+    /// section, or its part of one, decides it (a kind, a datatype, a
+    /// language tag; as undecided, under a comparison with a date or a
+    /// dateTime, the values of the constant's datatype that have a timezone
+    /// where the constant has none or none where it has one, all of that
+    /// datatype's values where the constant is out of the columns' range, and
+    /// the tail of those with a timezone), where its code does (a comparison
+    /// of numbers, dates or dateTimes passes one code range of a section,
+    /// found by searching the section's values, and a `STR()` prefix the one
+    /// code range of its IRIs) and where its value does (a decimal whose
+    /// section holds long fractions, against a float or a double). The others
+    /// are read, each once: the tail of a numeric section, that of the dates
+    /// and of the dateTimes without a timezone, and the candidates of a
+    /// predicate on a term's text. A conjunction ([`TermPredicate::All`])
+    /// fails a candidate one member fails by its section or its code, and
+    /// evaluates all its members on the one read of any other. Nothing is
+    /// memoized.
     pub fn filter_codes(
         &self,
         predicate: &TermPredicate,
         codes: &[TermCode],
     ) -> Result<(Buffer<TermCode>, Buffer<TermCode>)> {
         self.0.filter_codes(predicate, codes)
+    }
+
+    /// The code ranges `predicate` passes and the ranges it leaves
+    /// undecided over the whole dictionary ([`FilterRanges`]): what
+    /// [`filter_codes`](Self::filter_codes) decides before it reads a
+    /// term, for every code at once. Every code of a passed range passes,
+    /// and every code in neither list fails. A section's codes are decided
+    /// whole (a kind, a datatype, a language tag); a numeric comparison
+    /// passes one range of each numeric section, and one of dates or
+    /// dateTimes one range of the section of its constant's datatype whose
+    /// values have a timezone where the constant has one and none where it
+    /// has none, each found by searching the section's values; a `STR()`
+    /// prefix passes the one range of its IRIs. A conjunction
+    /// ([`TermPredicate::All`]) passes where every member passes and fails
+    /// where one fails. Undecided are the codes `filter_codes` reads a term
+    /// or a value for, and those it leaves to a full SPARQL engine: a
+    /// section's terms of no value, a kind a predicate on a term's text
+    /// reads, a decimal section of long fractions against a float or a
+    /// double, and the dates or dateTimes with a timezone against a constant
+    /// without one, or the reverse. An engine keeps its rows by the passed
+    /// ranges, and asks `filter_codes` only about the codes its rows hold in
+    /// the undecided ones.
+    pub fn filter_ranges(&self, predicate: &TermPredicate) -> Result<FilterRanges> {
+        self.0.filter_ranges(predicate)
+    }
+
+    /// The values `column` holds for `codes`, a row a code in the codes'
+    /// order; the codes may come in any order and repeat. A row is null
+    /// where its code has no value in the column: a term of a section of
+    /// another column or of none, and a term of its section's tail, whose
+    /// text spells no value the column holds
+    /// ([`TypeSection`](crate::TypeSection)). A column the dictionary holds
+    /// no value of is null at every row. No term is read. Terms of equal
+    /// values keep separate codes (`"10"` and `"010"` are two integers of
+    /// one value), so a read by code is exact per term. A code outside the
+    /// dictionary is an
+    /// [`InvalidInput`](crate::VortexRdfError::InvalidInput) error.
+    pub fn values_of_codes(&self, column: ValueColumn, codes: &[TermCode]) -> Result<CodeValues> {
+        self.0.values_of_codes(column, codes)
+    }
+
+    /// The values `column` holds for a range of codes, which is what
+    /// [`values_of_codes`](Self::values_of_codes) gives for the range's codes
+    /// in ascending order: a row for every code of the range, null or not.
+    /// Inside one section's [`valued`](crate::TypeSection::valued) codes
+    /// every row of the section's column is set and none descends, so a
+    /// caller can search them; terms of equal values are adjacent rows. The
+    /// dates with a timezone are the exception: their days are as written and
+    /// may descend, and what ascends is their first moments,
+    /// `date * 1440 - tz_offset` in minutes. A range that is reversed, or
+    /// that starts or ends outside the dictionary's codes, is an
+    /// [`InvalidInput`](crate::VortexRdfError::InvalidInput) error; an empty
+    /// range inside them, or at their end, has no row.
+    pub fn values_of_range(
+        &self,
+        column: ValueColumn,
+        codes: Range<TermCode>,
+    ) -> Result<CodeValues> {
+        self.0.values_of_range(column, codes)
     }
 }
 
@@ -342,30 +432,42 @@ impl DictReader {
     /// See [`DictSnapshot::lower_bound`].
     pub async fn lower_bound(&self, term: &str) -> Result<TermCode> {
         match &self.0 {
-            DictAccess::Resident(dict) => Ok(dict.lower_bound(term.as_bytes())),
-            DictAccess::FileBacked(dict) => dict.lower_bound(term.as_bytes()).await,
+            DictAccess::Resident(dict) => Ok(dict.lower_bound(term)),
+            DictAccess::FileBacked(dict) => dict.lower_bound(term).await,
         }
     }
 
     /// See [`DictSnapshot::prefix_range`].
     pub async fn prefix_range(&self, prefix: &str) -> Result<(TermCode, TermCode)> {
         let range = match &self.0 {
-            DictAccess::Resident(dict) => dict.prefix_range(prefix),
+            DictAccess::Resident(dict) => dict.prefix_range(prefix)?,
             DictAccess::FileBacked(dict) => dict.prefix_range(prefix).await?,
         };
         Ok((range.start, range.end))
     }
 
-    /// See [`DictSnapshot::kind_ranges`].
+    /// See [`DictSnapshot::kind_ranges`]. Read off the type section map,
+    /// which both forms hold: no term is read.
     pub async fn kind_ranges(&self) -> Result<KindRanges> {
+        Ok(match &self.0 {
+            DictAccess::Resident(dict) => dict.kind_ranges().clone(),
+            DictAccess::FileBacked(dict) => dict.kind_ranges().clone(),
+        })
+    }
+
+    /// See [`DictSnapshot::sections`]. Both forms hold the map: nothing is
+    /// read.
+    pub fn sections(&self) -> &TypeSectionMap {
         match &self.0 {
-            DictAccess::Resident(dict) => Ok(dict.kind_ranges().clone()),
-            DictAccess::FileBacked(dict) => dict.kind_ranges().await,
+            DictAccess::Resident(dict) => dict.sections(),
+            DictAccess::FileBacked(dict) => dict.sections(),
         }
     }
 
     /// See [`DictSnapshot::filter_codes`]. A file-backed dictionary reads
-    /// only the windows holding the candidates it must read.
+    /// only the windows holding the candidates it must read, and of a value
+    /// column only the leaves where a comparison's code ranges end and the
+    /// leaves of the candidates their values decide.
     pub async fn filter_codes(
         &self,
         predicate: &TermPredicate,
@@ -374,6 +476,45 @@ impl DictReader {
         match &self.0 {
             DictAccess::Resident(dict) => dict.filter_codes(predicate, codes),
             DictAccess::FileBacked(dict) => dict.filter_codes(predicate, codes).await,
+        }
+    }
+
+    /// See [`DictSnapshot::filter_ranges`]. A file-backed dictionary reads
+    /// of a value column only the leaves where a comparison's ranges end,
+    /// and of the terms only the two windows the bounds of a prefix's IRIs
+    /// are searched in.
+    pub async fn filter_ranges(&self, predicate: &TermPredicate) -> Result<FilterRanges> {
+        match &self.0 {
+            DictAccess::Resident(dict) => dict.filter_ranges(predicate),
+            DictAccess::FileBacked(dict) => dict.filter_ranges(predicate).await,
+        }
+    }
+
+    /// See [`DictSnapshot::values_of_codes`]. A file-backed dictionary reads
+    /// only the leaves of the column that hold the asked codes' values, each
+    /// once per call, and no term.
+    pub async fn values_of_codes(
+        &self,
+        column: ValueColumn,
+        codes: &[TermCode],
+    ) -> Result<CodeValues> {
+        match &self.0 {
+            DictAccess::Resident(dict) => dict.values_of_codes(column, codes),
+            DictAccess::FileBacked(dict) => dict.values_of_codes(column, codes).await,
+        }
+    }
+
+    /// See [`DictSnapshot::values_of_range`]. A file-backed dictionary reads
+    /// only the leaves of the column that hold the range's values, each once
+    /// per call, and no term.
+    pub async fn values_of_range(
+        &self,
+        column: ValueColumn,
+        codes: Range<TermCode>,
+    ) -> Result<CodeValues> {
+        match &self.0 {
+            DictAccess::Resident(dict) => dict.values_of_range(column, codes),
+            DictAccess::FileBacked(dict) => dict.values_of_range(column, codes).await,
         }
     }
 }

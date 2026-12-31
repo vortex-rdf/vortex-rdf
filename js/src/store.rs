@@ -13,8 +13,8 @@ use futures::{Stream, stream};
 use js_sys::{Array, Object};
 use vortex_rdf_core::common::{formats::format_from_name, terms::parse_quads_from_reader};
 use vortex_rdf_core::{
-    DictSnapshot, LayoutStrategy, RawQuad, Result as CoreResult, VortexRdfStore as CoreStore,
-    export_rdf,
+    DictSnapshot, LayoutStrategy, RawQuad, Result as CoreResult, TermCode,
+    VortexRdfStore as CoreStore, export_rdf,
 };
 use wasm_bindgen::prelude::*;
 
@@ -23,11 +23,17 @@ use crate::chunks::{
 };
 use crate::codes::{ABSENT, code_from_js, code_to_js};
 use crate::error::{core_err, core_err_ctx, js_err, js_range_err, js_type_err};
+use crate::folds::{bounds_object, value_counts_object};
 use crate::ingest::{js_array_to_dictionary_array, js_array_to_raw_quads, rdfjs_stream_to_quads};
 use crate::options::{BuildConfig, parse_build_options};
-use crate::probes::{batch_signal, chunk_probe, parse_probes, read_probe};
+use crate::predicates::{filter_ranges_object, parse_predicate};
+use crate::probes::{
+    batch_signal, chunk_probe, parse_probes, quad_column, read_probe, shape_of, string_arg,
+};
 use crate::resolve_now;
+use crate::sections::{lang_sections, parse_class, section_array, section_object};
 use crate::terms::{pattern_probe, quad_arg};
+use crate::values::{parse_codes, parse_column, parse_range, values_object};
 
 #[wasm_bindgen(module = "/js-snippets/lazy-rdf.js")]
 extern "C" {
@@ -126,25 +132,109 @@ impl TermDict {
     /// coerced: `null`, `[]` or `false` never decodes as code 0, nor `true`,
     /// `'1'` or `[1]` as code 1.
     pub fn decode(&self, code: JsValue) -> Result<Option<String>, JsValue> {
-        let number = code.as_f64().ok_or_else(|| {
-            js_type_err(format!(
-                "a term code is a number, an integer from 0 to 2^53 - 1 \
-                 (Number.MAX_SAFE_INTEGER), got {}",
-                code.js_typeof().as_string().unwrap_or_default()
-            ))
-        })?;
-        let code = code_from_js(number).map_err(js_range_err)?;
+        let code = term_code(&code)?;
         Ok(self.snapshot.decode(code))
     }
 
     /// Core's [`DictSnapshot::encode`], whose code must also fit a JS number,
-    /// or [`ABSENT`] for a term the dictionary lacks.
-    pub fn encode(&self, term: &str) -> Result<f64, JsValue> {
-        match self.snapshot.encode(term).map_err(core_err)? {
+    /// or [`ABSENT`] for a term the dictionary lacks. Takes the term
+    /// uncoerced, a `TypeError` for a value that is no string.
+    pub fn encode(&self, term: JsValue) -> Result<f64, JsValue> {
+        let term = string_arg(&term, "a term")?;
+        match self.snapshot.encode(&term).map_err(core_err)? {
             Some(code) => code_to_js(code).map_err(js_err),
             None => Ok(ABSENT),
         }
     }
+
+    pub fn sections(&self) -> Result<Array, JsValue> {
+        self.snapshot
+            .sections()
+            .iter()
+            .map(section_object)
+            .collect()
+    }
+
+    /// Takes the code as [`decode`](Self::decode) does, uncoerced.
+    #[wasm_bindgen(js_name = sectionOfCode)]
+    pub fn section_of_code(&self, code: JsValue) -> Result<JsValue, JsValue> {
+        let sections = self.snapshot.sections();
+        match sections.section_of_code(term_code(&code)?) {
+            Some(index) => section_object(sections.section(index)),
+            None => Ok(JsValue::UNDEFINED),
+        }
+    }
+
+    /// Takes the class and the label as `JsValue`s, uncoerced, as
+    /// [`decode`](Self::decode) takes its code.
+    #[wasm_bindgen(js_name = findSection)]
+    pub fn find_section(&self, term_class: JsValue, label: JsValue) -> Result<JsValue, JsValue> {
+        let class = parse_class(&term_class)?;
+        let label = string_arg(&label, "a section's label")?;
+        let sections = self.snapshot.sections();
+        match sections.find(class, &label) {
+            Some(index) => section_object(sections.section(index)),
+            None => Ok(JsValue::UNDEFINED),
+        }
+    }
+
+    /// Takes the class uncoerced, as [`find_section`](Self::find_section)
+    /// does.
+    #[wasm_bindgen(js_name = sectionsOfClass)]
+    pub fn sections_of_class(&self, term_class: JsValue) -> Result<Array, JsValue> {
+        let class = parse_class(&term_class)?;
+        let sections = self.snapshot.sections();
+        section_array(sections, sections.sections_of_class(class))
+    }
+
+    /// Takes the range uncoerced, as [`find_section`](Self::find_section)
+    /// takes its label.
+    #[wasm_bindgen(js_name = langRange)]
+    pub fn lang_range(&self, range: JsValue) -> Result<JsValue, JsValue> {
+        let range = string_arg(&range, "a language range")?;
+        let sections = self.snapshot.sections();
+        lang_sections(sections, sections.lang_range(&range))
+    }
+
+    #[wasm_bindgen(js_name = filterRanges)]
+    pub fn filter_ranges(&self, predicate: JsValue) -> Result<JsValue, JsValue> {
+        let predicate = parse_predicate(&predicate)?;
+        let ranges = self.snapshot.filter_ranges(&predicate).map_err(core_err)?;
+        filter_ranges_object(&ranges)
+    }
+
+    /// Takes the column and the codes as `JsValue`s, uncoerced, as
+    /// [`decode`](Self::decode) takes its code.
+    #[wasm_bindgen(js_name = valuesOfCodes)]
+    pub fn values_of_codes(&self, column: JsValue, codes: JsValue) -> Result<JsValue, JsValue> {
+        let column = parse_column(&column)?;
+        let codes = parse_codes(&codes)?;
+        let read = self.snapshot.values_of_codes(column, &codes);
+        values_object(column, &read.map_err(core_err)?)
+    }
+
+    /// Takes the column and the range uncoerced, as
+    /// [`values_of_codes`](Self::values_of_codes) does.
+    #[wasm_bindgen(js_name = valuesOfRange)]
+    pub fn values_of_range(&self, column: JsValue, codes: JsValue) -> Result<JsValue, JsValue> {
+        let column = parse_column(&column)?;
+        let codes = parse_range(&codes)?;
+        let read = self.snapshot.values_of_range(column, codes);
+        values_object(column, &read.map_err(core_err)?)
+    }
+}
+
+/// The code a `TermDict` method is given: a `TypeError` for a value that is
+/// no number, a `RangeError` for a number that is no code.
+fn term_code(code: &JsValue) -> Result<TermCode, JsValue> {
+    let number = code.as_f64().ok_or_else(|| {
+        js_type_err(format!(
+            "a term code is a number, an integer from 0 to 2^53 - 1 \
+             (Number.MAX_SAFE_INTEGER), got {}",
+            shape_of(code)
+        ))
+    })?;
+    code_from_js(number).map_err(js_range_err)
 }
 
 #[wasm_bindgen]
@@ -164,13 +254,17 @@ impl VortexRdfStore {
         Ok(VortexRdfStore::wrap(inner))
     }
 
+    /// Takes the text and the format as `JsValue`s, uncoerced, a `TypeError`
+    /// for either that is no string.
     #[wasm_bindgen(js_name = fromString)]
     pub async fn from_string(
-        input: String,
-        format_name: &str,
+        input: JsValue,
+        format_name: JsValue,
         options: JsValue,
     ) -> Result<VortexRdfStore, JsValue> {
-        let format = format_from_name(format_name).map_err(core_err)?;
+        let input = string_arg(&input, "the RDF text")?;
+        let format_name = string_arg(&format_name, "a format name")?;
+        let format = format_from_name(&format_name).map_err(core_err)?;
         let config = parse_build_options(options)?;
         Self::build(parse_quads_from_reader(Cursor::new(input), format), config).await
     }
@@ -218,9 +312,12 @@ impl VortexRdfStore {
             .map_err(|e| core_err_ctx("Vortex serialization error", e))
     }
 
+    /// Takes the format uncoerced, a `TypeError` for a value that is no
+    /// string.
     #[wasm_bindgen(js_name = toRdf)]
-    pub async fn to_rdf(&self, format_name: &str) -> Result<String, JsValue> {
-        let format = format_from_name(format_name).map_err(core_err)?;
+    pub async fn to_rdf(&self, format_name: JsValue) -> Result<String, JsValue> {
+        let format_name = string_arg(&format_name, "a format name")?;
+        let format = format_from_name(&format_name).map_err(core_err)?;
         let mut buffer = Vec::new();
         export_rdf(self.inner.clone(), &mut buffer, format)
             .await
@@ -371,6 +468,46 @@ impl VortexRdfStore {
         let store = self.dict_snapshot().map(|_| self.inner.clone());
         let answers = ProbeAnswers::new(store, probes);
         Ok(handle_iterable(answers, &signal.value))
+    }
+
+    /// Core refuses a store whose rows have no codes, so `null` says only
+    /// that no row is there.
+    #[wasm_bindgen(js_name = matchCodeBounds)]
+    pub fn match_code_bounds(
+        &self,
+        column: JsValue,
+        subject: JsValue,
+        predicate: JsValue,
+        object: JsValue,
+        graph: JsValue,
+        options: Option<Object>,
+    ) -> Result<JsValue, JsValue> {
+        let column = quad_column(&column)?;
+        let probe = read_probe(
+            pattern_probe(subject, predicate, object, graph)?,
+            options.as_deref(),
+        )?;
+        bounds_object(resolve_now(self.inner.probe_code_bounds(&probe, column))?)
+    }
+
+    /// Refused by core as [`match_code_bounds`](Self::match_code_bounds) is.
+    #[wasm_bindgen(js_name = matchValueCounts)]
+    pub fn match_value_counts(
+        &self,
+        column: JsValue,
+        subject: JsValue,
+        predicate: JsValue,
+        object: JsValue,
+        graph: JsValue,
+        options: Option<Object>,
+    ) -> Result<JsValue, JsValue> {
+        let column = quad_column(&column)?;
+        let probe = read_probe(
+            pattern_probe(subject, predicate, object, graph)?,
+            options.as_deref(),
+        )?;
+        let (codes, counts) = resolve_now(self.inner.probe_value_counts(&probe, column))?;
+        value_counts_object(&codes, &counts)
     }
 
     /// A [`TermDict`] over `dict_snapshot`, the gate of every code read.

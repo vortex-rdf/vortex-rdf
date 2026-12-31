@@ -1,22 +1,10 @@
-//! The out-of-core build's memory budget, [`BUILD_MEMORY_VAR`], and how a
-//! build splits it ([`MemoryPlan`]): a *reserve* for what does not grow with
-//! the dataset's distinct terms, and the *term share* left beside it, which
-//! bounds the terms one batch of the build interns.
+//! [`MemoryPlan`] splits the out-of-core build budget ([`BUILD_MEMORY_VAR`])
+//! into a reserve for buffers and a term share for interning each batch.
 //!
-//! The reserve is the build's own buffers, each part a constant here: the
-//! quad spiller's buffer and the ids its sort ranks, both spillers of each
-//! requested index family, the predicate-object pairs a Dictionary build
-//! counts each predicate's objects by, the merges' read buffers, one
-//! dictionary window and the training of its FSST symbol table (the
-//! dictionary layout) or the block store's cache, the FSST training sample
-//! its table is trained on and the keys that sample is drawn through (the
-//! string layouts), the root chunks the writer holds, and the writer's
-//! share of the budget, an eighth of it, which sets how many chunks each of
-//! the writer's column pipelines compresses at once
-//! ([`MemoryPlan::write_concurrency`]). The zone maps the writer keeps of
-//! the quads seen so far come out of the term share too, so it shrinks a
-//! little as quads arrive. The parts are estimates of what each buffer
-//! holds at its fullest.
+//! The reserve estimates peak space for sorting, spilling, merging, building
+//! indexes, compressing terms and writing chunks. The writer gets one eighth
+//! of the budget to set its per-column [`MemoryPlan::write_concurrency`].
+//! Zone maps grow with the row count and reduce the remaining term share.
 
 use std::mem::size_of;
 use std::num::NonZeroUsize;
@@ -74,12 +62,11 @@ const MERGE_BUFFER_SETS: u64 = 2;
 const SAMPLED_TERM_BYTES: u64 = 64;
 
 /// One dictionary window being built: up to `DICT_CHUNK_ROWS` terms end to
-/// end, their offsets, and their FSST compression.
+/// end, their offsets, their FSST compression, and its valued terms'
+/// values, sixteen bytes a term at most.
 const WINDOW_BYTES: u64 = 16 << 20;
 
-/// What training a dictionary window's FSST symbol table holds beside the
-/// window: about 4.3 MiB whatever the terms, measured on full windows of
-/// IRIs and of literals.
+/// Extra space for training a dictionary window's FSST symbol table.
 const WINDOW_TRAINING_BYTES: u64 = 5 << 20;
 
 /// The block store's cache, through which a string-layout build of several

@@ -233,8 +233,8 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          # No other job builds the JNI library and the CLI at the release
-          # profile, so this entry is this job's own.
+          # No other job builds the JNI library at the release profile, so
+          # this entry is this job's own.
           shared-key: bench-java
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -249,19 +249,17 @@ jobs:
           cache: maven
           cache-dependency-path: java/bench/**/pom.xml
 
-      # The JNI library and the CLI the Java stage builds, each with the stamp
-      # refresh.sh writes beside it. This step comes after the Rust cache on
-      # purpose: post steps run in reverse order, so these files are saved
-      # before rust-cache cleans target/.
-      - name: Cache Java native library and CLI
+      # The JNI library the Java stage builds, with the stamp refresh.sh writes
+      # beside it. This step comes after the Rust cache on purpose: post steps
+      # run in reverse order, so these files are saved before rust-cache cleans
+      # target/.
+      - name: Cache Java native library
         uses: actions/cache@v6
         with:
           path: |
             target/release/libvortex_rdf_jni.so
             target/release/libvortex_rdf_jni.so.sha256
-            target/release/vortex-rdf-cli
-            target/release/vortex-rdf-cli.sha256
-          key: java-native-${{ hashFiles('core/src/**', 'core/Cargo.toml', 'encoded-search/src/**', 'encoded-search/Cargo.toml', 'java/src/**', 'java/Cargo.toml', 'cli/src/**', 'cli/Cargo.toml', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml', 'scripts/refresh.sh', '.github/actions/setup-rust/action.yml') }}
+          key: java-native-${{ hashFiles('core/src/**', 'core/Cargo.toml', 'encoded-search/src/**', 'encoded-search/Cargo.toml', 'java/src/**', 'java/Cargo.toml', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml', 'scripts/refresh.sh', '.github/actions/setup-rust/action.yml') }}
 
       - name: Run the Java suite
         run: scripts/refresh.sh --only java

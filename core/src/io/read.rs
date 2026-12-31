@@ -213,6 +213,24 @@ pub(crate) async fn scan_reader_layout_chunks(
     Ok(kept(inline_splits(scan.build()?)).try_collect().await?)
 }
 
+/// [`scan_reader_layout_chunks`] of the one column `field` of the struct
+/// `reader` reads: the column's rows split where its own layout splits,
+/// whatever the chunks of the columns beside it, so each of its leaves comes
+/// back as the one array it holds.
+pub(crate) async fn scan_reader_field_chunks(
+    reader: vortex_layout::LayoutReaderRef,
+    field: &str,
+) -> Result<Vec<ArrayRef>> {
+    use futures::TryStreamExt as _;
+    use vortex_expr::{get_item, root};
+    use vortex_layout::scan::split_by::SplitBy;
+    let column = get_item(field, root()).bind(reader.dtype())?;
+    let scan = reader_scan(reader)
+        .with_projection(column)
+        .with_split_by(SplitBy::Layout);
+    Ok(kept(inline_splits(scan.build()?)).try_collect().await?)
+}
+
 /// A scan of every row and column of `reader`, on the crate's session.
 fn reader_scan(reader: vortex_layout::LayoutReaderRef) -> ScanBuilder<ArrayRef> {
     ScanBuilder::new(crate::session::VORTEX_SESSION.clone(), reader)

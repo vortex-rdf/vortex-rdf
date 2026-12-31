@@ -9,8 +9,11 @@ use std::ops::Range;
 
 use vortex_buffer::Buffer;
 
+use super::order::{TypeSectionMap, ValueColumn};
 use super::predicates::{KindRanges, TermPredicate};
 use super::term_dict::TermDictionary;
+use super::values::CodeValues;
+use super::verdicts::FilterRanges;
 use crate::error::Result;
 use crate::store::schema::TermCode;
 
@@ -48,7 +51,7 @@ impl FileBackedDict {
         match *self {}
     }
 
-    pub(crate) async fn lower_bound(&self, _needle: &[u8]) -> Result<TermCode> {
+    pub(crate) async fn lower_bound(&self, _needle: &str) -> Result<TermCode> {
         match *self {}
     }
 
@@ -56,7 +59,11 @@ impl FileBackedDict {
         match *self {}
     }
 
-    pub(crate) async fn kind_ranges(&self) -> Result<KindRanges> {
+    pub(crate) fn kind_ranges(&self) -> &KindRanges {
+        match *self {}
+    }
+
+    pub(crate) fn sections(&self) -> &TypeSectionMap {
         match *self {}
     }
 
@@ -65,6 +72,26 @@ impl FileBackedDict {
         _predicate: &TermPredicate,
         _codes: &[TermCode],
     ) -> Result<(Buffer<TermCode>, Buffer<TermCode>)> {
+        match *self {}
+    }
+
+    pub(crate) async fn filter_ranges(&self, _predicate: &TermPredicate) -> Result<FilterRanges> {
+        match *self {}
+    }
+
+    pub(crate) async fn values_of_codes(
+        &self,
+        _column: ValueColumn,
+        _codes: &[TermCode],
+    ) -> Result<CodeValues> {
+        match *self {}
+    }
+
+    pub(crate) async fn values_of_range(
+        &self,
+        _column: ValueColumn,
+        _codes: Range<TermCode>,
+    ) -> Result<CodeValues> {
         match *self {}
     }
 

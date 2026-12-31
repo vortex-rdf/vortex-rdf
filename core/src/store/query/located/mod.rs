@@ -10,7 +10,9 @@
 //! A [`Probe`] is answered from a located run when one answers its pattern
 //! ([`count_probe`](VortexRdfStore::count_probe),
 //! [`probe_codes`](VortexRdfStore::probe_codes),
-//! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks)) and applies its
+//! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks),
+//! [`probe_code_bounds`](VortexRdfStore::probe_code_bounds),
+//! [`probe_value_counts`](VortexRdfStore::probe_value_counts)) and applies its
 //! keeps: by a bound slot's code, by a search of the slot the run sorts, by
 //! the rows a set or range lists in its slot's own index, or by a test
 //! of the run's rows, at most [`GAP_ROWS`](statistics::GAP_ROWS) of them.
@@ -25,16 +27,18 @@
 //! the pattern its pending ids are the matches of
 //! ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)).
 //!
-//! The run itself lives in eight modules: [`plan`] chooses the run that answers
+//! The run itself lives in nine modules: [`plan`] chooses the run that answers
 //! a pattern, [`keep`] applies a probe's keeps to it, [`listed`] reads a set or
 //! range keep of it from its slot's own index, [`run`] reads it, [`zoned`] by
 //! the zones its statistics class, [`column`] searches and reads its tables'
 //! columns, a file's or an in-memory base's alike, [`statistics`] asks the
 //! base's whole-column bounds and zone maps which of its rows its checks and
-//! keeps leave, and [`view`] reads a view's rows as one, where they are one run
-//! of base rows that no filter waits on. Only their file variants need the
-//! `file-io` feature: without it (wasm) an in-memory store locates runs as a
-//! native one does.
+//! keeps leave, [`view`] reads a view's rows as one, where they are one run of
+//! base rows that no filter waits on, and [`aggregate`] reads one column of a
+//! run for an aggregate over it, at the run's two ends or its boundaries where
+//! its table sorts the column. Only their file variants need the `file-io`
+//! feature: without it (wasm) an in-memory store locates runs as a native one
+//! does.
 
 use std::ops::Range;
 
@@ -203,7 +207,8 @@ impl CodePattern {
         }
     }
 
-    fn slots(&self) -> [Option<TermCode>; 4] {
+    /// The code each slot is bound to, `(s, p, o, g)`.
+    pub(in crate::store::query) fn slots(&self) -> [Option<TermCode>; 4] {
         [self.subject, self.predicate, self.object, self.graph]
     }
 }
@@ -356,9 +361,7 @@ impl VortexRdfStore {
         // A read of every row takes the run only where it lists a set or
         // range, is cut to a subject range's rows, or tests nothing at its
         // rows by row id, neither a keep nor a bound slot, on either
-        // backend: testing every row by id costs more than the pass over the
-        // run's ids (about 1.6 times, measured in memory on a 200,000-row
-        // run), but a cut run's test reads the range's rows alone, where the
+        // backend. A cut run's test reads the range's rows alone, where the
         // pass reads every id of the run, or a served view's pass tests
         // every row of the view. The run leaves one with a keep to test
         // before it sets up the test; one uncut, checking a bound slot by row
@@ -568,6 +571,7 @@ impl VortexRdfStore {
     }
 }
 
+mod aggregate;
 mod column;
 mod keep;
 mod listed;
@@ -577,6 +581,7 @@ mod statistics;
 mod view;
 mod zoned;
 
+pub(in crate::store::query) use aggregate::{LocatedColumn, pass_rows};
 pub(crate) use plan::LocatedTables;
 
 #[cfg(test)]

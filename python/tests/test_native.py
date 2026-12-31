@@ -1,3 +1,5 @@
+import io
+import os
 import pathlib
 import pickle
 import re
@@ -106,6 +108,10 @@ def test_u64_column_buffer_is_zero_copy_view(vortex_files):
     cols = store.match_codes()
     view = memoryview(cols[0])
     assert view.readonly
+    codes = view.cast("Q").tolist()
+    with pytest.raises(TypeError, match="read-write bytes-like object"):
+        io.BytesIO(bytes(64)).readinto(cols[0])
+    assert view.cast("Q").tolist() == codes
     assert view.nbytes == 8 * len(cols[0])
     typed = view.cast("Q")
     assert len(typed) == len(cols[0]) == 5
@@ -284,6 +290,20 @@ def test_serialize_onto_a_directory_fails_and_leaves_it_alone(fixture_nt_path, t
         serialize_rdf(fixture_nt_path, out)
     assert [p.name for p in tmp_path.iterdir()] == ["out.vortex"]
     assert [p.name for p in out.iterdir()] == ["keep.txt"]
+
+
+def test_serialize_raises_the_kind_of_a_failed_read(tmp_path):
+    folder = tmp_path / "data.nt"
+    folder.mkdir()
+    with pytest.raises(IsADirectoryError):
+        serialize_rdf(folder, tmp_path / "out.vortex")
+    assert [p.name for p in tmp_path.iterdir()] == ["data.nt"]
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="a full device is Linux's")
+def test_serialize_to_a_full_device_is_an_os_error_naming_it(fixture_nt_path):
+    with pytest.raises(OSError, match="/dev/full"):
+        serialize_rdf(fixture_nt_path, "/dev/full")
 
 
 def test_decode_many_shares_one_object_per_repeated_code(vortex_files):

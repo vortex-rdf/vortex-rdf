@@ -26,12 +26,13 @@ pub use indexes::{IndexType, Indexes};
 pub use layouts::LayoutStrategy;
 pub use layouts::dictionary::DictionaryQuadSink;
 pub use layouts::dictionary::{
-    CaseMap, DictReader, DictSnapshot, KindRanges, NumOp, Number, TermPredicate, TextOptions,
-    TextPredicate, Verdict, distinct_codes,
+    CaseMap, CodeValues, DictReader, DictSnapshot, FilterRanges, KindRanges, LangRangeSections,
+    NumOp, Number, Temporal, TermClass, TermPredicate, TermValue, TextOptions, TextPredicate,
+    TypeSection, TypeSectionMap, ValueBuffer, ValueColumn, Verdict, distinct_codes,
 };
 pub use persist::export::export_rdf;
 pub use query::batch::{Probe, QuadRows, QuadRowsStream, default_lookahead};
-pub use query::keep::Keep;
+pub use query::keep::{CodeRanges, Keep};
 pub use query::located::{CodePattern, LocatedCodes};
 pub(crate) use query::matching::IdsNeed;
 pub use read::chunks::{CodeChunkStream, RowChunkStream};

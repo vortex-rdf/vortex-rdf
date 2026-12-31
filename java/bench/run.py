@@ -5,10 +5,9 @@
     BENCH_DIM=16 python3 java/bench/run.py     # quick pilot
     python3 java/bench/run.py --fixture DIR    # write the harness's test fixture
 
-Needs the JNI library and the CLI (`cargo build --release -p vortex-rdf-java`,
-then `-p vortex-rdf-cli`, separately) and the bench itself (`mvn -f
-java/bench/pom.xml package`) built first; `scripts/refresh.sh --only java`
-does all three.
+Needs the JNI library (`cargo build --release -p vortex-rdf-java`) and the
+bench itself (`mvn -f java/bench/pom.xml package`) built first;
+`scripts/refresh.sh --only java` does both.
 
 The dataset generator and the orchestration are python/bench's (`datasets.py`
 and `suite.py`), so the Java tab measures the Python tab's data by the same
@@ -56,7 +55,6 @@ from suite import (  # noqa: E402
 DATA_DIR = BENCH_DIR / ".data"
 OUT_JSON = REPO_ROOT / "target" / "bench" / "java.json"
 NATIVE_LIB = REPO_ROOT / "target" / "release" / "libvortex_rdf_jni.so"
-CLI = REPO_ROOT / "target" / "release" / "vortex-rdf-cli"
 HARNESS_JAR = BENCH_DIR / "harness" / "target" / "harness.jar"
 WORKER = "org.vortexrdf.bench.Worker"
 
@@ -155,7 +153,6 @@ def jvm_flags() -> list[str]:
         "--enable-native-access=ALL-UNNAMED",
         f"-Djava.io.tmpdir={DATA_DIR / 'tmp'}",
         f"-Dvortexrdf.library={NATIVE_LIB}",
-        f"-Dvortexrdf.cli={CLI}",
     ]
 
 
@@ -182,9 +179,7 @@ def worker_command(slug: str, role: str, out: Path, files: Optional[RunFiles]) -
 
 def run_measured(cmd: list[str]) -> tuple[int, Optional[int]]:
     """Run `cmd` to completion; return its exit code and its peak resident
-    memory in MB. `wait4` reports the larger of the process's own peak and the
-    peaks of the children it reaped, so a build the worker hands to a child
-    process (Vortex's CLI) counts as the worker's own memory does."""
+    memory in MB, as the kernel reports it to `wait4`."""
     proc = subprocess.Popen(cmd)
     _, status, usage = os.wait4(proc.pid, 0)
     proc.returncode = os.waitstatus_to_exitcode(status)
@@ -274,7 +269,6 @@ def main(argv: list[str]) -> int:
         return 2
     for path, how in (
         (NATIVE_LIB, "cargo build --release -p vortex-rdf-java"),
-        (CLI, "cargo build --release -p vortex-rdf-cli"),
         (HARNESS_JAR, "mvn -f java/bench/pom.xml package -DskipTests"),
     ):
         if not path.exists():

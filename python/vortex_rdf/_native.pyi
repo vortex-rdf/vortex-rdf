@@ -2,7 +2,20 @@
 
 import os
 import sys
-from typing import Any, ClassVar, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from decimal import Decimal
+from typing import (
+    Any,
+    ClassVar,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
@@ -19,11 +32,24 @@ _StrPath = Union[str, "os.PathLike[str]"]
 # U64Column exports), or any sequence of ints from 0 to 2**64 - 1. A buffer of
 # other items (a ``cast("I")`` view, a u32 array) raises ``ValueError``.
 _U64s = Union["U64Column", Sequence[int], Buffer]
-# A keep per position: a code set (U64Column, u64 buffer, or a list of ints)
-# or a code range (``range`` with step 1, or a 2-tuple ``(lo, hi)``, the
-# half-open codes ``lo <= code < hi``). A 2-tuple is always a range, never a
-# set: pass ``list(codes)``, not ``tuple(codes)``, for a set.
-_KeepSpec = Dict[Union[str, int], Union[_U64s, range, Tuple[int, int]]]
+# The values of a fold: a CodeValues, or a buffer of signed 2-, 4- or 8-byte
+# integers, 4- or 8-byte floats or booleans (``array``, a NumPy array, a cast
+# ``memoryview``). A buffer of other items, the uncast view of a CodeValues
+# among them, raises ``ValueError``.
+_Values = Union["CodeValues", Buffer]
+# A code range: ``range`` with step 1, or a 2-tuple ``(lo, hi)``, the
+# half-open codes ``lo <= code < hi``.
+_CodeRange = Union[range, Tuple[int, int]]
+# A keep per position: a code set (U64Column, u64 buffer, or a list of ints),
+# a code range, or a list of code ranges, in any order, which may overlap. A
+# 2-tuple is always a range, never a set: pass ``list(codes)``, not
+# ``tuple(codes)``, for a set. An empty list keeps nothing.
+# The lists are spelled one per kind of range because ``List`` is invariant:
+# `TermDict.filter_ranges` answers a ``List[Tuple[int, int]]``.
+_KeepSpec = Dict[
+    Union[str, int],
+    Union[_U64s, _CodeRange, List[Tuple[int, int]], List[range], List[_CodeRange]],
+]
 # A bound pattern position: a term's N-Triples string, or an int, the code
 # of a term in the store's dictionary (as `TermDict.encode` gives it; for a
 # term the dictionary lacks, `VortexRdfStore.ABSENT`, which matches nothing).
@@ -167,6 +193,34 @@ class TermDict:
         ``"300"^^xsd:byte`` or ``"INF"^^xsd:double``), raises ``ValueError``.
         Every definite verdict is the one Oxigraph gives.
 
+        The date and dateTime kinds ``date_lt``, ``date_le``, ``date_gt``,
+        ``date_ge``, ``date_eq``, ``date_ne``, ``datetime_lt``,
+        ``datetime_le``, ``datetime_gt``, ``datetime_ge``, ``datetime_eq``
+        and ``datetime_ne`` compare a term with an ``xsd:date`` or an
+        ``xsd:dateTime`` constant. `arg` is an N-Triples literal of that
+        datatype or its bare lexical form (``2008-06-20``,
+        ``2008-06-20T00:00:00Z``), one the datatype allows, else
+        ``ValueError``. Two values of the datatype that both have a timezone
+        compare as instants, a date by its first moment, and two that both
+        have none compare in local time; where only one of the two has a
+        timezone, every operator is undecided. A value is not held, and is
+        undecided against any constant of its datatype, where a dateTime's
+        microseconds from 1970 are past 64 bits (in UTC when it has a
+        timezone) or its fraction has a non-zero digit past the sixth, and
+        where a date's days from 1970 are past 32 bits; a constant out of
+        that range leaves every allowed value undecided. A dateTime constant
+        with such a fraction, as an engine's ``NOW()`` can be, is compared
+        all the same: it is between two microseconds, a reader that keeps
+        microseconds takes it for one of them, and a term at either is
+        decided only where both readings give one verdict. Ordering a
+        literal of another datatype (a date against a dateTime included) or
+        one whose form its datatype does not allow fails, and so does
+        ``_eq``; ``_ne`` leaves both undecided. An ``xsd:dateTimeStamp`` is
+        undecided against a dateTime constant under every operator, and so
+        are a lexical form of the constant's datatype whose escapes do not
+        decode, a datatype IRI spelled with escapes and a literal that does
+        not split. An IRI or a blank node passes ``_ne`` and fails the rest.
+
         Other kinds: ``is_literal``, ``is_iri``, ``is_blank``, ``datatype``,
         ``lang``, ``lang_matches``. ``lang_matches`` is BCP 47 basic
         filtering, decided for ``*`` and for a range of ASCII letters, digits
@@ -194,16 +248,86 @@ class TermDict:
         it that is no `TermPredicate`, raises ``TypeError``. `codes` is
         taken and checked as `filter_codes` takes it."""
         ...
+    def sections(self) -> "TypeSections":
+        """The dictionary's type sections: which codes are of which term
+        class, language tag or datatype, in code order. Held in memory
+        whether or not the terms are, so reading them reads no file."""
+        ...
+    def filter_ranges(
+        self,
+        kind: str,
+        arg: str,
+        *,
+        flags: str = "",
+        case: Optional[str] = None,
+        as_str: bool = False,
+    ) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
+        """The codes `kind` decides over the whole dictionary by the order
+        of the codes, with no candidates: ``(passed, undecided)``, two lists
+        of half-open code ranges ``(lo, hi)``, each ascending with a code
+        between any two of its ranges. Every code of a passed range passes,
+        and every code in neither list fails.
+
+        `passed` is a keep as it stands (``keep={"o": passed}``), an empty
+        list keeping nothing. An undecided code is one whose term or value
+        must be read, or that is left to the caller's own evaluator: test
+        those the caller's rows hold with `filter_codes`, whose own
+        undecided codes are the caller's to evaluate.
+
+        `kind`, `arg` and the options are `filter_codes`', and what it
+        refuses raises the same ``ValueError``. The call releases the GIL;
+        on a file-backed dictionary it reads only where a comparison's
+        ranges end in the value columns, and the terms a prefix's IRIs are
+        searched among."""
+        ...
+    def filter_ranges_all(
+        self, predicates: Iterable["TermPredicate"]
+    ) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
+        """The conjunction of `predicates` as code ranges, as
+        `filter_ranges` answers one predicate: a code every predicate passes
+        passes, one a predicate fails fails, the rest are undecided.
+        `predicates` is taken as `filter_codes_all` takes it: an empty one
+        raises ``ValueError``, and a str, or anything in it that is no
+        `TermPredicate`, ``TypeError``."""
+        ...
+    def values_of_codes(self, column: str, codes: _U64s) -> "CodeValues":
+        """The values `column` holds for `codes`, a row a code in the list's
+        order, with no term decoded. `codes` may come in any order and
+        repeat, and is taken as `filter_codes` takes it; a code outside the
+        dictionary raises ``ValueError``, as an unknown column name does
+        (`CodeValues` lists the columns).
+
+        A row is null where the code has no value in the column: a code in a
+        section's `TypeSection.tail`, one in a section of another column or
+        of none, and every code for a column no term fills. The call
+        releases the GIL; on a file-backed dictionary it reads only the
+        parts of the column that hold the codes' values."""
+        ...
+    def values_of_range(self, column: str, codes: _CodeRange) -> "CodeValues":
+        """The values `column` holds for the code range `codes`
+        (``range(lo, hi)`` or ``(lo, hi)``, as `TypeSection.codes` and
+        `TypeSection.valued` give it), a row for every code, ascending, as
+        `values_of_codes` answers a list. Over a section's `valued` codes
+        every row of the section's column is set and none descends, but for
+        the days of dates with a timezone, which are ordered by their first
+        moments (``date * 1440 - tz_offset``, in minutes). A range that is
+        reversed or leaves the dictionary raises ``ValueError``, as does
+        anything that is no code range; an empty range has no row."""
+        ...
     def prefix_range(self, prefix: str) -> Tuple[int, int]:
         """The half-open code range ``(lo, hi)`` of the terms whose
-        N-Triples spelling starts with `prefix`: codes rank spellings in
-        byte order, so a term kind (``"``, ``<``, ``_:``) and an IRI
-        namespace are each one range."""
+        N-Triples spelling starts with `prefix`: a term kind (``"``,
+        ``<``, ``_:``), or the IRIs or the blank nodes spelled with a
+        longer prefix (an IRI namespace), which sort by their text. Codes
+        rank the literals by type and then by value, so the literals
+        spelled with a longer prefix are not one range: ``ValueError``."""
         ...
     def lower_bound(self, term: str) -> int:
-        """The code of the first term not below `term` in byte order: a
-        present term's own code, where an absent one would sort, or
-        ``len(self)`` when every term is below it."""
+        """The code of the first term not below `term` in the
+        dictionary's order, by type and then by value, `term` standing
+        where its own type and value put it: a present term's own code,
+        where an absent one would sort, or ``len(self)`` when every term
+        is below it."""
         ...
     @property
     def file_backed(self) -> bool:
@@ -228,9 +352,10 @@ class TermDict:
     def __repr__(self) -> str: ...
 
 class TermPredicate:
-    """A predicate of `TermDict.filter_codes_all`: `filter_codes`' `kind`,
-    `arg` and options, checked when it is built. Immutable; it keeps its
-    arguments as given, readable, so a recorded call can be built again."""
+    """A predicate of `TermDict.filter_codes_all` and `filter_ranges_all`:
+    `filter_codes`' `kind`, `arg` and options, checked when it is built.
+    Immutable; it keeps its arguments as given, readable, so a recorded call
+    can be built again."""
 
     @property
     def kind(self) -> str:
@@ -267,6 +392,166 @@ class TermPredicate:
         ...
     def __repr__(self) -> str: ...
 
+class TypeSections:
+    """A dictionary's sections in code order (`TermDict.sections`), a section
+    being the terms of one class and one language tag or datatype. Sized and
+    iterable; the lookups answer sections, each of which has its `index`.
+
+    A term class is named ``default-graph``, ``string``, ``lang-string``,
+    ``boolean``, ``numeric``, ``temporal`` (dates and dateTimes without a
+    timezone), ``temporal-zoned`` (those with one), ``datatype`` (every other
+    datatype), ``malformed`` (a literal no datatype can be read off),
+    ``iri``, ``blank`` or ``foreign`` (any other spelling); any other name
+    raises ``ValueError``."""
+
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator["TypeSection"]: ...
+    def section_of_code(self, code: int) -> Optional["TypeSection"]:
+        """The section holding `code`, or ``None`` for a code no term has. A
+        code is an int from 0 to 2**64 - 1: a negative one, or one of 2**64
+        or more, raises ``OverflowError``."""
+        ...
+    def find(self, term_class: str, label: str) -> Optional["TypeSection"]:
+        """The section of `term_class` labelled `label`: a language tag or a
+        datatype IRI (without angle brackets) as spelled, or ``""`` in a
+        class of one section. ``None`` where the dictionary has no such
+        section."""
+        ...
+    def sections_of_class(self, term_class: str) -> List["TypeSection"]:
+        """The sections of `term_class`, in code order: an empty list for a
+        class no term has."""
+        ...
+    def lang_range(self, range: str) -> Tuple[List["TypeSection"], List["TypeSection"]]:
+        """``(passed, undecided)``: the sections of the language tags
+        SPARQL's ``langMatches`` matches against the language range `range`
+        (``en``, ``*``), and those it leaves undecided, a tag or the range
+        holding anything but ASCII letters, digits and hyphens (``en-*``)."""
+        ...
+    def __repr__(self) -> str: ...
+
+class TypeSection:
+    """One section of a dictionary: its terms' class and label, the value
+    columns they fill, and their codes, each range a half-open ``(lo, hi)``.
+    Immutable; compared and hashed by value."""
+
+    @property
+    def index(self) -> int:
+        """The section's position among the dictionary's sections."""
+        ...
+    @property
+    def term_class(self) -> str:
+        """The name of its terms' class (`TypeSections` lists them)."""
+        ...
+    @property
+    def label(self) -> str:
+        """The language tag or the datatype IRI of its terms, as spelled;
+        empty in a class of one section."""
+        ...
+    @property
+    def column(self) -> Optional[str]:
+        """The value column holding its valued terms' values: ``boolean``,
+        ``int``, ``decimal``, ``float``, ``double``, ``number`` (the number
+        another datatype's text spells), ``datetime`` or ``date``. ``None``
+        for a section with no column."""
+        ...
+    @property
+    def columns(self) -> Tuple[str, ...]:
+        """Every column its valued terms fill, `column` first: ``tz_offset``
+        follows it in a ``temporal-zoned`` section."""
+        ...
+    @property
+    def codes(self) -> Tuple[int, int]:
+        """Its terms' codes: `valued`, then `tail`."""
+        ...
+    @property
+    def valued(self) -> Tuple[int, int]:
+        """The codes of the terms the section orders by value: by the number,
+        boolean, date or dateTime in its column (a date with a timezone by
+        its first moment), or, in a section with no column (the strings',
+        with a language tag or without, the IRIs', the blank nodes'), by
+        their text; equal values in spelling order. The default graph's
+        section, the malformed one and the foreign one have none."""
+        ...
+    @property
+    def tail(self) -> Tuple[int, int]:
+        """The codes of its other terms, in spelling order: those with no
+        value its column holds, a string whose escapes do not decode, and
+        every term of the default graph's, the malformed and the foreign
+        section."""
+        ...
+    @property
+    def has_long_fractions(self) -> bool:
+        """Whether a valued term of an ``xsd:decimal`` section has a fraction
+        of more than 15 significant digits, which no double holds exactly."""
+        ...
+    def __repr__(self) -> str: ...
+
+class CodeValues:
+    """The values one value column holds for a list or a range of codes
+    (`TermDict.values_of_codes`, `TermDict.values_of_range`), a row a code.
+    Supports the buffer protocol: ``memoryview(v).cast(v.format)`` is a
+    zero-copy, read-only view of the raw values, one item a row and two for a
+    decimal. A null row's raw value is 0 (``False`` in ``boolean``);
+    `validity` tells it from a value. It holds its own memory, so it outlives
+    the store.
+
+    The columns, with the unit of their values:
+
+    - ``boolean``: a truth value (format ``?``);
+    - ``int``: an integer (``q``);
+    - ``decimal``: a whole number of 10**-`scale`, as a signed 128-bit
+      integer in two 64-bit words a row, in the host's byte order: the low
+      word first on a little-endian host (``q``);
+    - ``float``: a single-precision number (``f``);
+    - ``double``: a double-precision number (``d``);
+    - ``number``: the number another datatype's text spells, as a double
+      (``d``);
+    - ``datetime``: microseconds from 1970, in UTC for a dateTime with a
+      timezone, in local time for one without (``q``);
+    - ``date``: days from 1970, the day as written (``i``);
+    - ``tz_offset``: the timezone of a date or a dateTime, in minutes east of
+      UTC (``h``).
+
+    A date with a timezone starts at ``date * 1440 - tz_offset`` minutes from
+    1970."""
+
+    @property
+    def column(self) -> str:
+        """The name of the column the values are read from."""
+        ...
+    @property
+    def format(self) -> Literal["?", "h", "i", "q", "f", "d"]:
+        """The `struct` format of the buffer's items, for
+        ``memoryview(v).cast(v.format)``."""
+        ...
+    @property
+    def validity(self) -> bytes:
+        """One byte a row, 1 where the row holds a value and 0 where it is
+        null."""
+        ...
+    @property
+    def precision(self) -> Optional[int]:
+        """The most digits an unscaled value of the ``decimal`` column has;
+        ``None`` for another column."""
+        ...
+    @property
+    def scale(self) -> Optional[int]:
+        """The digits of a decimal's fraction: a value is its unscaled
+        integer times 10**-`scale`. ``None`` for another column."""
+        ...
+    def to_list(self) -> List[Union[None, bool, int, float, Decimal]]:
+        """The rows as Python objects, ``None`` at a null row: a ``bool`` for
+        ``boolean``, a ``float`` for ``float``, ``double`` and ``number``, an
+        exact ``decimal.Decimal`` for ``decimal``, and an ``int``, in the
+        column's unit, for the others."""
+        ...
+    def __len__(self) -> int:
+        """The number of rows."""
+        ...
+    def __repr__(self) -> str: ...
+    # Implemented natively, as `U64Column.__buffer__` is.
+    def __buffer__(self, flags: int, /) -> memoryview: ...
+
 class U64Column:
     """Read-only u64 column of term codes, row indices or counts; supports
     the buffer protocol (``memoryview(col).cast("Q")`` is a zero-copy view)."""
@@ -302,6 +587,15 @@ class U64Column:
         the row before in some column. Taken with `take`, they keep one row
         of each run — the distinct triples of a match over every graph,
         whose rows of one triple are adjacent. Unequal lengths raise
+        ``ValueError``."""
+        ...
+    def group_ids(self, *others: _U64s) -> Tuple["U64Column", "U64Column"]:
+        """``(ids, first_rows)``: the group of each row, two rows sharing one
+        where this column and each of `others` (each as long as it) hold the
+        same values, adjacent or not. Groups are numbered from 0 as first
+        seen; `first_rows` is each group's first row, so the columns taken at
+        it with `take` hold each group's key, and its length is the number of
+        groups `fold_by_group` takes. Unequal lengths raise
         ``ValueError``."""
         ...
     def join_count(self, other: _U64s) -> int:
@@ -371,6 +665,106 @@ class CodeGroups:
         join of more than `max_pairs` pairs raises `JoinTooLarge` before any
         output is built."""
         ...
+
+class ValueSums:
+    """The sums of a fold (`GroupFold.sums`, `SelectionSums.sums`), one a
+    group or a selection, in the type of its values. Supports the buffer
+    protocol: ``memoryview(s).cast(s.format)`` is a zero-copy, read-only view
+    of them, one item a sum and two 64-bit words for a decimal's, a whole
+    number of 10**-`scale` as in `CodeValues`. It holds its own memory, so it
+    outlives the fold and the values."""
+
+    @property
+    def format(self) -> Literal["q", "f", "d"]:
+        """The `struct` format of the buffer's items, for
+        ``memoryview(s).cast(s.format)``."""
+        ...
+    @property
+    def scale(self) -> Optional[int]:
+        """The digits of a decimal sum's fraction: a sum is its unscaled
+        integer times 10**-`scale`. ``None`` for the sums of other values."""
+        ...
+    def to_list(self) -> List[Union[int, float, Decimal]]:
+        """The sums as Python objects: an ``int``, a ``float``, or an exact
+        ``decimal.Decimal``."""
+        ...
+    def __len__(self) -> int:
+        """The number of groups or of selections."""
+        ...
+    def __repr__(self) -> str: ...
+    # Implemented natively, as `U64Column.__buffer__` is.
+    def __buffer__(self, flags: int, /) -> memoryview: ...
+
+class GroupFold:
+    """The partials of each group of a fold (`fold_by_group`): parallel
+    columns, a row a group. A group with no value has a count and a sum of
+    0, and no least and no greatest row."""
+
+    @property
+    def counts(self) -> U64Column:
+        """The rows of each group that hold a value."""
+        ...
+    @property
+    def nulls(self) -> U64Column:
+        """The rows of each group that are null."""
+        ...
+    @property
+    def least(self) -> U64Column:
+        """The row of each group's least value, the first of equal ones;
+        2**64 - 1 for a group with no value."""
+        ...
+    @property
+    def greatest(self) -> U64Column:
+        """The row of each group's greatest value, the first of equal ones;
+        2**64 - 1 for a group with no value."""
+        ...
+    @property
+    def sums(self) -> Optional[ValueSums]:
+        """The sum of each group's values: ``None`` for booleans and for
+        integers of 2 or 4 bytes. A float sum starts at 0 and adds in row
+        order in the values' own type, rounding at each addition."""
+        ...
+    @property
+    def overflowed(self) -> bytes:
+        """One byte a group, 1 where the exact sum does not fit the values'
+        type, so that the integer in `sums` is wrapped; 0 for floats and for
+        values with no sum."""
+        ...
+    def __len__(self) -> int:
+        """The number of groups."""
+        ...
+    def __repr__(self) -> str: ...
+
+class SelectionSums:
+    """The partials of each selection of a column of values
+    (`sum_selections`): parallel columns, a row a selection. A selection with
+    no value has a count and a sum of 0."""
+
+    @property
+    def counts(self) -> U64Column:
+        """The rows of each selection that hold a value."""
+        ...
+    @property
+    def nulls(self) -> U64Column:
+        """The rows of each selection that are null."""
+        ...
+    @property
+    def sums(self) -> Optional[ValueSums]:
+        """The sum of each selection's values: ``None`` for booleans and for
+        integers of 2 or 4 bytes. A float sum starts at 0 and adds in the
+        order the rows are listed, or in row order over every row but a list,
+        in the values' own type, rounding at each addition."""
+        ...
+    @property
+    def overflowed(self) -> bytes:
+        """One byte a selection, 1 where the exact sum does not fit the
+        values' type, so that the integer in `sums` is wrapped; 0 for floats
+        and for values with no sum."""
+        ...
+    def __len__(self) -> int:
+        """The number of selections."""
+        ...
+    def __repr__(self) -> str: ...
 
 class ProbeAnswers:
     """The answers of `VortexRdfStore.match_codes_many`, one per probe in
@@ -442,17 +836,17 @@ class QuadIterator:
 class CancelToken:
     """A cancel token for one query's long calls: passed as ``cancel=`` to
     `VortexRdfStore.match_codes`, `count_quads`, `match_codes_many`,
-    `count_quads_many`, `match_code_chunks`, `iter_quads` and
-    `match_column_chunks`, it stops them from any thread. A call or pull
-    still in progress when the token is cancelled stops at its next wait
-    for data (on file, the next split boundary) and raises `Cancelled`; one
-    that finishes without waiting again (in memory, a chunk's or a probe's
-    gather) returns its result, and the next call or pull given the token
-    raises `Cancelled`. `iter_quads` and `match_column_chunks` read a
-    chunk's terms within the raced pull but build its Python strings
-    unraced, so a cancel then is raised by the next pull. Cancelling is
-    final. Without a token those calls run on the
-    calling thread, unraced."""
+    `count_quads_many`, `match_code_chunks`, `iter_quads`,
+    `match_column_chunks`, `match_code_bounds`, `match_value_counts` and
+    `view_statistics`, it stops them from any thread. A call or pull still in
+    progress when the token is cancelled stops at its next wait for data (on
+    file, the next split boundary) and raises `Cancelled`; one that finishes
+    without waiting again (in memory, a chunk's or a probe's gather) returns
+    its result, and the next call or pull given the token raises `Cancelled`.
+    `iter_quads` and `match_column_chunks` read a chunk's terms within the
+    raced pull but build its Python strings unraced, so a cancel then is
+    raised by the next pull. Cancelling is final. Without a token those calls
+    run on the calling thread, unraced."""
 
     def __init__(self) -> None: ...
     def cancel(self) -> None:
@@ -527,6 +921,45 @@ class VortexRdfStore:
         file: stored terms are taken as UTF-8 and their offsets as written,
         unchecked, so open only bytes a trusted writer produced."""
         ...
+    @staticmethod
+    def from_rdf(
+        data: Union[str, bytes, bytearray],
+        format: str,
+        *,
+        layout: str = "dictionary",
+        indexes: Sequence[str] = ...,
+    ) -> "VortexRdfStore":
+        """Build a store in memory from an RDF document already there, with
+        no file in between: the store answers as ``VortexRdfStore(path,
+        in_memory=True)`` does over the file ``serialize_rdf`` writes of the
+        same document, but for the labels of blank nodes the document leaves
+        unnamed, which every parse draws anew.
+
+        `data` is the document, a ``str``, or its UTF-8 as ``bytes`` or a
+        ``bytearray``. `format`, `layout` and `indexes` take the names
+        ``serialize_rdf`` takes, but `format` is required: there is no file
+        extension to go by. Build only from documents you trust: a few
+        kilobytes of JSON-LD or RDF/XML made for it can end the process. An
+        IRI must be absolute, or relative to a base the document names itself:
+        any other is a parse error, but in JSON-LD, which leaves its statement
+        out.
+
+        The build runs with the GIL released, within the memory budget
+        ``serialize_rdf`` has. A document of up to a million quads or so
+        leaves the disk alone, unless its terms outgrow the budget; what does
+        not fit is sorted on disk, in the directory ``VORTEX_RDF_SPILL_DIR``
+        names or else the system's temporary one, and gone when the call
+        returns. The budget does not bound the finished store: under the
+        ``"default"`` and ``"typed-object"`` layouts it holds its terms
+        uncompressed, which reads faster and takes many times the memory of
+        the same store loaded from its file or its ``to_bytes()``.
+
+        An unknown format, layout or index name raises ``ValueError``, as do a
+        budget that is no size or below the build's least and a ``str`` with a
+        lone surrogate, which UTF-8 cannot spell; a document that does not
+        parse ``VortexRdfError``; a failed write of what is sorted on disk
+        ``OSError``."""
+        ...
     def to_bytes(self) -> bytes: ...
     def layout(self) -> str: ...
     def indexes(self) -> List[str]:
@@ -558,9 +991,11 @@ class VortexRdfStore:
 
         `keep` narrows the match inside the store: a dict from position
         (``"s"``, ``"p"``, ``"o"``, ``"g"`` or 0-3) to the codes to keep
-        there, a code set (`U64Column`, a u64 buffer or a list of ints) or a
+        there, a code set (`U64Column`, a u64 buffer or a list of ints), a
         code range (a ``range`` with step 1, or a 2-tuple ``(lo, hi)``, the
-        half-open codes ``lo <= code < hi``; a 2-tuple is never a set).
+        half-open codes ``lo <= code < hi``; a 2-tuple is never a set) or a
+        list of code ranges, in any order, such as `TermDict.filter_ranges`
+        gives.
         `offset` and `limit` window the rows: a window that cuts rows takes
         them in the match's order (a `secondary-by-copy` index's for a pattern
         it serves, else base order, as for a set of subjects kept of such a
@@ -703,6 +1138,56 @@ class VortexRdfStore:
         rows are known to exist. With a `cancel` token the count races it
         (`CancelToken`)."""
         ...
+    def match_code_bounds(
+        self,
+        s: Optional[_Position] = None,
+        p: Optional[_Position] = None,
+        o: Optional[_Position] = None,
+        g: Optional[_Position] = None,
+        *,
+        column: str,
+        keep: Optional[_KeepSpec] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        cancel: Optional[CancelToken] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """The least and the greatest code of `column` (``"s"``, ``"p"``,
+        ``"o"`` or ``"g"``) over the rows matching the pattern, as
+        ``(least, greatest)``, or None for a match with no row. `keep`,
+        `limit` and `offset` narrow the match as for `match_codes`; any other
+        `column` raises ``ValueError``. The read needs the Dictionary layout:
+        a store without term codes raises ``VortexRdfError``, never None.
+        With a `cancel` token the read races it (`CancelToken`): it raises
+        ``Cancelled`` when the token is cancelled before the call, while the
+        call waits for data, or, on file, between blocks of 65,536 matching
+        rows of a pass; on a store in memory the read runs in one step, so a
+        cancel stops it only before it starts."""
+        ...
+    def match_value_counts(
+        self,
+        s: Optional[_Position] = None,
+        p: Optional[_Position] = None,
+        o: Optional[_Position] = None,
+        g: Optional[_Position] = None,
+        *,
+        column: str,
+        keep: Optional[_KeepSpec] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        cancel: Optional[CancelToken] = None,
+    ) -> Tuple[U64Column, U64Column]:
+        """The distinct codes of `column` over the rows matching the pattern,
+        ascending, and the number of rows holding each, as
+        ``(codes, counts)``; two empty columns for a match with no row. The
+        arguments are those of `match_code_bounds`. The read needs the
+        Dictionary layout: a store without term codes raises
+        ``VortexRdfError``. With a `cancel` token the read races it
+        (`CancelToken`): it raises ``Cancelled`` when the token is cancelled
+        before the call, while the call waits for data, or, on file, between
+        blocks of 65,536 matching rows of a pass, or of the codes whose
+        searches cost as much; on a store in memory the read runs in one step,
+        so a cancel stops it only before it starts."""
+        ...
     def view_statistics(
         self,
         s: Optional[_Position] = None,
@@ -777,6 +1262,57 @@ class VortexRdfStore:
         raises ``ValueError``."""
         ...
 
+def fold_by_group(
+    values: _Values,
+    group_ids: _U64s,
+    groups: int,
+    *,
+    validity: Optional[Buffer] = None,
+) -> GroupFold:
+    """Folds `values` by group: each group's count of values and of nulls,
+    the rows of its least and its greatest value, and its sum. `group_ids`
+    holds each row's group, below `groups`, as `U64Column.group_ids` numbers
+    them. The call releases the GIL.
+
+    A row is null where its validity is 0 or its value is NaN; it counts as a
+    null and nowhere else. A `CodeValues` has its own validity, and a
+    `validity` beside one raises ``ValueError``; for a buffer, `validity` is a
+    buffer of one byte a row, 0 at a null, and without one every row holds a
+    value.
+
+    Lengths that differ, a group id not below `groups`, more groups than
+    memory can be reserved for, and a buffer of other items than `values` and
+    `validity` take raise ``ValueError``; an object that is no buffer raises
+    ``TypeError``. A negative `groups`, or one of 2**64 or more, raises
+    ``OverflowError``, as does such an int in a `group_ids` sequence."""
+    ...
+
+def sum_selections(
+    values: _Values,
+    rows: _U64s,
+    offsets: _U64s,
+    *,
+    all_but: bool = False,
+    validity: Optional[Buffer] = None,
+) -> SelectionSums:
+    """The count of values and of nulls and the sum of `values` over row
+    selections, which may overlap. Selection ``i`` lists
+    ``rows[offsets[i]:offsets[i + 1]]``, so ``n`` selections have ``n + 1``
+    offsets, from 0 to ``len(rows)``. It is those rows, in any order, each
+    added as often as it is listed; or, with `all_but`, every row but those,
+    which then strictly ascend within the list (each is above the one before
+    it, so none is listed twice). The call releases the GIL.
+
+    `values`, `validity` and what is null are those of `fold_by_group`.
+    Offsets that do not cut `rows` into lists, a row the values do not have,
+    more selections than memory can be reserved for and, with `all_but`, a
+    list that does not strictly ascend raise ``ValueError``.
+
+    A selection costs its listed rows. With `all_but` that holds for the
+    integers after one pass over the values; a float selection costs the rows
+    it keeps."""
+    ...
+
 def engine_counters() -> Dict[str, int]:
     """The work counters, by name, cumulative since the process started.
 
@@ -799,9 +1335,17 @@ def serialize_rdf(
 
     The options after the two paths are keyword-only. `format` is detected
     from the input file extension when omitted; `layout` defaults to
-    `"dictionary"`, the default shared by the JS bindings and the CLI. An
-    unknown format, layout or index name raises ``ValueError``, a failed read
-    or write ``OSError``, and an input that does not parse
-    ``VortexRdfError``.
+    `"dictionary"`, the default shared by the JS bindings and the CLI.
+
+    The build keeps its memory within a budget of 1 GiB, or of what the
+    environment variable ``VORTEX_RDF_BUILD_MEMORY`` sets (``512M``, say), and
+    sorts on disk what does not fit: beside the output, or in the directory
+    ``VORTEX_RDF_SPILL_DIR`` names. A JSON-LD document that is one object,
+    rather than an array of nodes, comes on top of the budget: the parser
+    holds all of it before it gives the first quad.
+
+    An unknown format, layout or index name raises ``ValueError``, as does a
+    budget that is no size or below the build's least; a failed read or write
+    raises ``OSError``, and an input that does not parse ``VortexRdfError``.
     """
     ...

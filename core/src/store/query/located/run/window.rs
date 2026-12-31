@@ -113,17 +113,9 @@ impl LocatedRun {
         Ok(walk.total().saturating_sub(offset as u64))
     }
 
-    /// The rows of [`window`](Self::window), without its count: the run
-    /// checked from its start only as far as the window's last row. A first
-    /// window, of at most [`FIRST_GAP_BLOCK`] rows from the run's first
-    /// match, is walked before the base's statistics are asked, which on
-    /// file cost more than a first block (70 against 15 µs): a window the
-    /// run's first rows fill reads them row by row and asks nothing (a gap
-    /// run weighing a set of subjects again asked them for its checks
-    /// before: `located/keep/decline.rs`), and
-    /// one they leave short asks them once its walk has read
-    /// [`FIRST_GAP_BLOCK`] rows ([`Walk`]).
-    /// A window taking no row reads none and asks nothing.
+    /// Read through the last requested match, without counting the rest.
+    /// For a small first page, try the first [`FIRST_GAP_BLOCK`] rows
+    /// before consulting statistics. An empty page needs neither.
     pub(in crate::store::query::located) async fn window_ids(
         &mut self,
         offset: usize,
@@ -153,6 +145,21 @@ impl LocatedRun {
             }
         }
         Ok((walk.total(), rows))
+    }
+
+    /// The positions, in the run's table, of the rows the window
+    /// `offset..offset + limit` (`None`: to the last) keeps of a run whose
+    /// every position matches ([`exact`](Self::exact)); of a run with a check
+    /// left, as many as the window can keep at most. None of them is read, and
+    /// the range is empty where the window keeps none.
+    pub(in crate::store::query::located) fn exact_window(
+        &self,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Range<u64> {
+        let start = self.positions.start;
+        let kept = Window::new(offset, limit).cut(self.len());
+        start + kept.start..start + kept.end
     }
 
     /// The rows of the next block of `walk`'s matches that its window keeps,
@@ -190,7 +197,8 @@ impl LocatedRun {
     /// them, or where they are long enough to walk a run at a time, no block
     /// past a run's end ([`walk_end`](Self::walk_end)): in place where the
     /// listing left them in the index holding [`WALKED_IN_PLACE_RUN_ROWS`]
-    /// rows or more on average, else off one list of their rows, which walks
+    /// rows or more on average, a range's slice split into them first in
+    /// memory, else off one list of their rows, which walks
     /// as one block where they come in row-id order. A count over runs too
     /// short to walk, and any walk keeping rows, merges them first.
     pub(in crate::store::query::located) async fn walk_block(
@@ -360,19 +368,24 @@ impl LocatedRun {
     /// ([`RunTable::Listed`]) are long enough for a count that checks rows
     /// to walk them a run at a time, a block each, rather than merge them:
     /// left in the index, [`WALKED_IN_PLACE_RUN_ROWS`] rows or more on
-    /// average, walked there whatever their order; read,
+    /// average, walked there whatever their order, a range's slice in
+    /// memory split into its codes' runs first where its codes hold that
+    /// many ([`ListedRows::split`]); read,
     /// [`WALKED_BITMAP_RUN_ROWS`] rows or more, or [`WALKED_RUN_ROWS`] where
     /// their rows lie too far apart for their merge to set them as a
     /// bitmap's bits ([`bitmap_sorts`]), which costs less a row than
     /// comparing them. Shorter runs left in the index are read into one
     /// list first ([`ListedRows::read`]), which tells whether they come in
-    /// row-id order, so walk as one, and how far apart their rows lie. False
-    /// where it left none so.
+    /// row-id order, so walk as one, and how far apart their rows lie. A
+    /// slice on file, or whose codes hold fewer rows, is merged as any
+    /// other read merges it. Merging file runs avoids reading the same
+    /// column leaves once per run.
     async fn runs_worth_walking(&mut self) -> Result<bool> {
         let RunTable::Listed { rows, .. } = &mut self.table else {
             return Ok(false);
         };
         let len = rows.len();
+        rows.split(WALKED_IN_PLACE_RUN_ROWS);
         if let ListedRows::InPlace { ends, .. } = rows {
             if WALKED_IN_PLACE_RUN_ROWS * ends.len() as u64 <= len {
                 return Ok(true);
@@ -499,30 +512,15 @@ const FIRST_PIECE: u64 = 1 << 6;
 /// Rows of a checked run a window reads per block at most.
 pub(in crate::store::query::located) const GAP_BLOCK: u64 = 1 << 16;
 
-/// Rows a listing's codes' runs hold on average at least for a count that
-/// checks rows to walk them a run at a time, unmerged
-/// ([`runs_worth_walking`](LocatedRun::runs_worth_walking)): each run costs
-/// the walk a block, about what comparing 60 of its rows in their merge
-/// costs (on file 0.2 µs a block against 3.5 ns a row), so shorter runs are
-/// merged first.
+/// Minimum average run length for a count to check each run separately.
+/// Merge shorter runs to avoid setting up a block for each.
 const WALKED_RUN_ROWS: u64 = 64;
 
-/// [`WALKED_RUN_ROWS`] where the runs' rows lie close enough for their
-/// merge to set them as a bitmap's bits ([`bitmap_sorts`]), cheaper a row
-/// than comparing them: on file, 64 runs of 64 such rows took 1.09 times
-/// as long to walk as to merge and read, and 32 of 128 rows 0.84 times.
+/// Use a higher threshold when a bitmap can merge the runs ([`bitmap_sorts`]).
 const WALKED_BITMAP_RUN_ROWS: u64 = 128;
 
-/// Rows a listing's codes' runs left in the index
-/// ([`ListedRows::InPlace`]) hold on average at least for a count that
-/// checks rows to walk them there, a run at a time, whatever their order
-/// ([`runs_worth_walking`](LocatedRun::runs_worth_walking)); shorter ones
-/// are read into one list first, which tells whether they come in row-id
-/// order, so walk as one block. Runs in row-id order of 256 rows took 1.15
-/// times as long to walk a run at a time in memory as to read and walk as
-/// one, with glibc's allocator tuned as the Python bindings tune it; of
-/// 512 rows, 0.96 times; of 1,024, 0.83 times. On default glibc, and on
-/// file from 256 rows, the walk in place was faster.
+/// Minimum average length for counting runs directly in the index.
+/// Read shorter runs into one list to detect consecutive row-id order.
 const WALKED_IN_PLACE_RUN_ROWS: u64 = 512;
 
 // Runs walked in place are long enough to walk however close their rows

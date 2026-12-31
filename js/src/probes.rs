@@ -1,7 +1,8 @@
 //! Read narrowing and probes from JS values: the `keep`, `limit` and
-//! `offset` options of `match`, `getQuads`, `matchCodes`, `countQuads` and
-//! `matchCodeChunks`, the chunk options of `matchCodeChunks` (`columns`,
-//! `batchRows`, `signal`), the options of `matchCodesMany`, and the probe
+//! `offset` options of `match`, `getQuads`, `matchCodes`, `countQuads`,
+//! `matchCodeBounds`, `matchValueCounts` and `matchCodeChunks`, the chunk
+//! options of `matchCodeChunks` (`columns`, `batchRows`, `signal`), the
+//! column of a read of one, the options of `matchCodesMany`, and the probe
 //! list of the `*Many` calls.
 //! Everything is parsed before any evaluation, so a malformed option or
 //! probe throws before the store is read: a value of the wrong type or shape
@@ -9,12 +10,14 @@
 //! option that is `undefined` or `null` is absent, and so is an options
 //! object (the bindings take it as an `Option`, which is `None` for both).
 
-use js_sys::{Array, ArrayBuffer, Float64Array, Object, Reflect};
+use std::ops::Range;
+
+use js_sys::{Array, ArrayBuffer, DataView, Float64Array, Object, Reflect};
 use vortex_rdf_core::{Keep, Probe, QuadColumn, TermCode};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
-use crate::codes::{MAX_JS_CODE, code_from_js, safe_u64};
+use crate::codes::{PAST_JS_CODES, code_from_js, safe_u64};
 use crate::error::{js_range_err, js_type_err};
 use crate::terms::pattern_probe;
 
@@ -22,7 +25,8 @@ use crate::terms::pattern_probe;
 /// `batchRows`.
 pub(crate) const DEFAULT_BATCH_ROWS: usize = 8192;
 
-/// The options of `match`, `getQuads`, `matchCodes` and `countQuads`.
+/// The options of `match`, `getQuads`, `matchCodes`, `countQuads`,
+/// `matchCodeBounds` and `matchValueCounts`.
 const READ_OPTIONS: [&str; 3] = ["keep", "limit", "offset"];
 /// The options of `matchCodeChunks`.
 const CHUNK_OPTIONS: [&str; 6] = ["keep", "limit", "offset", "columns", "batchRows", "signal"];
@@ -32,7 +36,7 @@ const BATCH_OPTIONS: [&str; 1] = ["signal"];
 const PROBE_KEYS: [&str; 7] = ["s", "p", "o", "g", "keep", "limit", "offset"];
 /// The positions a `keep` names.
 const POSITIONS: [&str; 4] = ["s", "p", "o", "g"];
-/// The keys of a keep's code range.
+/// The keys of a code range.
 const RANGE_KEYS: [&str; 2] = ["start", "end"];
 
 /// How a chunked read is cut: the columns each chunk holds, in `(s, p, o, g)`
@@ -62,9 +66,8 @@ impl Signal {
     }
 }
 
-/// The probe of `match`, `getQuads`, `matchCodes` and `countQuads`: the
-/// pattern `probe` narrowed by the `keep`, `limit` and `offset` of
-/// `options`.
+/// The probe of a read that takes [`READ_OPTIONS`]: the pattern `probe`
+/// narrowed by the `keep`, `limit` and `offset` of `options`.
 pub(crate) fn read_probe(probe: Probe, options: Option<&JsValue>) -> Result<Probe, JsValue> {
     let mut options = Fields::read(options, "options", "option", &READ_OPTIONS)?;
     narrowed(probe, &mut options)
@@ -160,7 +163,7 @@ fn narrowed<const N: usize>(mut probe: Probe, fields: &mut Fields<N>) -> Result<
 }
 
 /// The keeps of a `keep` option: an object from position (`s`, `p`, `o`,
-/// `g`) to a code set or range, applied in `(s, p, o, g)` order.
+/// `g`) to a code set, range or ranges, applied in `(s, p, o, g)` order.
 fn parse_keeps(keep: &JsValue) -> Result<Vec<(QuadColumn, Keep)>, JsValue> {
     if !keep.is_object() || Array::is_array(keep) || keep.is_instance_of::<Float64Array>() {
         return Err(js_type_err(
@@ -179,57 +182,106 @@ fn parse_keeps(keep: &JsValue) -> Result<Vec<(QuadColumn, Keep)>, JsValue> {
 
 /// One keep: an array or a `Float64Array` of codes is a code set, whatever
 /// its length; an object `{ start, end }` is the code range, the half-open
-/// codes `start <= code < end`.
+/// codes `start <= code < end`; an array whose first item is an object is
+/// several such ranges, in any order.
 fn parse_keep(spec: &JsValue) -> Result<Keep, JsValue> {
-    if Array::is_array(spec) {
-        let codes = spec
-            .unchecked_ref::<Array>()
-            .iter()
-            .map(|item| keep_code(&item))
-            .collect::<Result<Vec<_>, _>>()?;
+    if let Some(ranges) = keep_ranges(spec)? {
+        return Ok(Keep::ranges(ranges));
+    }
+    if let Some(codes) = code_list(spec, "a keep")? {
         return Ok(Keep::set(codes));
     }
-    if let Some(codes) = spec.dyn_ref::<Float64Array>() {
-        let codes = codes
-            .to_vec()
-            .into_iter()
-            .map(|code| code_from_js(code).map_err(js_range_err))
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok(Keep::set(codes));
-    }
-    if spec.is_object() && !ArrayBuffer::is_view(spec) {
-        let mut ends = Fields::read(Some(spec), "a keep range", "keep range key", &RANGE_KEYS)?;
-        let (Some(start), Some(end)) = (ends.take("start"), ends.take("end")) else {
-            return Err(js_type_err(
-                "a keep range has a start and an end: { start, end }",
-            ));
-        };
-        return Ok(Keep::range(keep_code(&start)?..keep_range_end(&end)?));
+    if let Some(range) = code_range(spec, "a keep")? {
+        return Ok(Keep::range(range));
     }
     Err(js_type_err(
-        "a keep is a code set (an array or a Float64Array of codes) or a code range \
-         ({ start, end }, the half-open codes start <= code < end)",
+        "a keep is a code set (an array or a Float64Array of codes), a code range \
+         ({ start, end }, the half-open codes start <= code < end) or an array of code ranges",
     ))
 }
 
-/// A code of a keep: a number that is an integer from 0 to 2^53 − 1.
-fn keep_code(value: &JsValue) -> Result<TermCode, JsValue> {
+/// The ranges of a keep of several: a non-empty array whose first item is an
+/// object, and then every item must be a range. `None` for any other value.
+fn keep_ranges(spec: &JsValue) -> Result<Option<Vec<Range<TermCode>>>, JsValue> {
+    if !Array::is_array(spec) {
+        return Ok(None);
+    }
+    let items = spec.unchecked_ref::<Array>();
+    if !items.get(0).is_object() {
+        return Ok(None);
+    }
+    let range = |item: JsValue| {
+        code_range(&item, "a keep")?.ok_or_else(|| {
+            js_type_err(format!(
+                "a keep of several code ranges holds ranges only, each {{ start, end }}, got {}",
+                shape_of(&item)
+            ))
+        })
+    };
+    items.iter().map(range).collect::<Result<_, _>>().map(Some)
+}
+
+/// The codes of a list, an array or a `Float64Array`, in its order; `None`
+/// for a value of another shape. `what` is a singular noun phrase with its
+/// article ("a keep", "a value read's"), which names the value in the
+/// `TypeError`s, as in "a keep code is a number"; the `RangeError` of a
+/// number that is no code does not carry it.
+pub(crate) fn code_list(spec: &JsValue, what: &str) -> Result<Option<Vec<TermCode>>, JsValue> {
+    if Array::is_array(spec) {
+        let items = spec.unchecked_ref::<Array>().iter();
+        return items
+            .map(|item| code(&item, what))
+            .collect::<Result<_, _>>()
+            .map(Some);
+    }
+    let Some(codes) = spec.dyn_ref::<Float64Array>() else {
+        return Ok(None);
+    };
+    codes
+        .to_vec()
+        .into_iter()
+        .map(|number| code_from_js(number).map_err(js_range_err))
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+/// The half-open code range of an object `{ start, end }`, as written: it may
+/// be reversed. `None` for a value that is no object, a list or another view
+/// of an `ArrayBuffer`. `what` is a singular noun phrase with its article
+/// ("a keep", "a value read's"), which names the value in the `TypeError`s,
+/// as in "a keep range has a start and an end"; the `RangeError` of a number
+/// that is no code does not carry it.
+pub(crate) fn code_range(spec: &JsValue, what: &str) -> Result<Option<Range<TermCode>>, JsValue> {
+    if !spec.is_object() || Array::is_array(spec) || ArrayBuffer::is_view(spec) {
+        return Ok(None);
+    }
+    let noun = format!("{} range key", what.strip_prefix("a ").unwrap_or(what));
+    let mut ends = Fields::read(Some(spec), &format!("{what} range"), &noun, &RANGE_KEYS)?;
+    let (Some(start), Some(end)) = (ends.take("start"), ends.take("end")) else {
+        return Err(js_type_err(format!(
+            "{what} range has a start and an end: {{ start, end }}"
+        )));
+    };
+    Ok(Some(code(&start, what)?..range_end(&end, what)?))
+}
+
+/// A code of `what`: a number that is an integer from 0 to 2^53 − 1.
+fn code(value: &JsValue, what: &str) -> Result<TermCode, JsValue> {
     let number = value
         .as_f64()
-        .ok_or_else(|| js_type_err(format!("a keep code is a number, got {}", type_of(value))))?;
+        .ok_or_else(|| js_type_err(format!("{what} code is a number, got {}", shape_of(value))))?;
     code_from_js(number).map_err(js_range_err)
 }
 
-/// The end of a keep range: a code ([`keep_code`]), or 2^53, one past the
+/// The end of a range of `what`: a code ([`code`]), or 2^53, one past the
 /// last code a JS number holds and exactly a JS number itself, so a range can
 /// hold `VortexRdfStore.ABSENT` as a set does (`{ start: ABSENT, end: ABSENT
 /// + 1 }`).
-fn keep_range_end(value: &JsValue) -> Result<TermCode, JsValue> {
-    const PAST_JS_CODES: TermCode = MAX_JS_CODE + 1;
+fn range_end(value: &JsValue, what: &str) -> Result<TermCode, JsValue> {
     if value.as_f64() == Some(PAST_JS_CODES as f64) {
         return Ok(PAST_JS_CODES);
     }
-    keep_code(value)
+    code(value, what)
 }
 
 /// A row count option (`limit`, `offset`, `batchRows`): an integer from
@@ -238,7 +290,7 @@ fn keep_range_end(value: &JsValue) -> Result<TermCode, JsValue> {
 fn row_count(value: &JsValue, name: &str, least: u64) -> Result<usize, JsValue> {
     let number = value
         .as_f64()
-        .ok_or_else(|| js_type_err(format!("{name} is a number, got {}", type_of(value))))?;
+        .ok_or_else(|| js_type_err(format!("{name} is a number, got {}", shape_of(value))))?;
     let Some(count) = safe_u64(number).filter(|&count| count >= least) else {
         return Err(js_range_err(format!(
             "{name} must be an integer from {least} to 2^53 - 1, got {number}"
@@ -264,23 +316,27 @@ fn chunk_columns(names: &JsValue) -> Result<Vec<QuadColumn>, JsValue> {
     }
     let mut wanted = [false; 4];
     for name in names.iter() {
-        let Some(name) = name.as_string() else {
-            return Err(js_type_err(format!(
-                "a column name is a string, got {}",
-                type_of(&name)
-            )));
-        };
-        let column = QuadColumn::from_name(&name).ok_or_else(|| {
-            js_type_err(format!(
-                "unknown column {name:?}: expected 's', 'p', 'o' or 'g'"
-            ))
-        })?;
-        wanted[column.index()] = true;
+        wanted[quad_column(&name)?.index()] = true;
     }
     Ok(QuadColumn::ALL
         .into_iter()
         .filter(|column| wanted[column.index()])
         .collect())
+}
+
+/// The column `name` names: `'s'`, `'p'`, `'o'` or `'g'`.
+pub(crate) fn quad_column(name: &JsValue) -> Result<QuadColumn, JsValue> {
+    let Some(name) = name.as_string() else {
+        return Err(js_type_err(format!(
+            "a column name is a string, got {}",
+            shape_of(name)
+        )));
+    };
+    QuadColumn::from_name(&name).ok_or_else(|| {
+        js_type_err(format!(
+            "unknown column {name:?}: expected 's', 'p', 'o' or 'g'"
+        ))
+    })
 }
 
 /// The `signal` option: an `AbortSignal` (an object whose `aborted` is a
@@ -308,11 +364,36 @@ fn type_of(value: &JsValue) -> String {
     value.js_typeof().as_string().unwrap_or_default()
 }
 
+/// What `value` is, for an error message: its `typeof`, or `null`, an array
+/// or the kind of `ArrayBuffer` view where that would say `object`.
+pub(crate) fn shape_of(value: &JsValue) -> String {
+    if value.is_null() {
+        "null".to_owned()
+    } else if Array::is_array(value) {
+        "an array".to_owned()
+    } else if value.is_instance_of::<DataView>() {
+        "a DataView".to_owned()
+    } else if ArrayBuffer::is_view(value) {
+        "a typed array".to_owned()
+    } else {
+        type_of(value)
+    }
+}
+
+/// The string `value` holds, uncoerced: a `TypeError` for a value that is
+/// none, naming it by `what`, a singular noun phrase with its article ("a
+/// value column").
+pub(crate) fn string_arg(value: &JsValue, what: &str) -> Result<String, JsValue> {
+    value
+        .as_string()
+        .ok_or_else(|| js_type_err(format!("{what} is a string, got {}", shape_of(value))))
+}
+
 /// The values of an object's own enumerable keys, read in one pass: options,
-/// a probe or a keep. Each key must be one of the keys the object takes; a
-/// value that is `undefined` or `null` is absent, as is every value when
-/// there is no object.
-struct Fields<const N: usize> {
+/// a probe, a keep, a code range or a predicate. Each key must be one of the
+/// keys the object takes; a value that is `undefined` or `null` is absent, as
+/// is every value when there is no object.
+pub(crate) struct Fields<const N: usize> {
     keys: &'static [&'static str; N],
     values: [Option<JsValue>; N],
 }
@@ -320,7 +401,7 @@ struct Fields<const N: usize> {
 impl<const N: usize> Fields<N> {
     /// The fields of `value`, refusing a non-object and a key outside `keys`
     /// (`what` names the object and `noun` a key in the messages).
-    fn read(
+    pub(crate) fn read(
         value: Option<&JsValue>,
         what: &str,
         noun: &str,
@@ -349,14 +430,14 @@ impl<const N: usize> Fields<N> {
     }
 
     /// The value at `key`, taken out; `None` when it is absent.
-    fn take(&mut self, key: &str) -> Option<JsValue> {
+    pub(crate) fn take(&mut self, key: &str) -> Option<JsValue> {
         let slot = self.keys.iter().position(|known| *known == key)?;
         self.values[slot].take()
     }
 }
 
 /// `keys` as prose: `a`, `a or b`, `a, b or c`.
-fn one_of(keys: &[&str]) -> String {
+pub(crate) fn one_of(keys: &[&str]) -> String {
     match keys {
         [] => String::new(),
         [only] => (*only).to_owned(),

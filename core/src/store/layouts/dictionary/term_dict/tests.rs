@@ -2,6 +2,8 @@ use super::*;
 use crate::observe::{Event, Recorder};
 use vortex_array::arrays::VarBinViewArray;
 
+mod by_key;
+
 /// A batch lookup answers as the lookups one at a time, duplicates,
 /// absent terms and a non-canonical spelling included, and decodes every
 /// probe of its exact lookups into one scratch buffer. The galloping
@@ -80,15 +82,27 @@ fn a_batch_lookup_answers_as_single_ones_through_one_scratch() {
             .is_err()
     );
 
+    // Galloped or bisected, the bound is the bisection's, and a bound `d`
+    // positions in takes a gallop about `2 log2(d)` probes.
     let values: Vec<usize> = (0..100).map(|i| i * 3).collect();
     for start in 0..values.len() {
         for needle in 0..310 {
             let want = lower_bound_by(start..values.len(), |i| values[i] < needle);
-            assert_eq!(
-                gallop_lower_bound_by(start..values.len(), |i| values[i] < needle),
-                want,
-                "from {start} for {needle}"
-            );
+            for gallop in [true, false] {
+                let mut probes = 0;
+                let bound = lower_bound_from(start..values.len(), gallop, |i| {
+                    probes += 1;
+                    values[i] < needle
+                });
+                assert_eq!(bound, want, "from {start} for {needle}, {gallop}");
+                let positions = if gallop {
+                    want - start + 2
+                } else {
+                    values.len() - start + 1
+                };
+                let most = positions.ilog2() as usize * if gallop { 2 } else { 1 } + 1;
+                assert!(probes <= most, "{probes} probes from {start} for {needle}");
+            }
         }
     }
 }
@@ -118,7 +132,7 @@ fn a_lookup_finds_its_window_by_the_bounds_first() {
         } else {
             assert!(read <= inner_bisection, "encode {i}: {read}");
         }
-        assert_eq!(dict.lower_bound(term.as_bytes()), i as TermCode);
+        assert_eq!(dict.lower_bound(term), i as TermCode);
         let read = decompressed();
         if i % 256 == 0 {
             assert_eq!(read, 0, "lower_bound {i}, a window's first");
@@ -134,7 +148,7 @@ fn a_lookup_finds_its_window_by_the_bounds_first() {
         ("<http://example.org/zzz>", 4096),
     ] {
         assert_eq!(dict.encode_exact(absent), None, "{absent}");
-        assert_eq!(dict.lower_bound(absent.as_bytes()), lower_bound, "{absent}");
+        assert_eq!(dict.lower_bound(absent), lower_bound, "{absent}");
         assert_eq!(decompressed(), 0, "{absent}");
     }
 }
@@ -163,7 +177,7 @@ fn a_warm_lookup_bisects_one_run_between_samples() {
             let read = decompressed();
             assert!(read <= most, "{pass} encode {i}: {read}");
             let absent = spell(2 * i + 1);
-            assert_eq!(dict.lower_bound(absent.as_bytes()), (i + 1) as TermCode);
+            assert_eq!(dict.lower_bound(&absent), (i + 1) as TermCode);
             let read = decompressed();
             assert!(read <= most, "{pass} lower_bound {absent}: {read}");
         }
@@ -185,7 +199,8 @@ fn a_warm_lookup_bisects_one_run_between_samples() {
 
 /// A single-term read — an encode, a lower bound, a decode — decodes every
 /// probe into one scratch buffer, so it allocates one buffer at most, and
-/// none when the chunks' bounds answer it.
+/// none when the chunks' bounds answer it, as they do a chunk's first and
+/// last term.
 #[test]
 fn a_single_term_read_allocates_one_scratch() {
     let terms: Vec<String> = (0..1024)
@@ -200,8 +215,8 @@ fn a_single_term_read_allocates_one_scratch() {
         let (first, last) = (i % 32 == 0, i % 32 == 31);
         assert_eq!(dict.encode_exact(term), Some(i as TermCode));
         assert_eq!(fresh(), usize::from(!(first || last)), "encode {i}");
-        assert_eq!(dict.lower_bound(term.as_bytes()), i as TermCode);
-        assert_eq!(fresh(), usize::from(!first), "lower_bound {i}");
+        assert_eq!(dict.lower_bound(term), i as TermCode);
+        assert_eq!(fresh(), usize::from(!(first || last)), "lower_bound {i}");
         assert_eq!(dict.decode(i as TermCode).as_deref(), Some(term.as_str()));
         assert_eq!(fresh(), 1, "decode {i}");
     }
@@ -252,7 +267,54 @@ fn a_lookup_over_usual_terms_never_regrows_its_scratch() {
     let rec = Recorder::start();
     for (i, term) in terms.iter().enumerate() {
         assert_eq!(dict.encode_exact(term), Some(i as TermCode));
-        assert_eq!(dict.lower_bound(term.as_bytes()), i as TermCode);
+        assert_eq!(dict.lower_bound(term), i as TermCode);
     }
     assert_eq!(rec.count(&Event::ScratchGrown { fresh: false }), 0);
+}
+
+/// `filter_codes` passes, fails and leaves undecided what `eval` does on
+/// each candidate's spelling, and decompresses no term its part of its
+/// section, a code range or its value decides: only the terms a text
+/// decides, less the IRIs a prefix's code range does.
+#[test]
+fn filter_codes_reads_only_the_terms_their_text_decides() {
+    use crate::store::layouts::dictionary::order::TermKey;
+    use crate::store::layouts::dictionary::predicates::testing::predicates;
+    use crate::store::layouts::dictionary::predicates::{PartVerdict, Verdict};
+    use crate::store::layouts::dictionary::verdicts::tests::{dictionary, every_kind_of_term};
+
+    let (dict, terms) = dictionary(every_kind_of_term());
+    let all: Vec<TermCode> = (0..terms.len() as TermCode).collect();
+    let (mut read, mut spared) = (0, 0);
+    for predicate in predicates() {
+        let mut rec = Recorder::start();
+        let (passed, undecided) = dict.filter_codes(&predicate, &all).unwrap();
+        let decompressed = rec.take_count(&Event::TermDecompressed);
+        let (mut want_passed, mut want_undecided, mut by_text) = (Vec::new(), Vec::new(), 0);
+        for (code, term) in terms.iter().enumerate() {
+            match predicate.eval(term) {
+                Verdict::True => want_passed.push(code as TermCode),
+                Verdict::Unknown => want_undecided.push(code as TermCode),
+                Verdict::False => {}
+            }
+            let key = TermKey::of(term);
+            if predicate.part_verdict(key.class(), key.label(), key.valued()) == PartVerdict::ByText
+            {
+                by_text += 1;
+            }
+        }
+        assert_eq!(passed.as_slice(), &want_passed[..], "{predicate}: passed");
+        assert_eq!(
+            undecided.as_slice(),
+            &want_undecided[..],
+            "{predicate}: undecided"
+        );
+        assert!(
+            decompressed <= by_text,
+            "{predicate}: {decompressed} terms read, {by_text} decided by their text"
+        );
+        read += decompressed;
+        spared += terms.len() - decompressed;
+    }
+    assert!(read > 0 && spared > 5 * read, "{read} read, {spared} not");
 }

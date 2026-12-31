@@ -14,6 +14,7 @@ use super::{
 };
 use crate::error::{Result, VortexRdfError};
 use crate::store::builders::interner::TermInterner;
+use crate::store::builders::spill::make_run_dir;
 
 /// Bytes of a quad record: four `u32` term ids.
 pub(crate) const QUAD_RECORD_BYTES: usize = 16;
@@ -61,7 +62,8 @@ pub(crate) struct QuadSpiller {
 }
 
 impl QuadSpiller {
-    /// Runs of up to `capacity` quads (at least one) under `dir`.
+    /// Runs of up to `capacity` quads (at least one) under `dir`, which the
+    /// first run makes ([`make_run_dir`]).
     pub(crate) fn new(dir: &Path, capacity: usize) -> Self {
         let capacity = capacity.max(1);
         Self {
@@ -130,7 +132,7 @@ impl QuadSpiller {
             self.buf.dedup();
             return;
         }
-        distinct.sort_unstable_by(|&a, &b| terms.cmp_terms(a, b));
+        terms.sort_ids(&mut distinct);
         for (rank, &id) in distinct.iter().enumerate() {
             self.ranks[id as usize] = rank as u32;
         }
@@ -145,6 +147,9 @@ impl QuadSpiller {
     }
 
     fn flush_run(&mut self, terms: &TermInterner) -> Result<()> {
+        if self.run_paths.is_empty() {
+            make_run_dir(&self.dir)?;
+        }
         self.sort_buf(terms);
         let path = self
             .dir

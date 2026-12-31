@@ -5,7 +5,7 @@ import java.nio.ByteBuffer;
 
 /**
  * The native methods of {@code libvortex_rdf_jni}, one JNI function each; the public classes check their
- * arguments and hold the handle. A handle is the address of a native store and is never used after close. A read
+ * arguments and hold the handle. A handle is the address of a native store and is never used after close. A call
  * that takes a {@code token} races the {@link CancelToken} whose handle it is, or none for 0, and throws
  * {@link java.util.concurrent.CancellationException} once that is cancelled.
  * <p>
@@ -18,6 +18,7 @@ import java.nio.ByteBuffer;
 final class Native {
 	static {
 		NativeLibrary.load();
+		bindExceptions();
 	}
 
 	/** Frees the native objects whose Java owner became unreachable unclosed: streams and cancel tokens. */
@@ -26,7 +27,23 @@ final class Native {
 	private Native() {
 	}
 
+	private static native void bindExceptions();
+
+	/**
+	 * Writes the RDF file {@code input} as the store file {@code output}, in the layout and with the secondary indexes of
+	 * these names. The input is of the format named, or of the one its extension names for null.
+	 */
+	static native void serializeRdf(String input, String output, String format, String layout, String[] indexes,
+			long token);
+
 	static native long open(String path, boolean inMemory);
+
+	/**
+	 * Builds a store in memory from the RDF document {@code data}, which is of the format named, in the layout and with
+	 * the secondary indexes of these names. The array is read as the build goes, not copied first. Returns the store's
+	 * handle, as {@link #open} does.
+	 */
+	static native long fromRdf(byte[] data, String format, String layout, String[] indexes, long token);
 
 	static native void close(long handle);
 
@@ -48,7 +65,8 @@ final class Native {
 	/**
 	 * One probe's count. A probe a read takes alone crosses as its four terms, as {@link #countMany} takes them (no
 	 * array when it binds none), its four codes ({@code s}, {@code p}, {@code o}, {@code g}; negative where it binds
-	 * none) and its narrowing ({@link Probe#narrowing}: offset, limit and keeps; no array when it narrows nothing).
+	 * none) and its narrowing ({@link Probe#narrowing}: offset, limit and keeps, each a set of codes, a range or
+	 * several ranges; no array when it narrows nothing).
 	 */
 	static native long count(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
 			long token);
@@ -59,6 +77,18 @@ final class Native {
 	 */
 	static native long[] viewStatistics(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
 			long token);
+
+	/**
+	 * The least and the greatest code of the position numbered {@code position} ({@link Probe.Position#ordinal}) over one
+	 * probe's rows, the probe crossing as {@link #count} takes it: two longs, least first, or none where it keeps no
+	 * row, which {@link CodeBounds#of} reads.
+	 */
+	static native long[] matchCodeBounds(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
+			int position, long token);
+
+	/** {codes, counts}: the distinct codes of a position over one probe's rows, as for {@link #matchCodeBounds}. */
+	static native long[][] matchValueCounts(long handle, String[] terms, long s, long p, long o, long g,
+			long[] narrowing, int position, long token);
 
 	/** The native objects held by handle and not yet freed, in this process: term and code streams. */
 	static native long openHandles();
@@ -130,6 +160,64 @@ final class Native {
 	 * and its asStr; one member is tested bare, several as their conjunction.
 	 */
 	static native Object[] filterCodes(long handle, String[] texts, boolean[] asStr, long[] codes);
+
+	/**
+	 * {passed, undecided}: the code ranges a term predicate passes and those it leaves undecided, over the whole
+	 * dictionary, a long[] each of every range's start then its end. The predicate crosses as {@link #filterCodes} takes
+	 * it.
+	 */
+	static native Object[] filterRanges(long handle, String[] texts, boolean[] asStr);
+
+	/**
+	 * The dictionary's type sections, in code order, which {@link TypeSections#read} reads: {class and label per section
+	 * (String[]), the names of the columns they fill, section after section (String[]), and five longs per section, its
+	 * first code, the end of its valued codes, its end, whether it has long fractions (0 or 1) and its number of columns
+	 * (long[])}.
+	 */
+	static native Object[] sections(long handle);
+
+	/** The index of the section holding a code; -1 for none. */
+	static native int sectionOfCode(long handle, long code);
+
+	/** The index of the section of a class ({@link TermClass#spelling}) with a label; -1 for none. */
+	static native int findSection(long handle, String termClass, String label);
+
+	/** {first, end}: the indexes of a class's sections, the end exclusive; equal for none. */
+	static native long[] sectionsOfClass(long handle, String termClass);
+
+	/**
+	 * {passed, undecided}: the indexes of the sections whose tag a language range matches and of those it leaves
+	 * undecided, a long[] each of every run's start then its end.
+	 */
+	static native Object[] langRange(long handle, String range);
+
+	/**
+	 * The values a column ({@link ValueColumn#spelling}) holds for codes, a row a code in their order, which
+	 * {@link CodeValues#read} reads: {the array of the column's type, two longs a row for a decimal, the low word first;
+	 * which rows hold a value (boolean[]); the decimal column's {precision, scale} (int[]), null for another column}.
+	 */
+	static native Object[] valuesOfCodes(long handle, String column, long[] codes);
+
+	/** {@link #valuesOfCodes} for the codes {@code start} to {@code end}, exclusive, neither negative. */
+	static native Object[] valuesOfRange(long handle, String column, long start, long end);
+
+	/** {ids, firstRows}: the group of each row of key columns, none of them null, and the first row of each group. */
+	static native long[][] groupIds(long[][] columns);
+
+	/**
+	 * The partials of {@code groups} groups, not negative, which {@link GroupFold#read} reads: {counts, nulls, least,
+	 * greatest (long[] each, -1 for no row); the sums, in the array of the values' type, two longs a sum for a decimal,
+	 * the low word first, null for a type with none; which sums are wrapped (boolean[])}. The values cross as the array
+	 * of their type beside its {@link CodeValues.Rows#kind}, a null validity saying that every row holds one.
+	 */
+	static native Object[] foldByGroup(Object values, int kind, boolean[] validity, long[] groupIds, int groups);
+
+	/**
+	 * The partials of row selections, which {@link SelectionSums#read} reads: {counts, nulls, the sums, which of them
+	 * are wrapped}, the values and each column of the answer as in {@link #foldByGroup}.
+	 */
+	static native Object[] sumSelections(Object values, int kind, boolean[] validity, long[] rows, long[] offsets,
+			boolean allBut);
 
 	/**
 	 * Writes the first {@code maxRows} rows one probe keeps, at most, as {@code (s, p, o, g)} codes in native byte order,

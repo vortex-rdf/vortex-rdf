@@ -7,13 +7,14 @@
 //! As in the Python bindings the default graph is spelled `""`, which is also how a pattern selects it. A term
 //! code is the store's own, starting at 0.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_buffer::Buffer;
 use vortex_rdf_core::blocking::{Batch, Token, pull, runtime};
 use vortex_rdf_core::{
-    DictReader, DictSnapshot, KindRanges, Probe, QuadColumn, Result, TermPredicate, VortexRdfError,
-    VortexRdfStore,
+    CodeValues, DictReader, DictSnapshot, FilterRanges, KindRanges, Probe, QuadColumn, Result,
+    TermCode, TermPredicate, TypeSectionMap, ValueColumn, VortexRdfError, VortexRdfStore,
 };
 
 use crate::payload::{Limits, Payload, ROW_BYTES, encode_lookup, write_rows};
@@ -42,6 +43,11 @@ impl Store {
                 VortexRdfStore::from_file(path).await
             }
         })?;
+        Store::new(store)
+    }
+
+    /// `store` as the bindings read it, what they ask of it once taken now.
+    pub(crate) fn new(store: VortexRdfStore) -> Result<Store> {
         let size = runtime().block_on(store.size())? as u64;
         let dict = store.dict_reader();
         let resident = dict.as_ref().and_then(DictReader::snapshot);
@@ -63,7 +69,7 @@ impl Store {
         self.store.layout().to_string()
     }
 
-    /// The secondary indexes the file carries, by name (`"secondary-by-copy"`, `"secondary-by-reference"`).
+    /// The secondary indexes the store carries, by name (`"secondary-by-copy"`, `"secondary-by-reference"`).
     pub fn indexes(&self) -> Vec<String> {
         self.store
             .indexes()
@@ -117,6 +123,34 @@ impl Store {
         })
     }
 
+    /// The least and the greatest code of `column` over a probe's rows, `None` where it keeps none, racing `token`:
+    /// core's [`VortexRdfStore::probe_code_bounds`]. Needs a Dictionary store.
+    pub fn code_bounds(
+        &self,
+        probe: Probe,
+        column: QuadColumn,
+        token: Option<&Token>,
+    ) -> Result<Option<(TermCode, TermCode)>> {
+        let store = Arc::clone(&self.store);
+        pull(runtime(), token, async move {
+            store.probe_code_bounds(&probe, column).await
+        })
+    }
+
+    /// The distinct codes of `column` over a probe's rows, ascending, beside the number of rows holding each, racing
+    /// `token`: core's [`VortexRdfStore::probe_value_counts`]. Needs a Dictionary store.
+    pub fn value_counts(
+        &self,
+        probe: Probe,
+        column: QuadColumn,
+        token: Option<&Token>,
+    ) -> Result<(Buffer<TermCode>, Buffer<u64>)> {
+        let store = Arc::clone(&self.store);
+        pull(runtime(), token, async move {
+            store.probe_value_counts(&probe, column).await
+        })
+    }
+
     /// The rows a probe keeps as a stream, in the match's order (a `secondary-by-copy` index's for a pattern it
     /// serves, else base row order), read in chunks of at most `batch_rows` rows and sent as packed payloads under
     /// `limits` ([`TermStream`]): a Dictionary store's codes spelled through its dictionary, any other store's
@@ -138,9 +172,8 @@ impl Store {
         Ok(TermStream::pulling(chunks, limits, token.cloned()))
     }
 
-    /// The rows of [`term_stream`](Self::term_stream), in its order, read whole now (core's `probe_rows`) and sent
-    /// as packed payloads under `limits`, beside how many there are: one read, which a short match takes faster than
-    /// the chunked one.
+    /// Read all rows in [`term_stream`](Self::term_stream) order. Return
+    /// the packed payloads and the total row count.
     pub fn quads(&self, probe: &Probe, limits: Limits) -> Result<(TermStream, usize)> {
         let rows = runtime().block_on(self.store.probe_rows(probe))?;
         let len = rows.len();
@@ -258,6 +291,38 @@ impl Store {
         match &self.resident {
             Some(dict) => dict.filter_codes(predicate, codes),
             None => runtime().block_on(self.dict()?.filter_codes(predicate, codes)),
+        }
+    }
+
+    /// The type sections of the dictionary, in code order, and the lookups over them, held in memory under either
+    /// residency.
+    pub fn sections(&self) -> Result<&TypeSectionMap> {
+        Ok(self.dict()?.sections())
+    }
+
+    /// `predicate` over every code of the dictionary ([`DictSnapshot::filter_ranges`]): the code ranges it passes and
+    /// those it leaves undecided, each ascending; a code in neither fails it.
+    pub fn filter_ranges(&self, predicate: &TermPredicate) -> Result<FilterRanges> {
+        match &self.resident {
+            Some(dict) => dict.filter_ranges(predicate),
+            None => runtime().block_on(self.dict()?.filter_ranges(predicate)),
+        }
+    }
+
+    /// The values `column` holds for `codes`, a row a code in their order, in any order and with repeats
+    /// ([`DictSnapshot::values_of_codes`]): null where the code has no value in the column.
+    pub fn values_of_codes(&self, column: ValueColumn, codes: &[u64]) -> Result<CodeValues> {
+        match &self.resident {
+            Some(dict) => dict.values_of_codes(column, codes),
+            None => runtime().block_on(self.dict()?.values_of_codes(column, codes)),
+        }
+    }
+
+    /// [`values_of_codes`](Self::values_of_codes) over every code of a range, ascending.
+    pub fn values_of_range(&self, column: ValueColumn, codes: Range<u64>) -> Result<CodeValues> {
+        match &self.resident {
+            Some(dict) => dict.values_of_range(column, codes),
+            None => runtime().block_on(self.dict()?.values_of_range(column, codes)),
         }
     }
 

@@ -756,10 +756,10 @@
     </div>
     <p class="group-desc">
       <strong>Build</strong> is each library's idiomatic path from a shared N-Quads file
-      to a queryable store: <code>vortex-rdf-cli serialize</code> for Vortex, whose Java bindings
-      only read; HDT generation, then its index, for the two HDT libraries (hdt-java from the triples
-      projection, since its HDT has no graphs); Jena's TDB2 bulk loader, or a parse into its in-memory
-      dataset; an RDF4J connection's <code>add</code> in one transaction. <strong>Open</strong> is what
+      to a queryable store: <code>serializeRdf</code> for Vortex; HDT generation, then its index, for
+      the two HDT libraries (hdt-java from the triples projection, since its HDT has no graphs); Jena's
+      TDB2 bulk loader, or a parse into its in-memory dataset; an RDF4J connection's <code>add</code> in
+      one transaction. <strong>Open</strong> is what
       a fresh process pays to query an already-built artifact. Jena's in-memory dataset and RDF4J's
       MemoryStore hold their store in memory and have no artifact to open, so those cells read
       <span class="mono">unsupported</span>.

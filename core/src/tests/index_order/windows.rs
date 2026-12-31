@@ -205,8 +205,9 @@ async fn unlocated_runs_read_once_then_narrow() {
     let graphed = graphed_quads(5_000);
     let p2 = iri("p2");
     let default = GraphName::DefaultGraph;
-    // Each view beside the unindexed twin's match, sorted (p, o, s, g), and
-    // whether its narrowings are located ranges.
+    // Each view beside the unindexed twin's match, sorted (p, o, s, g) as
+    // its layout's index sorts, by spelling or by code, and whether its
+    // narrowings are located ranges.
     let mut views = Vec::new();
     let mut dirs = Vec::new();
     let twin = built_store(quads.clone(), LayoutStrategy::Default, vec![]).await;
@@ -241,7 +242,7 @@ async fn unlocated_runs_read_once_then_narrow() {
     views.push((
         "Dictionary ?p2?g".into(),
         matched_view(&store, None, Some(&p2), None, Some(&default)).await,
-        posg_quads(
+        posg_coded_quads(
             &matched_view(&twin, None, Some(&p2), None, Some(&default))
                 .await
                 .quads_vec()

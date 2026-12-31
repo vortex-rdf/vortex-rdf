@@ -111,6 +111,14 @@ no-index | s??? o-set of 3 offers; indexed probes and file views: listed | memor
 no-index | s??? o-set of 3 offers; indexed probes and file views: listed | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints pass, FileSearch lookup | known difference: paths
 no-index | s??? o-set of 2,100 offers; listing costs more | memory | probes: Listing pass, RunLength pass; probe match, views: MemorySearch pass | known difference: paths
 no-index | s??? o-set of 2,100 offers; listing costs more | file | probes: Listing pass, RunLength pass; probe match, views: FilePoints pass, FileSearch pass | known difference: paths
+no-index | ?p?? o-ranges of 3 features each, 193 end to end; copy probes: declined, their searches cost less | memory | all: nothing
+no-index | ?p?? o-ranges of 3 features each, 193 end to end; copy probes: declined, their searches cost less | file | all: FilePoints pass
+no-index | ?p?? o-ranges of 3 features each, 8 end to end; copy probes: tested on their span | memory | all: nothing
+no-index | ?p?? o-ranges of 3 features each, 8 end to end; copy probes: tested on their span | file | all: FilePoints pass
+no-index | ?p?? s-ranges of 5 products each; reference probes: declined; copy: tested, or passed | memory | all: MemorySearch lookup
+no-index | ?p?? s-ranges of 5 products each; reference probes: declined; copy: tested, or passed | file | all: FileLocate lookup
+no-index | s??? o-ranges of 3 offers each; indexed probes and file views: listed, a slice each | memory | probes: Listing lookup, RunLength pass; probe match, views: MemorySearch lookup | known difference: paths
+no-index | s??? o-ranges of 3 offers each; indexed probes and file views: listed, a slice each | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints pass, FileSearch lookup | known difference: paths
 copy | ?p?? o-set of 3 | memory | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?p?? o-set of 3 | file | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?p?? o-range of 40 features at a gap of 7,999 rows; reference: its run declines it | memory | all: nothing
@@ -179,6 +187,14 @@ copy | s??? o-set of 3 offers; indexed probes and file views: listed | memory | 
 copy | s??? o-set of 3 offers; indexed probes and file views: listed | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints pass, ViewListing lookup | known difference: paths
 copy | s??? o-set of 2,100 offers; listing costs more | memory | probes: Listing pass, RunLength pass; probe match, views: MemorySearch pass, ViewListing pass | known difference: paths
 copy | s??? o-set of 2,100 offers; listing costs more | file | probes: Listing pass, RunLength pass; probe match, views: FilePoints pass, FileSearch pass, ViewListing pass | known difference: paths
+copy | ?p?? o-ranges of 3 features each, 193 end to end; copy probes: declined, their searches cost less | memory | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
+copy | ?p?? o-ranges of 3 features each, 193 end to end; copy probes: declined, their searches cost less | file | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
+copy | ?p?? o-ranges of 3 features each, 8 end to end; copy probes: tested on their span | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch lookup | known difference: paths
+copy | ?p?? o-ranges of 3 features each, 8 end to end; copy probes: tested on their span | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch lookup | known difference: paths
+copy | ?p?? s-ranges of 5 products each; reference probes: declined; copy: tested, or passed | memory | probes: RunLength pass; probe match, views: nothing | known difference: paths
+copy | ?p?? s-ranges of 5 products each; reference probes: declined; copy: tested, or passed | file | probes: RunLength pass; probe match, views: nothing | known difference: paths
+copy | s??? o-ranges of 3 offers each; indexed probes and file views: listed, a slice each | memory | probes: Listing lookup, RunLength pass; probe match, views: MemorySearch lookup | known difference: paths
+copy | s??? o-ranges of 3 offers each; indexed probes and file views: listed, a slice each | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints pass, ViewListing lookup | known difference: paths
 reference | ?p?? o-set of 3 | memory | all: Listing lookup, RunLength pass
 reference | ?p?? o-set of 3 | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints pass, Listing lookup, RunLength pass | known difference: paths
 reference | ?p?? o-range of 40 features at a gap of 7,999 rows; reference: its run declines it | memory | all: RunLength lookup
@@ -247,4 +263,12 @@ reference | s??? o-set of 3 offers; indexed probes and file views: listed | memo
 reference | s??? o-set of 3 offers; indexed probes and file views: listed | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints pass, ViewListing lookup | known difference: paths
 reference | s??? o-set of 2,100 offers; listing costs more | memory | probes: Listing pass, RunLength pass; probe match, views: MemorySearch pass, ViewListing pass | known difference: paths
 reference | s??? o-set of 2,100 offers; listing costs more | file | probes: Listing pass, RunLength pass; probe match, views: FilePoints pass, FileSearch pass, ViewListing pass | known difference: paths
+reference | ?p?? o-ranges of 3 features each, 193 end to end; copy probes: declined, their searches cost less | memory | all: Listing lookup, RunLength pass
+reference | ?p?? o-ranges of 3 features each, 193 end to end; copy probes: declined, their searches cost less | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints pass, Listing lookup, RunLength pass | known difference: paths
+reference | ?p?? o-ranges of 3 features each, 8 end to end; copy probes: tested on their span | memory | all: Listing lookup, RunLength pass
+reference | ?p?? o-ranges of 3 features each, 8 end to end; copy probes: tested on their span | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints pass, Listing lookup, RunLength pass | known difference: paths
+reference | ?p?? s-ranges of 5 products each; reference probes: declined; copy: tested, or passed | memory | probes: MemorySearch lookup, RunDecline lookup, RunLength pass; probe match, views: MemorySearch lookup | known difference: paths
+reference | ?p?? s-ranges of 5 products each; reference probes: declined; copy: tested, or passed | file | probes: FileLocate lookup, RunDecline lookup, RunLength pass; probe match, views: FileLocate lookup | known difference: paths
+reference | s??? o-ranges of 3 offers each; indexed probes and file views: listed, a slice each | memory | probes: Listing lookup, RunLength pass; probe match, views: MemorySearch lookup | known difference: paths
+reference | s??? o-ranges of 3 offers each; indexed probes and file views: listed, a slice each | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints pass, ViewListing lookup | known difference: paths
 ";

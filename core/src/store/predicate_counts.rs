@@ -150,7 +150,9 @@ impl PredicateStats {
             required: false,
             sorted: true,
             bracketed_iris: false,
+            sections: None,
             dtype,
+            rules: Default::default(),
         };
         Ok(NativeComponentWrite::new(descriptor, source, strategy)?)
     }

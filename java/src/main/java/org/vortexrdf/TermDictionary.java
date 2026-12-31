@@ -6,10 +6,12 @@ import java.util.Locale;
 import java.util.Objects;
 
 /**
- * The terms of a store of the {@code dictionary} layout, by code: the translation between a term's N-Triples
- * spelling and the integer the store's columns hold, and SPARQL conditions on terms tested over their codes
- * ({@link #filterCodes}). Obtained from {@link VortexRdfStore#dictionary()}; it lives as long as the store and fails
- * with {@link IllegalStateException} after it is closed. A file store reads terms from the mapped file on demand.
+ * The terms of a store of the {@code dictionary} layout, by code: the translation between a term's N-Triples spelling
+ * and the integer the store's columns hold, SPARQL conditions on terms tested over their codes ({@link #filterCodes},
+ * {@link #filterRanges}), which rank them by type ({@link #sections}), and the values of literals
+ * ({@link #valuesOfCodes}, {@link #valuesOfRange}). Obtained from {@link VortexRdfStore#dictionary()}; it lives as long
+ * as the store and fails with {@link IllegalStateException} after it is closed. A file store reads terms and values
+ * from the mapped file on demand.
  */
 public final class TermDictionary {
 	/**
@@ -139,22 +141,33 @@ public final class TermDictionary {
 	/** {@code predicates} over {@code candidates} in one native call: one member bare, several as their conjunction. */
 	private Filtered filter(List<TermPredicate> predicates, long[] candidates) {
 		Objects.requireNonNull(candidates, "candidates");
-		TermPredicate[] members = predicates.toArray(new TermPredicate[0]);
-		String[] texts = new String[4 * members.length];
-		boolean[] asStr = new boolean[members.length];
-		for (int i = 0; i < members.length; i++) {
-			TermPredicate member = Objects.requireNonNull(members[i], "predicates holds a null");
-			if (!hasUtf8(member.arg())) {
-				throw new IllegalArgumentException("the argument of " + member.kind() + " has an unpaired surrogate");
-			}
-			texts[4 * i] = member.kind();
-			texts[4 * i + 1] = member.arg();
-			texts[4 * i + 2] = member.flags();
-			texts[4 * i + 3] = member.caseMap() == null ? null : member.caseMap().name().toLowerCase(Locale.ROOT);
-			asStr[i] = member.asStr();
-		}
-		Object[] answer = store.call(h -> Native.filterCodes(h, texts, asStr, candidates));
+		Members members = Members.of(predicates);
+		Object[] answer = store.call(h -> Native.filterCodes(h, members.texts(), members.asStr(), candidates));
 		return new Filtered((long[]) answer[0], (long[]) answer[1]);
+	}
+
+	/**
+	 * The members of a predicate as they cross: each its four strings (kind, argument, flags and case, {@code null} for
+	 * none) and its {@code asStr}.
+	 */
+	private record Members(String[] texts, boolean[] asStr) {
+		static Members of(List<TermPredicate> predicates) {
+			TermPredicate[] members = predicates.toArray(new TermPredicate[0]);
+			String[] texts = new String[4 * members.length];
+			boolean[] asStr = new boolean[members.length];
+			for (int i = 0; i < members.length; i++) {
+				TermPredicate member = Objects.requireNonNull(members[i], "predicates holds a null");
+				if (!hasUtf8(member.arg())) {
+					throw new IllegalArgumentException("the argument of " + member.kind() + " has an unpaired surrogate");
+				}
+				texts[4 * i] = member.kind();
+				texts[4 * i + 1] = member.arg();
+				texts[4 * i + 2] = member.flags();
+				texts[4 * i + 3] = member.caseMap() == null ? null : member.caseMap().name().toLowerCase(Locale.ROOT);
+				asStr[i] = member.asStr();
+			}
+			return new Members(texts, asStr);
+		}
 	}
 
 	/**
@@ -180,6 +193,117 @@ public final class TermDictionary {
 		public long[] undecided() {
 			return undecided;
 		}
+	}
+
+	/**
+	 * {@return the code ranges a term predicate passes and those it leaves undecided, over the whole dictionary} A code
+	 * in neither fails. The order of the codes decides them, by type and then by value, with no candidate listed: a
+	 * comparison of numbers passes a range of each numeric datatype it reaches, one of dates a range of dates. An engine
+	 * keeps the passed ranges as they are ({@link Probe#keepRanges}). An undecided code is one whose term or value has to
+	 * be read, or that an engine must judge: an engine tests those its rows hold with {@link #filterCodes}, and the ones
+	 * that call leaves undecided itself. One native call.
+	 *
+	 * @param predicate the predicate, as {@link #filterCodes} takes it
+	 */
+	public FilteredRanges filterRanges(TermPredicate predicate) {
+		Objects.requireNonNull(predicate, "predicate");
+		return filterRanges(List.of(predicate));
+	}
+
+	/**
+	 * {@return the code ranges a conjunction of term predicates passes and those it leaves undecided, over the whole
+	 * dictionary} As {@link #filterRanges} answers one predicate, the members combined as {@link #filterCodesAll}
+	 * combines them. One native call.
+	 *
+	 * @param predicates the members, at least one, else {@link IllegalArgumentException}; none null, each as
+	 *     {@link #filterCodes} takes it
+	 */
+	public FilteredRanges filterRangesAll(List<TermPredicate> predicates) {
+		Objects.requireNonNull(predicates, "predicates");
+		return filterRanges(predicates);
+	}
+
+	/** {@code predicates} over every code in one native call: one member bare, several as their conjunction. */
+	private FilteredRanges filterRanges(List<TermPredicate> predicates) {
+		Members members = Members.of(predicates);
+		Object[] answer = store.call(h -> Native.filterRanges(h, members.texts(), members.asStr()));
+		return new FilteredRanges(CodeRange.listOf((long[]) answer[0]), CodeRange.listOf((long[]) answer[1]));
+	}
+
+	/**
+	 * The answer of {@link #filterRanges} and {@link #filterRangesAll}: the code ranges the predicate passes and those it
+	 * leaves undecided, each list ascending, its ranges apart, and unmodifiable. A code in neither fails.
+	 */
+	public static final class FilteredRanges {
+		private final List<CodeRange> passed;
+		private final List<CodeRange> undecided;
+
+		private FilteredRanges(List<CodeRange> passed, List<CodeRange> undecided) {
+			this.passed = passed;
+			this.undecided = undecided;
+		}
+
+		/** {@return the ranges whose every code the predicate passes, ascending: what {@link Probe#keepRanges} takes} */
+		public List<CodeRange> passed() {
+			return passed;
+		}
+
+		/** {@return the ranges whose codes the predicate leaves undecided, ascending: the caller tests those it holds} */
+		public List<CodeRange> undecided() {
+			return undecided;
+		}
+	}
+
+	/**
+	 * {@return the dictionary's type sections} Codes rank the terms by type, so each term class, language tag and
+	 * datatype is a range of codes. The sections are copied out in one native call; the lookups of the answer call the
+	 * store.
+	 */
+	public TypeSections sections() {
+		return new TypeSections(store, TypeSections.read(store.call(Native::sections)));
+	}
+
+	/**
+	 * {@return the values a column holds for a list of codes, a row a code in the list's order} The codes may come in any
+	 * order and repeat. A row is null where its code has no value in the column: a code in a section's tail, a code in a
+	 * section of another column or of none, and every code for a column the dictionary does not hold. No term is decoded.
+	 * Equal values keep separate codes (the integers {@code "10"} and {@code "010"}, one instant in two timezones), so a
+	 * read by code is exact per term. One native call. An array holds the rows, so a {@link ValueColumn#DECIMAL} read,
+	 * whose array holds two {@code long}s a row, has at most 1073741819 rows; a longer list is read in parts.
+	 *
+	 * @param column the column to read: the one {@link TypeSection#column} names for a section, or
+	 *     {@link ValueColumn#TZ_OFFSET}
+	 * @param codes the codes to read
+	 * @throws IllegalArgumentException if a code is negative or outside the dictionary, or if the read has more rows than
+	 *     an array holds, which is refused before anything is read
+	 */
+	public CodeValues valuesOfCodes(ValueColumn column, long[] codes) {
+		Objects.requireNonNull(column, "column");
+		Objects.requireNonNull(codes, "codes");
+		CodeValues.checkRows(column, codes.length);
+		return CodeValues.read(column, store.call(h -> Native.valuesOfCodes(h, column.spelling(), codes)));
+	}
+
+	/**
+	 * {@return the values a column holds for a range of codes, a row for every code, ascending} The rows are those
+	 * {@link #valuesOfCodes} answers for the range's codes, null rows included. Inside a section's
+	 * {@link TypeSection#valued} range every row of the section's column is set and none descends, so a caller can search
+	 * it, but in a section of dates with a timezone: their days may descend, and what ascends is the first moment,
+	 * {@code date * 1440 - tz_offset} in minutes. One native call. An array holds the rows, so a read has at most
+	 * 2147483639 of them, or 1073741819 of {@link ValueColumn#DECIMAL}, whose array holds two {@code long}s a row; a
+	 * longer range is read in parts.
+	 *
+	 * @param column the column to read, as {@link #valuesOfCodes} takes it
+	 * @param codes the codes to read; an empty range inside the dictionary, or at its end, has no row
+	 * @throws IllegalArgumentException if the range ends before it starts or reaches outside the dictionary, or if it has
+	 *     more codes than an array holds rows, which is refused before anything is read
+	 */
+	public CodeValues valuesOfRange(ValueColumn column, CodeRange codes) {
+		Objects.requireNonNull(column, "column");
+		Objects.requireNonNull(codes, "codes");
+		CodeValues.checkRows(column, codes.end() - codes.start());
+		return CodeValues.read(column,
+				store.call(h -> Native.valuesOfRange(h, column.spelling(), codes.start(), codes.end())));
 	}
 
 	/** {@return the code ranges of the term kinds} Terms of a kind are contiguous, so a code's kind is a range check. */
@@ -226,7 +350,7 @@ public final class TermDictionary {
 		}
 	}
 
-	/** The codes {@code start} (inclusive) to {@code end} (exclusive). */
+	/** The codes {@code start} (inclusive) to {@code end} (exclusive). A value: two of the same ends are equal. */
 	public static final class CodeRange {
 		private final long start;
 		private final long end;
@@ -234,6 +358,33 @@ public final class TermDictionary {
 		private CodeRange(long start, long end) {
 			this.start = start;
 			this.end = end;
+		}
+
+		/**
+		 * {@return the range of the codes {@code start} (inclusive) to {@code end} (exclusive)} One whose end is not past
+		 * its start holds no code.
+		 *
+		 * @param start the first code, not negative
+		 * @param end one past the last code, not negative
+		 * @throws IllegalArgumentException if {@code start} or {@code end} is negative
+		 */
+		public static CodeRange of(long start, long end) {
+			if (start < 0 || end < 0) {
+				throw new IllegalArgumentException("a range's codes must not be negative: " + start + ", " + end);
+			}
+			return new CodeRange(start, end);
+		}
+
+		/** {@return the ranges of {@code ends}, each its start then its end, in their order; unmodifiable} */
+		static List<CodeRange> listOf(long[] ends) {
+			if (ends.length % 2 != 0) {
+				throw new VortexException("ranges of " + ends.length + " ends, not a start and an end each");
+			}
+			CodeRange[] ranges = new CodeRange[ends.length / 2];
+			for (int i = 0; i < ranges.length; i++) {
+				ranges[i] = new CodeRange(ends[2 * i], ends[2 * i + 1]);
+			}
+			return List.of(ranges);
 		}
 
 		/** {@return the first code} */
@@ -253,6 +404,23 @@ public final class TermDictionary {
 		 */
 		public boolean contains(long code) {
 			return start <= code && code < end;
+		}
+
+		/** {@return whether {@code other} is a range of the same start and end} */
+		@Override
+		public boolean equals(Object other) {
+			return other instanceof CodeRange range && start == range.start && end == range.end;
+		}
+
+		@Override
+		public int hashCode() {
+			return 31 * Long.hashCode(start) + Long.hashCode(end);
+		}
+
+		/** {@return the range as {@code [start, end)}} */
+		@Override
+		public String toString() {
+			return "[" + start + ", " + end + ")";
 		}
 	}
 }

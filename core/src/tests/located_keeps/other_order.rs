@@ -227,6 +227,73 @@ async fn a_subject_runs_wide_object_range_lists_its_slice() {
     }
 }
 
+/// A subject's run lists several ranges of objects as a slice each, two
+/// searches a slice: of two ranges of 100 nodes, the slices list every
+/// hub's 1,600 rows, which cost 256 + 3,200 rows of the test, under the
+/// run's 6,001. The listing is weighed as of four searches, before the
+/// first and after each slice. The rows outside the subject are dropped as
+/// read: 400 kept, in base order, none tested.
+#[tokio::test]
+async fn a_subject_run_lists_several_object_ranges_a_slice_each() {
+    use crate::store::query::planner::Question;
+
+    if !locate_enabled() {
+        return;
+    }
+    for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
+        let (_dir, stores) = hub_stores(index).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let pattern = CodePattern::new(Some(code(store, "hub1").await), None, None, None);
+            let keeps = [(QuadColumn::O, two_node_ranges(store).await)];
+            let probe = kept(pattern, &keeps);
+            let want = brute(store, pattern, &keeps).await;
+            assert_eq!(want.len(), 400, "{what}: the keep admits");
+            let rec = Recorder::start();
+            assert_eq!(
+                store.count_probe(&probe).await.unwrap(),
+                400,
+                "{what}: count"
+            );
+            assert_eq!(
+                rec.count(&Event::LocatedKeepListed(1_600)),
+                1,
+                "{what}: listed"
+            );
+            assert_eq!(listed_and_tested(&rec), (1, 0), "{what}: listed, tested");
+            let asked = rec.picked(|event| match event {
+                Event::Planned {
+                    question:
+                        Question::Listing {
+                            codes, searched, ..
+                        },
+                    ..
+                } => Some((*codes, *searched)),
+                _ => None,
+            });
+            assert_eq!(asked, [(4, 0), (4, 2), (4, 4)], "{what}: the question");
+            let searched = rec.count_where(|e| matches!(e, Event::ReferenceSearched { .. }));
+            match index {
+                IndexType::SecondaryByCopy => assert_eq!(searched, 0, "{what}: searched"),
+                _ => assert_eq!(
+                    rec.count(&Event::ReferenceSearched { slot: 2 }),
+                    4,
+                    "{what}: searched"
+                ),
+            }
+            let rec = Recorder::start();
+            assert_eq!(probe_rows(store, &probe).await, want, "{what}: rows");
+            assert_eq!(listed_and_tested(&rec).1, 0, "{what}: the rows test");
+            let windowed = probe.clone().window(150, Some(100));
+            assert_eq!(
+                probe_rows(store, &windowed).await,
+                want[150..250],
+                "{what}: window"
+            );
+        }
+    }
+}
+
 /// `Class`'s run over `index:ospg`, sorted by `s`, lists a set of one
 /// predicate from `index:posg`, its code's run narrowed to `Class` by
 /// binary search: the four hubs' rows, in base order.
@@ -553,6 +620,38 @@ async fn a_served_views_wide_range_lists_its_slice_checking_its_pins() {
     }
 }
 
+/// The same view kept to several ranges of predicates, the hubs' first
+/// three codes and `likes` to `link`, a code's search forced to cost 2,000
+/// rows: listed as a slice each of `index:posg`, four searches, the second
+/// slice's 12,004 rows checked in place for `Class`, the four hubs' kept.
+#[tokio::test]
+async fn a_served_object_view_lists_several_predicate_ranges() {
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedViewListingRows::set((2_000, 0));
+    let (_dir, stores) = hub_stores(IndexType::SecondaryByCopy).await;
+    let class = Term::NamedNode(iri("Class"));
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, None, Some(&class), None).await;
+        assert!(served_component(&view).is_some(), "{residency}: served");
+        let (hub0, likes) = (code(store, "hub0").await, code(store, "likes").await);
+        let keep = Keep::ranges([hub0..hub0 + 3, likes..code(store, "link").await + 1]);
+        assert!(matches!(keep, Keep::Ranges(_)), "{residency}: {keep:?}");
+        let want = admitted(&row_list(&view).await, &[(QuadColumn::P, keep.clone())]);
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::P, &keep).await.unwrap();
+        assert_eq!(
+            rec.count(&Event::LocatedKeepListed(12_004)),
+            1,
+            "{residency}: the slices listed"
+        );
+        assert_eq!(served_component(&kept), None, "{residency}: unserved");
+        assert_eq!(kept.size().await.unwrap(), 4, "{residency}: size");
+        assert_eq!(row_list(&kept).await, want, "{residency}: rows");
+    }
+}
+
 /// `Class`'s view in the default graph, served by `index:ospg` with its
 /// graph checked, kept to one predicate: listed from `index:posg`, the
 /// four hubs' rows checked in place there for the graph, so only hub 0's
@@ -674,6 +773,16 @@ async fn kept_view(
     (kept, want, listed_and_tested(&rec).0)
 }
 
+/// Nodes 500 to 599 and 800 to 899 kept as objects, as two ranges of their
+/// codes.
+async fn two_node_ranges(store: &VortexRdfStore) -> Keep {
+    let nodes = node_codes(store, [500, 600, 800, 900]).await;
+    assert_eq!(nodes[3] - nodes[0], 400, "the nodes' codes");
+    let keep = Keep::ranges([nodes[0]..nodes[1], nodes[2]..nodes[3]]);
+    assert!(matches!(keep, Keep::Ranges(_)), "{keep:?}");
+    keep
+}
+
 /// Nodes 5, 500 and 2,500 kept as objects.
 async fn three_nodes(store: &VortexRdfStore) -> [(QuadColumn, Keep); 1] {
     [(
@@ -752,6 +861,51 @@ async fn a_subject_views_wide_range_lists_its_slice() {
                 1,
                 "{what}: the slice listed"
             );
+            assert_eq!(kept.size().await.unwrap(), 400, "{what}: size");
+            assert_eq!(row_list(&kept).await, want, "{what}: rows");
+        }
+    }
+}
+
+/// `<hub1>`'s view kept to two ranges of 100 nodes as objects: listed as a
+/// slice each, two searches a slice, every hub's 1,600 rows of the nodes,
+/// those outside the view dropped as read: 400 kept. A code's search is
+/// forced to cost 100 rows and a row listed one, so the slices cost 400 +
+/// 1,600, under the view's 6,001 rows: weighed as of four searches, before
+/// the first and after each slice.
+#[tokio::test]
+async fn a_subject_view_lists_several_object_ranges_a_slice_each() {
+    use crate::store::query::planner::Question;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedViewListingRows::set((100, 1));
+    for index in INDEXES {
+        let (_dir, stores) = hub_stores(index).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let view = matched_view(store, Some(&hub(1)), None, None, None).await;
+            let keeps = [(QuadColumn::O, two_node_ranges(store).await)];
+            let want = admitted(&row_list(&view).await, &keeps);
+            let rec = Recorder::start();
+            let kept = view.keep_many(&keeps).await.unwrap();
+            assert_eq!(
+                rec.count(&Event::LocatedKeepListed(1_600)),
+                1,
+                "{what}: the slices listed"
+            );
+            let asked = rec.picked(|event| match event {
+                Event::Planned {
+                    question:
+                        Question::ViewListing {
+                            codes, searched, ..
+                        },
+                    ..
+                } => Some((*codes, *searched)),
+                _ => None,
+            });
+            assert_eq!(asked, [(4, 0), (4, 2), (4, 4)], "{what}: the question");
             assert_eq!(kept.size().await.unwrap(), 400, "{what}: size");
             assert_eq!(row_list(&kept).await, want, "{what}: rows");
         }

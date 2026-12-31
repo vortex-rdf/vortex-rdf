@@ -9,15 +9,16 @@
 [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/vortex-rdf/vortex-rdf?utm_source=badge)
 [![CI](https://github.com/vortex-rdf/vortex-rdf/actions/workflows/ci.yml/badge.svg)](https://github.com/vortex-rdf/vortex-rdf/actions/workflows/ci.yml)
 
-Vortex-RDF is a columnar RDF serialization and a queryable quad store built on the [Vortex](https://docs.vortex.dev) data format. It converts any RDF syntax [`oxrdfio`](https://docs.rs/oxrdfio/latest/oxrdfio/) reads into a compact, self-describing `.vortex` file (or the same bytes in memory) and queries it in place — zero-copy, without decompressing what a pattern does not touch — from Rust, a CLI, JavaScript/WebAssembly, Python and Java.
+Vortex-RDF represents and stores RDF data in [Vortex](https://docs.vortex.dev)-formatted [files](https://docs.vortex.dev/concepts/file-format) or [in-memory arrays](https://docs.vortex.dev/concepts/arrays).
+Vortex-RDF data can be queried via quad patterns `(s,p,o,g)` and supports various forms of [_sideways information passing_](https://www.cs.cmu.edu/~15721-f24/papers/Sideways_Information_Passing.pdf) for query engines operating over it, while leveraging the [advantages of Vortex](https://docs.vortex.dev/#highlights).
 
 ## Key features
 
 - 📊 **Columnar storage**: quads are [Vortex](https://docs.vortex.dev/specs/file-format) arrays, on disk and in memory alike, with the same layout in both.
-- ♻️ **Zero-copy reads**: opening a file memory-maps it and reads only its footer (and, under the Dictionary layout, the dictionary's window bounds), and pattern filters are pushed down into the scan so only the touched chunks are read.
+- ♻️ **Zero-copy reads**: opening a file memory-maps it and reads only its footer and metadata, and pattern filters are pushed down into the scan so only relevant chunks are read.
 - 📦 **Adaptive compression**: Vortex picks per-column encodings (FSST, dictionary, run-length, bit-packing, …) and decompresses just in time.
-- ☄️ **Streaming, out-of-core ingestion**: datasets larger than RAM are globally sorted through an external merge sort with bounded memory.
-- 🍀 **RDF 1.1 quads**: named graphs `(s, p, o, g)`, blank nodes, language-tagged and typed literals.
+- ☄️ **Stream building and querying**: handle datasets larger than RAM and stream large query results.
+- 🍀 **RDF 1.1 quads**: named graphs, blank nodes, language-tagged and typed literals.
 - 🌍 **Cross-platform**: one Rust core behind a CLI, WebAssembly bindings for Node.js and browsers, and Python and Java bindings.
 
 ## Install
@@ -28,150 +29,57 @@ Vortex-RDF is a columnar RDF serialization and a queryable quad store built on t
 | CLI | `cargo install vortex-rdf-cli` | |
 | JavaScript | `npm install @vortex-rdf/vortex-rdf-store` | [js/README.md](js/README.md) |
 | Python | `pip install vortex-rdf` | [python/README.md](python/README.md); [`vortex-rdflib`](https://pypi.org/project/vortex-rdflib/) builds an rdflib integration on it |
-| Java | `io.github.vortex-rdf:vortex-rdf` on Maven Central, from 0.14.0 (before it, build from source) | [java/README.md](java/README.md); a JNI library and the `org.vortexrdf` API, for any JVM program |
-
-### Memory on Linux with glibc
-
-A large read on file frees about a megabyte of buffers, which glibc's allocator returns to the kernel, so the next read faults them in again. Importing the Python bindings raises glibc's trim threshold, top pad and mmap threshold to 64, 16 and 32 MiB, which keeps those buffers for the next read. A JVM or a Rust program can set the same when it starts: `GLIBC_TUNABLES=glibc.malloc.trim_threshold=67108864:glibc.malloc.top_pad=16777216:glibc.malloc.mmap_threshold=33554432`. On a store of a million quads on file, counts of a predicate's rows kept to 512 to 4,096 subjects or objects then take a median of 94–116 µs, where they take 212–275 µs on default glibc. Set all three: the trim threshold alone turns off glibc's adaptive mmap threshold, and those reads then fault half again as often as on the default and run slower. Preloading jemalloc or mimalloc (`LD_PRELOAD`) also keeps the buffers, and a Rust program that installs no global allocator of its own can enable core's `mimalloc` feature instead, as the CLI does. Either way the process holds on to more memory: the Python bindings' settings cost 1 to 5% more peak RSS.
+| Java | `io.github.vortex-rdf:vortex-rdf` on Maven Central | [java/README.md](java/README.md); Java 17 or later |
 
 ## Quick start
 
-**Rust** — convert an RDF file to `.vortex`, open it lazily, match a pattern, export the matches:
+Convert an RDF file and query it from the command line:
+
+```bash
+vortex-rdf-cli serialize -i data.ttl -o data.vortex
+vortex-rdf-cli match -i data.vortex --predicate "http://xmlns.com/foaf/0.1/knows"
+```
+
+Or open the same file in Rust:
 
 ```rust no_run
 use oxrdf::NamedNode;
-use oxrdfio::RdfFormat;
-use std::io::{BufWriter, Write};
-use vortex_rdf_core::{IndexType, LayoutStrategy, VortexRdfStore, export_rdf};
-use vortex_rdf_core::{common::terms::parse_quads_from_reader, io::quads_stream_to_vortex_file};
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# tokio::runtime::Runtime::new()?.block_on(async {
+use vortex_rdf_core::VortexRdfStore;
 
-// Parse an RDF file into a quad stream and write it as a .vortex file
-let quads = parse_quads_from_reader(std::fs::File::open("data.ttl")?, RdfFormat::Turtle);
-let indexes = vec![IndexType::SecondaryByReference];
-quads_stream_to_vortex_file(quads, "data.vortex".as_ref(), LayoutStrategy::Dictionary, indexes).await?;
-
-// Open it memory-mapped: a query reads only the pages it touches
-let store = VortexRdfStore::from_file("data.vortex").await?;
-
-// Match a pattern; the filter is pushed down into the file scan
-let knows = NamedNode::new("http://xmlns.com/foaf/0.1/knows")?;
-let matched = store.match_pattern(None, Some(&knows), None, None).await?;
-println!("{} matches", matched.size().await?);
-
-// Export the matches back to textual RDF; the writer is the caller's to buffer and flush
-let mut out = BufWriter::new(std::fs::File::create("knows.nq")?);
-export_rdf(matched, &mut out, RdfFormat::NQuads).await?;
-out.flush()?;
-# Ok::<(), Box<dyn std::error::Error>>(()) })?; Ok(()) }
-```
-
-**Rust** — build in memory, then match:
-
-```rust
-use oxrdf::{GraphName, NamedNode, Quad};
-use vortex_rdf_core::{LayoutStrategy, RawQuad, VortexRdfStore};
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# futures::executor::block_on(async {
- 
-// Create some quads
-let (s, p) = (NamedNode::new("http://ex/s")?, NamedNode::new("http://ex/p")?);
-let a = Quad::new(s.clone(), p.clone(), NamedNode::new("http://ex/a")?, GraphName::DefaultGraph);
-let b = Quad::new(s, p, NamedNode::new("http://ex/b")?, GraphName::DefaultGraph);
-
-// Sort the quads and adopt the result as a store (Dictionary layout, no indexes)
-let quads = futures::stream::iter([Ok(RawQuad::from_quad(&a)), Ok(RawQuad::from_quad(&b))]);
-let store = VortexRdfStore::from_quads(quads, LayoutStrategy::Dictionary, vec![]).await?;
-
-// A store never changes once built: a match derives a narrowed view of it
-let matched = store.match_pattern(None, None, Some(&b.object), None).await?;
-assert_eq!(matched.size().await?, 1);
-assert_eq!(store.size().await?, 2);
-# Ok::<(), Box<dyn std::error::Error>>(()) })?; Ok(()) }
-```
-
-**CLI**:
-
-```bash
-# Transform RDF data into Vortex-RDF
-vortex-rdf-cli serialize -i data.ttl -o data.vortex --indexes secondary-by-reference   # --layout defaults to dictionary
-
-# Transform back to RDF
-vortex-rdf-cli deserialize -i data.vortex -o data.nq                                # format from the extension, else N-Quads
-
-# Match graph patterns over Vortex-RDF stores
-vortex-rdf-cli match -i data.vortex --predicate "http://xmlns.com/foaf/0.1/knows"       # matches to stdout as N-Quads
-vortex-rdf-cli match -i data.vortex --predicate "http://xmlns.com/foaf/0.1/knows" --offset 10 --limit 5   # a window of them
-vortex-rdf-cli match -i data.vortex --predicate "http://xmlns.com/foaf/0.1/knows" --count                # how many match
-# --layout: default | typed-object | dictionary    --indexes (repeatable): secondary-by-copy | secondary-by-reference
-
-# A build allocates within VORTEX_RDF_BUILD_MEMORY (1 GiB by default); the CLI's allocator,
-# mimalloc, holds freed memory a while, which MIMALLOC_PURGE_DELAY=0 returns at once:
-VORTEX_RDF_BUILD_MEMORY=512M MIMALLOC_PURGE_DELAY=0 vortex-rdf-cli serialize -i data.ttl -o data.vortex
-
-# Any command takes RUST_LOG for detailed debug logs timing the path used to resolve
-# a pattern (an index, a binary search, a mask scan):
-RUST_LOG=vortex_rdf_core=debug vortex-rdf-cli match -i data.vortex --predicate "http://xmlns.com/foaf/0.1/knows"
-```
-
-**Python**:
-
-```python
-from vortex_rdf import VortexRdfStore, serialize_rdf
-
-serialize_rdf("data.nt", "data.vortex", layout="dictionary")   # RDF file -> .vortex file
-store = VortexRdfStore("data.vortex")                            # lazy open; layout auto-detected
-store.count_quads(p="<http://xmlns.com/foaf/0.1/name>")          # match count, no terms materialized
-store.get_quads(p="<http://xmlns.com/foaf/0.1/name>")            # [(s, p, o, g), ...]
-```
-
-**JavaScript**:
-
-```javascript
-import { VortexRdfStore, serializeRdf } from '@vortex-rdf/vortex-rdf-store';
-
-const bytes = await serializeRdf('<http://ex/s> <http://ex/p> "o" .', 'turtle');
-const store = await VortexRdfStore.fromBytes(bytes);
-
-for await (const quad of store.match(null, 'http://ex/p', null, null)) {
-  console.log(quad.subject.value, quad.object.value);
-}
-```
-
-**Java** (`io.github.vortex-rdf:vortex-rdf` on Maven Central from 0.14.0; see [java/README.md](java/README.md#install)):
-
-```java
-import java.nio.file.Paths;
-import org.vortexrdf.VortexRdfStore;
-
-try (VortexRdfStore store = VortexRdfStore.open(Paths.get("data.vortex"))) {   // memory-mapped, layout auto-detected
-    store.size();                                                         // number of quads
-    store.count(null, "<http://xmlns.com/foaf/0.1/name>", null, null);    // match count, no terms materialized
-    for (String[] quad : store.quads(null, "<http://xmlns.com/foaf/0.1/name>", null, null)) {
-        System.out.println(quad[0] + " " + quad[2]);                      // {s, p, o, g}
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = VortexRdfStore::from_file("data.vortex").await?;
+    let knows = NamedNode::new("http://xmlns.com/foaf/0.1/knows")?;
+    let matches = store.match_pattern(None, Some(&knows), None, None).await?;
+    for quad in matches.quads_vec().await? {
+        println!("{quad}");
     }
+    Ok(())
 }
 ```
+
+Other languages: [Python](python/README.md#quick-start), [JavaScript](js/README.md#quick-start), [Java](java/README.md#quick-start).
 
 ## Main concepts overview
 
-- **Column layouts** — `Default` stores the four terms as N-Triples strings; `TypedObject` splits the object into kind/value/datatype/language columns; `Dictionary` stores `u64` codes into one sorted term dictionary, held as the file's `dictionary` child and read in place from the mapped file, one FSST window at a time. See [docs/file-format.md §4–5](docs/file-format.md#4-the-quad-table).
-- **Secondary indexes** — `SecondaryByCopy` keeps two extra copies of the quads sorted by `(p, o, s, g)` and `(o, s, p, g)`; `SecondaryByReference` keeps sorted `{val, rid}` pairs for predicates and objects. In memory they are binary-searched; in a file, a run is located by a chunk-probe binary search, then range-scanned or point-read. See [docs/file-format.md §6](docs/file-format.md#6-the-index-children) and [docs/matching.md §8](docs/matching.md#8-the-index-resolvers).
-- **Builders** — every build sorts globally by `(s, p, o, g)`: in memory on wasm, out of core (spilling sorted runs to disk) everywhere a filesystem exists, within a memory budget (`VORTEX_RDF_BUILD_MEMORY`, 1 GiB by default) and with no cap on its distinct terms; the in-memory build caps the Dictionary layout at `i32::MAX` terms. A built store holds each quad once and each term once, in its canonical spelling. See [docs/serialization.md](docs/serialization.md).
-- **The store** — a base (array or memory-mapped file) plus a view, its row selection; `match_pattern` routes each bound position to the cheapest path (subject prefix probe, index, pushed-down filter, mask scan). A store never changes once built or opened. See [docs/matching.md](docs/matching.md).
-- **Narrowing beyond a pattern** — `keep` restricts a view to a code set or range per column (a `VALUES` block, a term predicate's codes, a namespace) inside the store; `window`/`size_capped`/`exists` stop a filtered file scan at the first block that fills a `LIMIT` or answers an `ASK`; `count_many` counts a batch of probes through a bounded window; `DictReader` serves the dictionary — read in place from a memory-mapped file, or held in memory — with `prefix_range`, candidate `filter_codes` (FILTER predicates over the codes a query produced, including `regex`, `contains`, `strstarts`, `strends`) and a spelling-tolerant `encode`. See [docs/matching.md §15](docs/matching.md#15-narrowing-beyond-a-pattern).
-- **Interfaces for a query engine** — `row_chunks`/`code_chunks` stream a view's columns without Arrow (`UInt64` codes under the Dictionary layout); `view_statistics`, `partitions`, `generation` and `dictionary_id` tell a planner what a view holds and when its codes stop applying; vortex's own reader opens a store file as its quad table through `vortex_session()`. See [docs/interfaces.md](docs/interfaces.md).
-- **The `.vortex` container** — one self-describing Vortex file: the quad table, the `dictionary` child and the index children under a `vortex-rdf.store.v2` root, also the byte-exchange format of the bindings. See [docs/file-format.md](docs/file-format.md).
+Vortex-RDF stores quads in columns for the subject, predicate, object and graph. The layout and indexes can be chosen at build time, which influences how the data can be queried and filtered.
+
+- **Layout**: how RDF terms are written into the columns. For example,  `dictionary`-encoded, or directly as `string` terms.
+- **Indexes**: optional extra data that speeds up some lookups in exchange for a larger store.
+- **Queries**: a query is a quad pattern. Its result is a _view_, which points to the matching quads instead of copying them. A view can be counted, partially read or narrowed further without loading data.
+- **Filters**: additional conditions on the terms themselves that may narrow further a query.
 
 ## Read more
 
+Start with the [architecture overview and guide index](docs/README.md)
+for a map of the code and the lifecycle of a store.
+
 | Document | Covers |
 |---|---|
-| [docs/file-format.md](docs/file-format.md) | the `.vortex` store file: root, quad table, dictionary and index children, a worked example |
-| [docs/matching.md](docs/matching.md) | how a quad pattern is resolved on each backend, and what each path costs |
-| [docs/serialization.md](docs/serialization.md) | how a store is built and written: both sort pipelines, columns per layout, index builds |
-| [docs/interfaces.md](docs/interfaces.md) | the contract an external query engine reads the store through: chunk streams, runtimes, view statistics, native narrowing, snapshots, a store file through vortex's reader |
+| [Building a store](docs/serialization.md) | sorting, memory budgets and writing files |
+| [File format](docs/file-format.md) | quad columns, dictionaries and indexes |
+| [Pattern matching](docs/matching.md) | how the store finds, filters and counts rows |
+| [Query engine interfaces](docs/interfaces.md) | streaming results, planning queries and reusing term codes |
 | [js/README.md](js/README.md) | the JavaScript/WebAssembly bindings |
 | [python/README.md](python/README.md) | the Python bindings |
 | [java/README.md](java/README.md) | the Java bindings |

@@ -173,6 +173,11 @@ pub(crate) struct BuiltStream {
     /// (`MemoryPlan::write_concurrency`). `None`, a store's parts, writes as
     /// Vortex does by default: a chunk a core, nothing held back.
     pub(crate) write_concurrency: Option<std::num::NonZeroUsize>,
+    /// The run directory the rest of the stream reads: whoever consumes the
+    /// stream keeps this until it is done, and the directory goes with it.
+    /// `None`, a store's parts, reads no runs.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) runs: Option<spill::RunsRemoval>,
 }
 
 /// The Dictionary layout's term dictionary as a build hands it on: in
@@ -210,6 +215,16 @@ impl BuiltDict {
             BuiltDict::Resident(dict) => dict.to_write(),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             BuiltDict::Spilled(dict) => dict.to_write(),
+        }
+    }
+
+    /// The root's `dictionary:windows` component: the bounds of the
+    /// windows [`to_write`](Self::to_write) writes.
+    pub(crate) fn to_bounds_write(&self) -> Result<crate::io::container::NativeComponentWrite> {
+        match self {
+            BuiltDict::Resident(dict) => dict.to_bounds_write(),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            BuiltDict::Spilled(dict) => dict.to_bounds_write(),
         }
     }
 
@@ -307,9 +322,8 @@ pub use sorted_stream::SortedStreamBuilder;
 /// implementation exists is decided by the target (see the module doc); the
 /// lazy chunk stream for the file writer is `SortedStreamBuilder`'s alone.
 ///
-/// The input quads must be canonical (from [`RawQuad::from_quad`], the parser
-/// or [`RawQuad::canonical`]): a builder interns and compares the spelling it
-/// is given and does not parse a term again.
+/// Terms are compared by their spelling, so the quads must be in canonical
+/// form (see [`RawQuad`]).
 pub trait VortexArrayBuilder {
     /// The complete dataset as one (possibly chunked) array, with its index
     /// components and the Dictionary layout's term dictionary.
@@ -349,7 +363,8 @@ pub(crate) fn build_struct_array(
 
 /// The requested indexes' children over a complete in-memory dataset in final
 /// row order: its term strings, or its codes under the Dictionary layout,
-/// whose order is the strings', so the children stay binary-searchable. Every
+/// each sorted as its own layout's rows are, so the children stay
+/// binary-searchable. Every
 /// in-memory index emission goes through here (the builders and the
 /// rebuilds). A dataset with more rows than an index can address is refused
 /// ([`check_indexed_rows`]). Each index builds once, however often it is
@@ -378,7 +393,9 @@ pub(crate) fn build_components(
 /// dtypes survive). The in-memory builder runs it under the string layouts.
 /// `raws` must be SPOG-sorted with each quad once (as the in-memory
 /// builder's sort hands them over): the `s` column is
-/// stamped sorted and the index children are numbered by these rows.
+/// stamped sorted and the index children are numbered by these rows. Under
+/// the Dictionary layout the rows are sorted again, by code: a Dictionary
+/// store's row order is its dictionary's order of the terms.
 pub(crate) fn build_parts_from_raws(
     raws: &[RawQuad],
     strategy: LayoutStrategy,
@@ -391,7 +408,9 @@ pub(crate) fn build_parts_from_raws(
     match strategy {
         LayoutStrategy::Dictionary => {
             let (dict, code_map) = TermDictionary::from_quads_with_map(raws)?;
-            let codes = dictionary::encode_quads(raws, &code_map)?;
+            // The rows of a Dictionary store sort by code, the dictionary's
+            // order of their terms, not by spelling as `raws` do.
+            let codes = dictionary::encode_quads(raws, &code_map)?.sorted();
             dictionary::ingest::parts_of_codes(dict, &codes, indexes)
         }
         strategy => Ok(BuiltArray {

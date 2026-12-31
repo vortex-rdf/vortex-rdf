@@ -368,10 +368,12 @@ pub(crate) enum Event {
     LocatedKeepListed(u64),
     /// A listing's rows read off its codes' runs into one list of row ids,
     /// this many ids in it: as the listing lists them where it checks rows
-    /// in place or merges them, else before the first read that needs the
-    /// list, a count's too where the runs are too short on average to walk
-    /// in place. A count that reads no row builds none, nor one that walks
-    /// runs long enough in place.
+    /// in place or merges them, a reference index's range slice that it
+    /// checks none of in place aside, else before the first read that
+    /// needs the list, a count's too where the runs are too short on
+    /// average to walk in place, or are a slice's on file. A count that
+    /// reads no row builds none, nor one that walks runs long enough in
+    /// place, a slice's split into them in memory.
     LocatedListRead(u64),
     /// A probe's located run declined for the general match to answer: it
     /// holds a keep the general match looks up for less than testing the
@@ -416,6 +418,16 @@ pub(crate) enum Event {
     /// A located run's rows read at a checked column to check them, this
     /// many rows.
     CheckRead(u64),
+    /// The two ends of a sorted run read for one column's bounds, or to
+    /// choose how its value counts are taken: the first and the last position
+    /// of the probe's window of it, equal for one row.
+    RunEndsRead { first: u64, last: u64 },
+    /// A sorted run's value counts taken from its boundaries, a search a
+    /// code: this many codes.
+    RunCodesSearched(u64),
+    /// One column of a probe's rows passed over for its bounds or its value
+    /// counts; `hashed` where the codes descended and a map counted them.
+    ColumnPassed { hashed: bool },
     /// A column's zone map read from its file, for a located run's checks, a
     /// reference index run's graph check, a keep's pass or a file filter's
     /// every-row zones.

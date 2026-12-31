@@ -21,7 +21,7 @@ function declaredMethods(api: string, className: string): Set<string> {
     const end = api.indexOf('\n}', start);
     const block = api.slice(start, end);
     const names = new Set<string>();
-    for (const m of block.matchAll(/^\s+(?:static\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm)) names.add(m[1]);
+    for (const m of block.matchAll(/^\s+(?:static\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>()]*>\s*)?\(/gm)) names.add(m[1]);
     for (const m of block.matchAll(/^\s+static\s+readonly\s+([A-Za-z_][A-Za-z0-9_]*)\s*:/gm)) {
         names.add(m[1].toLowerCase());
     }
@@ -70,5 +70,13 @@ describe('the entries re-export the same names', () => {
         expect(node.length).toBeGreaterThan(0);
         expect(browser).toEqual(node);
         expect(types).toEqual(node);
+    });
+
+    test('every function api.d.ts declares is re-exported', () => {
+        const api = read('../src/api.d.ts');
+        const functions = [...api.matchAll(/^export function ([A-Za-z0-9_]+)/gm)].map((m) => m[1]);
+        expect(functions).toContain('serializeRdf');
+        const node = reexports(read('../entry/node.js'));
+        expect(functions.filter((name) => !node.includes(name))).toEqual([]);
     });
 });

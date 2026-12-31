@@ -9,11 +9,11 @@ import pytest
 from conftest import NAME
 from vortex_rdf import Cancelled, CancelToken, CountHint, ViewStatistics, VortexRdfStore
 
-#: A Dictionary store written before files counted each predicate's quads
-#: (core's 0.12.0 fixture), whose views have no distinct-count hints.
-BEFORE_COUNTS = (
+#: A Dictionary store written without the optional per-predicate counts
+#: (core's fixture of one), whose views have no distinct-count hints.
+WITHOUT_COUNTS = (
     Path(__file__).resolve().parents[2]
-    / "core/src/tests/fixtures/store-dictionary-both-indexes.vortex"
+    / "core/src/tests/fixtures/store-dictionary-without-counts.vortex"
 )
 NONE = (None, None, None, None)
 
@@ -83,8 +83,8 @@ def test_a_store_without_codes_has_no_distinct_counts(vortex_files, layout):
 
 
 @pytest.mark.parametrize("in_memory", [False, True], ids=["file", "in-memory"])
-def test_a_file_written_before_predicate_counts_has_no_distinct_counts(in_memory):
-    store = VortexRdfStore(BEFORE_COUNTS, in_memory=in_memory)
+def test_a_file_without_predicate_counts_has_no_distinct_counts(in_memory):
+    store = VortexRdfStore(WITHOUT_COUNTS, in_memory=in_memory)
     assert store.layout() == "dictionary"
     predicate = store.match_columns(limit=1)[1][0]
     stats = store.view_statistics(p=predicate)

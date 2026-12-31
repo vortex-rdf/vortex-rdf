@@ -210,6 +210,13 @@ enum KeepOf {
     /// The codes from the first feature's to the second's, the second
     /// excluded.
     FeatureRange(usize, usize),
+    /// Two ranges of products' codes, each as [`ProductRange`]'s.
+    ProductRanges([(usize, usize); 2]),
+    /// Two ranges of features' codes, each as [`FeatureRange`]'s.
+    FeatureRanges([(usize, usize); 2]),
+    /// Two ranges of offers' codes, each from its first offer's to its
+    /// second's, the second excluded.
+    OfferRanges([(usize, usize); 2]),
 }
 
 /// The cost hooks a case's reads force, each read the same.
@@ -298,7 +305,9 @@ impl Case {
     }
 }
 
-use KeepOf::{FeatureRange, Features, ProductRange, Products};
+use KeepOf::{
+    FeatureRange, FeatureRanges, Features, OfferRanges, ProductRange, ProductRanges, Products,
+};
 use QuadColumn::{O, P, S};
 use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 
@@ -372,8 +381,17 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   codes, at 256 rows each, and the rows they list, at 12 each, cost no
 ///   more than its rows and 8,192 more: of the catalog's offers, 3 do and
 ///   2,100 do not, where an in-memory view, its rows ordered by object,
-///   has not searched them first.
-pub(super) const CASES: [Case; 34] = [
+///   has not searched them first;
+/// - several ranges in one keep are searched as two codes a range where a
+///   set is searched code by code, and listed a slice each: on the slot a
+///   located run sorts, the run is narrowed to their span, from the first
+///   range's first code to the last one's end, and tests them there unless
+///   the general match's searches, at 64 rows each, cost fewer rows than
+///   the span, as two ranges' 256 do against the 3,860 rows of 193 features
+///   and do not against the 160 of 8; a reference run declines two ranges
+///   of subjects for the general match's searches in the base, as it does
+///   a set, where a copy index's run tests them and its view passes.
+pub(super) const CASES: [Case; 38] = [
     // `?p??`: the copy index's run is sorted by `o`, then `s`; the
     // reference index's is in base order, by subject.
     case(
@@ -620,6 +638,35 @@ pub(super) const CASES: [Case; 34] = [
         KeepOf::Offers(spread(0, 2_100, 2)),
         2_100,
     ),
+    // Several ranges in one keep.
+    case(
+        "?p?? o-ranges of 3 features each, 193 end to end; copy probes: declined, their searches cost less",
+        Shape::Features,
+        O,
+        FeatureRanges([(10, 13), (200, 203)]),
+        120,
+    ),
+    case(
+        "?p?? o-ranges of 3 features each, 8 end to end; copy probes: tested on their span",
+        Shape::Features,
+        O,
+        FeatureRanges([(10, 13), (15, 18)]),
+        120,
+    ),
+    case(
+        "?p?? s-ranges of 5 products each; reference probes: declined; copy: tested, or passed",
+        Shape::Features,
+        S,
+        ProductRanges([(100, 105), (1_500, 1_505)]),
+        40,
+    ),
+    case(
+        "s??? o-ranges of 3 offers each; indexed probes and file views: listed, a slice each",
+        Shape::Catalog,
+        O,
+        OfferRanges([(100, 103), (2_000, 2_003)]),
+        6,
+    ),
 ];
 
 /// A case resolved in one store's dictionary.
@@ -642,6 +689,12 @@ impl Case {
             terms.graph.as_ref().map(|g| dictionary.code(g)),
         ];
         let code = |node: NamedNode| dictionary.code(node);
+        // Two ranges of codes, each from its first node's to its second's.
+        let several = |ranges: [(NamedNode, NamedNode); 2]| {
+            let keep = Keep::ranges(ranges.map(|(from, to)| code(from)..code(to)));
+            assert!(matches!(keep, Keep::Ranges(_)), "{keep:?}");
+            keep
+        };
         let keep = match self.keep {
             Products(spread) => Keep::set(spread.numbers().map(|i| code(product(i)))),
             Features(spread) => Keep::set(spread.numbers().map(|j| code(feature(j)))),
@@ -653,6 +706,9 @@ impl Case {
             KeepOf::Offers(spread) => Keep::set(spread.numbers().map(|k| code(offer(k)))),
             ProductRange(from, to) => Keep::range(code(product(from))..code(product(to))),
             FeatureRange(from, to) => Keep::range(code(feature(from))..code(feature(to))),
+            ProductRanges(ranges) => several(ranges.map(|(from, to)| (product(from), product(to)))),
+            FeatureRanges(ranges) => several(ranges.map(|(from, to)| (feature(from), feature(to)))),
+            OfferRanges(ranges) => several(ranges.map(|(from, to)| (offer(from), offer(to)))),
         };
         Resolved {
             case: self,

@@ -8,7 +8,8 @@ use crate::io::container;
 use crate::io::read;
 use crate::session::VORTEX_SESSION;
 use crate::store::indexes::{ComponentIdentity, adopt_component, check_component_rows};
-use crate::store::layouts::dictionary::TermDictionary;
+use crate::store::layouts::dictionary::values::ValueFields;
+use crate::store::layouts::dictionary::{TermDictionary, TypeSectionMap};
 use crate::store::layouts::{DictAccess, LayoutStrategy};
 use crate::store::predicate_counts::PredicateStats;
 
@@ -71,6 +72,9 @@ enum ComponentKind {
     /// The `stats:predicates` child: each predicate's counts, which only a
     /// view's statistics read.
     Counts,
+    /// The `dictionary:windows` child: the bounds of the dictionary child's
+    /// windows, which only a file-backed dictionary's open reads.
+    DictBounds,
     /// An optional component this version does not interpret: ignoring it
     /// cannot change query results.
     Skip,
@@ -78,14 +82,15 @@ enum ComponentKind {
 
 /// Interpret one component descriptor for every open path (through
 /// [`ComponentRoster::of`]). Refused: a dictionary child of an unknown
-/// implementation or of a version newer than
+/// implementation or of any version but
 /// [`DICT_VERSION`](container::DICT_VERSION), an index child newer than
 /// [`INDEX_VERSION`](container::INDEX_VERSION) or with id columns of another
 /// width, and an *uninterpretable required* component, since skipping one
 /// would change query results. An index child is
-/// classified by its implementation slug alone, never by its name, and so is
-/// the `stats:predicates` child; one newer than
-/// [`PREDICATE_COUNTS_VERSION`](container::PREDICATE_COUNTS_VERSION) is
+/// classified by its implementation slug alone, never by its name, and so
+/// are the `stats:predicates` and `dictionary:windows` children; one newer
+/// than [`PREDICATE_COUNTS_VERSION`](container::PREDICATE_COUNTS_VERSION) or
+/// [`DICT_BOUNDS_VERSION`](container::DICT_BOUNDS_VERSION) is
 /// uninterpretable like any unknown component, so skipped while optional.
 fn classify_component(descriptor: &container::StoreComponentDescriptor) -> Result<ComponentKind> {
     if descriptor.name == container::DICT_COMPONENT_NAME {
@@ -101,6 +106,17 @@ fn classify_component(descriptor: &container::StoreComponentDescriptor) -> Resul
                 "unsupported dictionary component version: this store's dictionary component \
                  is version {}, but this version of vortex-rdf reads up to version {}; \
                  open it with a newer vortex-rdf",
+                descriptor.version,
+                container::DICT_VERSION
+            )));
+        }
+        // An earlier one sorts its terms by spelling: every search would miss.
+        if descriptor.version < container::DICT_VERSION {
+            return Err(VortexRdfError::Deserialization(format!(
+                "unsupported dictionary component version: this store's dictionary component \
+                 is version {}, whose terms an earlier vortex-rdf sorted by spelling, but this \
+                 version of vortex-rdf reads version {} only, sorted by type and value; \
+                 build the store again with this version",
                 descriptor.version,
                 container::DICT_VERSION
             )));
@@ -126,6 +142,11 @@ fn classify_component(descriptor: &container::StoreComponentDescriptor) -> Resul
         && descriptor.version <= container::PREDICATE_COUNTS_VERSION
     {
         return Ok(ComponentKind::Counts);
+    }
+    if descriptor.implementation == container::DICT_BOUNDS_IMPLEMENTATION
+        && descriptor.version <= container::DICT_BOUNDS_VERSION
+    {
+        return Ok(ComponentKind::DictBounds);
     }
     if descriptor.required {
         return Err(VortexRdfError::Deserialization(format!(
@@ -160,12 +181,19 @@ pub(super) struct ComponentRoster {
     pub(super) dict: Option<usize>,
     /// That child's `bracketed_iris` provenance; `false` without one.
     pub(super) dict_bracketed_iris: bool,
+    /// That child's type section map, its first section at code 0; no
+    /// sections without one.
+    pub(super) dict_sections: TypeSectionMap,
     /// The known index children, in inventory order.
     pub(super) index_children: Vec<IndexChild>,
     /// The slot of the first `stats:predicates` child. Only the Dictionary
     /// layout has the codes it counts by, so one beside string columns is
     /// left out like a skipped component.
     pub(super) predicate_counts: Option<usize>,
+    /// The slot of the first `dictionary:windows` child, the bounds of the
+    /// dictionary child's windows; left out beside string columns, as the
+    /// dictionary child is.
+    pub(super) dict_bounds: Option<usize>,
 }
 
 impl ComponentRoster {
@@ -192,14 +220,28 @@ impl ComponentRoster {
         let mut roster = Self {
             dict: None,
             dict_bracketed_iris: false,
+            dict_sections: TypeSectionMap::empty(0),
             index_children: Vec::new(),
             predicate_counts: None,
+            dict_bounds: None,
         };
         for (slot, descriptor) in descriptors.iter().enumerate() {
             match classify_component(descriptor)? {
                 ComponentKind::Dict if dictionary_layout => {
                     roster.dict = Some(slot);
                     roster.dict_bracketed_iris = descriptor.bracketed_iris;
+                    let sections = descriptor.sections.as_ref().ok_or_else(|| {
+                        VortexRdfError::Deserialization(
+                            "the dictionary component's descriptor holds no type sections".into(),
+                        )
+                    })?;
+                    roster.dict_sections = TypeSectionMap::from_wire(sections, 0)?;
+                    // Its value columns are read by what it declares of them.
+                    ValueFields::declared(
+                        &descriptor.dtype,
+                        &descriptor.rules,
+                        &roster.dict_sections,
+                    )?;
                 }
                 ComponentKind::Index(identity) => {
                     roster.index_children.push(IndexChild { identity, slot })
@@ -207,7 +249,13 @@ impl ComponentRoster {
                 ComponentKind::Counts if dictionary_layout => {
                     roster.predicate_counts.get_or_insert(slot);
                 }
-                ComponentKind::Dict | ComponentKind::Counts | ComponentKind::Skip => {}
+                ComponentKind::DictBounds if dictionary_layout => {
+                    roster.dict_bounds.get_or_insert(slot);
+                }
+                ComponentKind::Dict
+                | ComponentKind::Counts
+                | ComponentKind::DictBounds
+                | ComponentKind::Skip => {}
             }
         }
         for child in &roster.index_children {
@@ -273,8 +321,12 @@ impl VortexRdfStore {
         let reader = |slot: usize| container::component_reader(&file, slot);
         let dict = match roster.dict {
             Some(slot) => Some(DictAccess::Resident(Arc::new(
-                TermDictionary::from_child_reader(reader(slot)?, roster.dict_bracketed_iris)
-                    .await?,
+                TermDictionary::from_child_reader(
+                    reader(slot)?,
+                    roster.dict_sections.clone(),
+                    roster.dict_bracketed_iris,
+                )
+                .await?,
             ))),
             None => None,
         };

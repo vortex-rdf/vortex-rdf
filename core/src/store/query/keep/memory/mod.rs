@@ -341,9 +341,11 @@ impl VortexRdfStore {
     /// of the base counting as one run), or the whole base for a keep on `s`
     /// over an id list, as the file backend locates a subject keep. The runs
     /// are intersected with the selection. A set of consecutive codes is
-    /// searched, and priced, as the range it fills ([`Keep::as_searched`]).
+    /// searched, and priced, as the range it fills ([`Keep::as_searched`]),
+    /// and several ranges as two codes a range ([`Keep::searched_codes`]).
     /// `None` declines to what `declined` says: any other selection, or a
-    /// set whose searches cost more than that ([`Question::MemorySearch`]).
+    /// set or several ranges whose searches cost more than that
+    /// ([`Question::MemorySearch`]).
     async fn keep_sorted_run(
         struct_arr: &vortex_array::arrays::StructArray,
         base: &ArrayRef,
@@ -360,10 +362,7 @@ impl VortexRdfStore {
         };
         let keep = keep.as_searched();
         let search = Question::MemorySearch {
-            codes: match &*keep {
-                Keep::Set(codes) => Some(codes.len()),
-                Keep::Range(..) => None,
-            },
+            codes: keep.searched_codes(),
             window_rows: window.len(),
             column_rows: base.len(),
             selected,
@@ -530,9 +529,7 @@ impl PieceRows<'_> {
     /// `first` on, the test's kind matched once
     /// ([`KeepTest::admit_into`]).
     ///
-    /// Never inlined: inlined into [`keep_by_pieces`], as a change to the
-    /// crate's other modules once had the compiler do, the pass ran 66,000
-    /// more instructions a call (`narrow_keep_object_set`, resident).
+    /// Keep the inner loop separate from the piece selection in [`keep_by_pieces`].
     #[inline(never)]
     fn admit_decoded(
         &self,

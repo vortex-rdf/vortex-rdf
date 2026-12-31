@@ -2,7 +2,10 @@
 //! ids. Every term is interned as it arrives ([`TermInterner`]), each quad
 //! kept as four `u32` ids; full buffers are sorted in their terms' order and
 //! spilled as fixed-width runs ([`runs`](super::runs)), then K-way merged back
-//! into one global (s, p, o, g) order through the terms' ranks. It gives the
+//! into one global (s, p, o, g) order through the terms' ranks. The terms'
+//! order is the one the layout's readers search ([`TermOrder`]): the
+//! spellings' byte order under a string layout, the dictionary's order, by
+//! type and then by value, under the Dictionary layout. It gives the
 //! in-memory builder's guarantee (globally sorted `s` and index children)
 //! with the dataset on disk as 16 bytes a quad; the requested indexes merge
 //! from their own spilled `(ranks, row id)` runs and stream out as
@@ -29,10 +32,10 @@
 
 use super::batches::{BatchTerms, Batches, BlockStore, FrozenBatches, batch_full};
 use super::budget::MemoryPlan;
-use super::interner::TermInterner;
+use super::interner::{TermInterner, TermOrder};
 use super::predicate_tally::ChunkTally;
 use super::runs::{QuadRuns, QuadSpiller, Rank, RankWidth};
-use super::spill::TempRunsGuard;
+use super::spill::{RunsRemoval, TempRunsGuard};
 use super::stream_indexes::{merge_feeding_indexes, one_a_rank};
 use super::{
     BuildSizes, BuiltArray, BuiltCounts, BuiltDict, BuiltStream, ChunkStream, VortexArrayBuilder,
@@ -99,6 +102,7 @@ pub(crate) async fn build_array(
         components: children,
         dict,
         predicate_counts,
+        runs: _runs,
         ..
     } = build_chunk_stream(quad_stream, layout, indexes, sizes, None).await?;
     let rows = vortex_array::stream::ArrayStreamExt::read_all(
@@ -317,13 +321,13 @@ fn term_of_rank(terms: &[Box<str>], rank: Rank) -> Result<String> {
 /// runs carry) and the chunks come lazily off a second. Either way the
 /// build's working memory stays within its budget ([`MemoryPlan`]): its
 /// terms close in batches once they fill the budget's term share. The run
-/// files are removed when the stream is dropped.
+/// files are removed when the stream's [`runs`](BuiltStream::runs) are dropped.
 ///
 /// `spill` is the output file's name and the directory to spill beside: a
 /// build that writes a file passes its temp file's directory, beside the file
 /// it writes or replaces, so the runs share the output's volume, in a run
 /// directory named after the output. `None` takes
-/// [`TempRunsGuard::create`]'s default.
+/// [`TempRunsGuard::new`]'s default.
 pub(crate) async fn build_chunk_stream(
     mut quads_in: Box<dyn Stream<Item = Result<RawQuad>> + Unpin + Send + 'static>,
     layout: LayoutStrategy,
@@ -342,9 +346,11 @@ pub(crate) async fn build_chunk_stream(
         plan.term_share(0)
     );
     let (output, base) = spill.unzip();
-    let guard = Arc::new(TempRunsGuard::create(output, base)?);
+    let guard = Arc::new(TempRunsGuard::new(output, base));
 
-    let mut terms = TermInterner::new();
+    // The build's terms are ranked, and its rows sorted, in the order its
+    // layout's readers search.
+    let mut terms = TermInterner::new(TermOrder::of(layout));
     let mut spiller = QuadSpiller::new(guard.path(), sizes.run_rows);
     let mut batches = Batches::new(guard.path(), layout);
     let mut ingested = 0u64;
@@ -401,6 +407,7 @@ pub(crate) async fn build_chunk_stream(
         }
     };
 
+    let removal = RunsRemoval::of(&guard);
     let merger = runs.merger()?;
     let dict = encoding.dict();
     let strategy = encoding.strategy();
@@ -435,12 +442,13 @@ pub(crate) async fn build_chunk_stream(
         dict,
         predicate_counts: tally.map(BuiltCounts::Tallied),
         write_concurrency: Some(plan.write_concurrency()),
+        runs: Some(removal),
     })
 }
 
 /// Freeze a build whose terms all fit one batch, as `terms` holds them:
-/// ranked in byte order, the encoding built from them, and the runs `spiller`
-/// wrote read back as ranks at the width they take. A build that spilled
+/// ranked in the build's order, the encoding built from them, and the runs
+/// `spiller` wrote read back as ranks at the width they take. A build that spilled
 /// nothing sorts its one run here, by rank; one that spilled more runs than a
 /// merge opens pre-merges the oldest here.
 fn freeze_one_batch(

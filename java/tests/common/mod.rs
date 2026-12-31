@@ -4,12 +4,15 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 
 use futures::stream;
 use vortex_rdf_core::io::quads_stream_to_vortex_file;
 use vortex_rdf_core::{
-    CaseMap, IndexType, LayoutStrategy, Probe, RawQuad, TermPredicate, TextOptions, VortexRdfStore,
+    CaseMap, CodeValues, FilterRanges, IndexType, LayoutStrategy, Probe, RawQuad, TermPredicate,
+    TextOptions, TypeSectionMap, ValueColumn, VortexRdfStore,
 };
+use vortex_rdf_jni::engine::Store;
 use vortex_rdf_jni::payload::{Limits, Payload};
 use vortex_rdf_jni::streams::TermStream;
 
@@ -138,6 +141,14 @@ pub fn builds() -> Vec<Built> {
     ]
 }
 
+/// The quads as an N-Quads document, one a line, in their order: the spellings are its terms.
+pub fn nquads(quads: &[Quad]) -> String {
+    quads
+        .iter()
+        .map(|[s, p, o, g]| format!("{s} {p} {o} {g} .\n"))
+        .collect()
+}
+
 /// Writes the store and returns its path.
 pub fn write(dir: &std::path::Path, built: &Built, quads: &[Quad]) -> String {
     let path = dir.join(format!("{}.vortex", built.name));
@@ -254,6 +265,19 @@ pub fn reference_quads(path: &str, in_memory: bool, pattern: [Option<&str>; 4]) 
                 .collect()
         })
     })
+}
+
+/// The scan's `rows` in the order `built`'s store at `path` holds its base rows, `(s, p, o, g)`: by the terms'
+/// codes under the Dictionary layout, which rank a term by its type and then its value, and by their spellings,
+/// as the scan's set is sorted, under any other.
+pub fn in_base_order(path: &str, built: &Built, rows: BTreeSet<Quad>) -> Vec<Quad> {
+    let mut rows: Vec<Quad> = rows.into_iter().collect();
+    if built.layout == LayoutStrategy::Dictionary {
+        let store = Store::open(path, false).expect("open the store");
+        let code = |term: &String| store.encode(term).unwrap().expect("a stored term");
+        rows.sort_by_cached_key(|quad| quad.each_ref().map(code));
+    }
+    rows
 }
 
 /// The row-count and distinct-count hints of a probe's view as core gives them:
@@ -478,6 +502,60 @@ pub fn filter_stores() -> [(Built, Vec<Quad>); 3] {
     ]
 }
 
+/// The Dictionary store of core's typed terms (`typed-terms`) and its quads: 26 of `<http://ex.org/v>` in the default
+/// graph, whose objects fill 15 type sections, some with a tail.
+pub fn typed_terms() -> (Built, Vec<Quad>) {
+    let quads = include_str!("../../../core/src/tests/fixtures/typed-terms.nt")
+        .lines()
+        .map(|line| {
+            let triple = line.strip_suffix(" .").expect("a triple's end");
+            let mut terms = triple.splitn(3, ' ').map(str::to_string);
+            let mut term = || terms.next().expect("three terms");
+            [term(), term(), term(), String::new()]
+        })
+        .collect();
+    let built = Built {
+        name: "typed-terms",
+        layout: LayoutStrategy::Dictionary,
+        indexes: vec![],
+    };
+    (built, quads)
+}
+
+/// The Dictionary stores of the repeated objects, by copy and by reference (`repeats-copy`, `repeats-reference`), and
+/// their quads: 12 of `<http://ex.org/v>` in the default graph, whose integer objects repeat, four subjects an object.
+/// Their codes are 0 the default graph, 1 to 3 the integers 0, 1 and 2, 4 to 15 the subjects and 16 the predicate.
+pub fn repeats() -> [(Built, Vec<Quad>); 2] {
+    let quads: Vec<Quad> = (0..12)
+        .map(|i| {
+            [
+                format!("<http://ex.org/s{i:02}>"),
+                "<http://ex.org/v>".to_string(),
+                format!(
+                    "\"{}\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                    2 - i % 3
+                ),
+                String::new(),
+            ]
+        })
+        .collect();
+    let built = |name, index| Built {
+        name,
+        layout: LayoutStrategy::Dictionary,
+        indexes: vec![index],
+    };
+    [
+        (
+            built("repeats-copy", IndexType::SecondaryByCopy),
+            quads.clone(),
+        ),
+        (
+            built("repeats-reference", IndexType::SecondaryByReference),
+            quads,
+        ),
+    ]
+}
+
 /// A predicate of the filter tests as the bindings take it, and as `filters.tsv` spells it: a kind, its argument,
 /// the `regex` flags, a case (`""` for none, `"lower"` or `"upper"`) and whether a string kind reads `STR()`.
 #[derive(Clone, Debug)]
@@ -693,5 +771,61 @@ pub fn reference_filter(
             .block_on(dict.filter_codes(&predicate, codes))
             .map_err(|e| e.to_string())?;
         Ok((passed.to_vec(), undecided.to_vec()))
+    })
+}
+
+/// The type section map of the dictionary of the store at `path`, as core's handle holds it: the tests' reference for
+/// `Store::sections`.
+pub fn reference_sections(path: &str, in_memory: bool) -> TypeSectionMap {
+    with_reference(path, in_memory, |_, store| {
+        let dict = store.dict_reader().expect("a Dictionary store");
+        dict.sections().clone()
+    })
+}
+
+/// The code ranges core's dictionary answers for `case` on the store at `path`, or its refusal's message: the tests'
+/// reference for `Store::filter_ranges`.
+pub fn reference_ranges(
+    path: &str,
+    in_memory: bool,
+    case: &FilterCase,
+) -> Result<FilterRanges, String> {
+    with_reference(path, in_memory, |runtime, store| {
+        let predicate = case.predicate().map_err(|e| e.to_string())?;
+        let dict = store.dict_reader().expect("a Dictionary store");
+        runtime
+            .block_on(dict.filter_ranges(&predicate))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// The values core's dictionary holds in `column` for a list of codes on the store at `path`, or its refusal's message:
+/// the tests' reference for `Store::values_of_codes`.
+pub fn reference_values_of_codes(
+    path: &str,
+    in_memory: bool,
+    column: ValueColumn,
+    codes: &[u64],
+) -> Result<CodeValues, String> {
+    with_reference(path, in_memory, |runtime, store| {
+        let dict = store.dict_reader().expect("a Dictionary store");
+        runtime
+            .block_on(dict.values_of_codes(column, codes))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// [`reference_values_of_codes`] over a range of codes: the tests' reference for `Store::values_of_range`.
+pub fn reference_values_of_range(
+    path: &str,
+    in_memory: bool,
+    column: ValueColumn,
+    codes: Range<u64>,
+) -> Result<CodeValues, String> {
+    with_reference(path, in_memory, |runtime, store| {
+        let dict = store.dict_reader().expect("a Dictionary store");
+        runtime
+            .block_on(dict.values_of_range(column, codes))
+            .map_err(|e| e.to_string())
     })
 }

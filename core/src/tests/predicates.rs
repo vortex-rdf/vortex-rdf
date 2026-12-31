@@ -107,10 +107,8 @@ fn num_lt_integer_five() {
     check(&typed("true", "boolean"), "num_gt", "5", Definite(false));
 }
 
-/// The examples of issue #141, where SPARQL 1.1 parts from the rdflib rules
-/// this layer used to copy. An `xsd:float` is a single-precision value:
-/// 2^24 + 1 rounds to 2^24, and the float nearest 0.1 (0.100000001490116…)
-/// is no double's 0.1. And a literal without a number orders against none.
+/// An `xsd:float` has single precision: 2^24 + 1 rounds to 2^24, and 0.1
+/// differs from the nearest double. Non-numeric literals fail numeric filters.
 #[test]
 fn xsd_float_is_single_precision_and_non_numbers_do_not_order() {
     let five = typed("5", "integer");
@@ -363,8 +361,7 @@ fn operands_are_promoted_as_xpath_does() {
 /// `8.53362226486206`, either sign, and on either side of the comparison):
 /// there a comparison both roundings settle alike is decided, one they
 /// settle apart is not. An integer from 2^53 on meets a float or a double
-/// undecided, as issue #141 asks: both round it alike, but a Python-based
-/// engine compares an integer with a float exactly instead.
+/// undecided: a Python-based engine can compare them without rounding the integer.
 #[test]
 fn promotion_is_decided_where_engines_round_alike() {
     // The two floats around 8.53362226486206, whose midpoint is the double
@@ -1127,8 +1124,9 @@ fn parse_rejects_malformed() {
     assert!(TermPredicate::parse("num_lt", &typed("0.1", "float")).is_ok());
 }
 
-/// Spellings covering every kind, escapes, single-precision floats and the
-/// 64-bit long rule, in a Dictionary store.
+/// Spellings covering every kind, escapes, single-precision floats, the
+/// 64-bit long rule, and dates and dateTimes with a timezone, without one
+/// and ill-typed, in a Dictionary store.
 async fn predicate_store() -> VortexRdfStore {
     let mut quads = dictionary_test_quads();
     let s = iri_subject("typed");
@@ -1149,6 +1147,16 @@ async fn predicate_store() -> VortexRdfStore {
         typed("99999999999999999999", "long"),
         typed("-1", "unsignedLong"),
         typed("7", "long"),
+        typed("2008-06-20T00:00:00Z", "dateTime"),
+        typed("2008-06-20T02:00:00+02:00", "dateTime"),
+        typed("2008-06-19T23:59:59.5Z", "dateTime"),
+        typed("2008-06-20T00:00:00", "dateTime"),
+        typed("yesterday", "dateTime"),
+        typed("2008-06-20Z", "date"),
+        typed("2008-06-20+14:00", "date"),
+        typed("2008-06-19", "date"),
+        typed("2008-06-20", "date"),
+        typed("2008-02-30", "date"),
         "\"abc\"@en".to_string(),
         "\"abc\"@en-us".to_string(),
         "\"Abc\"".to_string(),
@@ -1208,6 +1216,10 @@ async fn filter_codes_matches_eval() {
             "num_le",
             "\"8.533622741699219\"^^<http://www.w3.org/2001/XMLSchema#float>",
         ),
+        ("datetime_ge", "2008-06-20T00:00:00Z"),
+        ("datetime_ne", "2008-06-20T00:00:00Z"),
+        ("date_lt", "2008-06-20"),
+        ("date_eq", "2008-06-20Z"),
     ]
     .map(|(kind, arg)| (kind, arg.to_owned(), TextOptions::default()))
     .into();
@@ -1294,10 +1306,11 @@ async fn filter_codes_matches_eval() {
 
 /// A spelling that is no term at all — what a foreign writer's dictionary can
 /// hold in a kind's range — never passes and never panics, under every string
-/// kind and every reading of the text. A bare `"` has no literal to parse and
-/// a bare `<`, `_` or `_:` no IRI or label to read, so they are undecided;
-/// `string()` still rejects the kind such a spelling looks like (an IRI or a
-/// blank node), so there it fails.
+/// kind and every reading of the text. A bare `"` has no literal to parse, a
+/// bare `_` is no term (a blank node is spelled `_:`) and a bare `<` or `_:`
+/// has no IRI or label to read, so they are undecided; `string()` still
+/// rejects the kind a `<` or a `_:` starts (an IRI or a blank node), so
+/// there it fails.
 #[test]
 fn malformed_spellings_are_never_true() {
     for (kind, arg) in [
@@ -1322,7 +1335,7 @@ fn malformed_spellings_are_never_true() {
             for spelling in ["<", "<é", "_", "_:", "\"", ""] {
                 let want = match spelling {
                     // No term, or a literal that does not parse.
-                    "" | "\"" => Verdict::Unknown,
+                    "" | "_" | "\"" => Verdict::Unknown,
                     _ if options.as_str => Verdict::Unknown,
                     _ => Verdict::False,
                 };

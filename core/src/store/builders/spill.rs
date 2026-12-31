@@ -1,11 +1,12 @@
 //! Temp-file spill machinery behind the out-of-core builder: the per-build
-//! run directory ([`TempRunsGuard`]), where it is placed, and the error a
-//! failed spill reports. The runs written into it, term-id quad runs and
-//! index-entry runs, are [`runs`](super::runs).
+//! run directory ([`TempRunsGuard`]), where it is placed, when it is removed
+//! ([`RunsRemoval`]), and the error a failed spill reports. The runs written
+//! into it, term-id quad runs and index-entry runs, are [`runs`](super::runs).
 
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::DEFAULT_FAN_IN;
 use crate::error::{Result, VortexRdfError};
@@ -16,7 +17,7 @@ use crate::observe::observe;
 /// OS temp dir is often a size-capped, RAM-backed tmpfs).
 const SPILL_DIR_ENV: &str = "VORTEX_RDF_SPILL_DIR";
 
-/// The parent-directory precedence behind [`TempRunsGuard::create`]: the env
+/// The parent-directory precedence behind [`TempRunsGuard::new`]: the env
 /// override (empty counts as unset), then `base`, then the OS temp dir.
 fn resolve_spill_parent(env_override: Option<std::ffi::OsString>, base: Option<&Path>) -> PathBuf {
     env_override
@@ -93,18 +94,19 @@ fn out_of_descriptors(e: &std::io::Error) -> bool {
 /// The longest file name, in bytes, the common filesystems take.
 const MAX_NAME_BYTES: usize = 255;
 
-/// A unique spill directory for one build's runs, deleted when dropped, so
+/// A unique spill directory for one build's runs, named up front and made with
+/// the first of them ([`make_run_dir`]). It is deleted when the guard drops, so
 /// the runs go even when the chunk stream is abandoned unfinished.
 pub(crate) struct TempRunsGuard {
     dir: PathBuf,
 }
 
 impl TempRunsGuard {
-    /// Create the run directory under the spill parent, named after the file
-    /// the build writes: `.<output>.spill-<uuid>`, by default a hidden sibling
-    /// of the output, or `.vortex-rdf.spill-<uuid>` when there is no output
-    /// name (a build into memory or into a caller's writer) or it would make
-    /// the directory's name longer than a file name may be.
+    /// The run directory's name, under the spill parent and after the file the
+    /// build writes: `.<output>.spill-<uuid>`, by default a hidden sibling of
+    /// the output, or `.vortex-rdf.spill-<uuid>` when there is no output name
+    /// (a build into memory or into a caller's writer) or it would make the
+    /// directory's name longer than a file name may be.
     ///
     /// The parent is, in precedence order: the `VORTEX_RDF_SPILL_DIR`
     /// environment variable, the caller's `base` (a build that writes a file
@@ -112,7 +114,7 @@ impl TempRunsGuard {
     /// replaces, so spills share the output's volume), then
     /// [`std::env::temp_dir`]. Never the working directory: an embedding
     /// server or binding can run with any cwd, even a read-only one.
-    pub(crate) fn create(output: Option<&OsStr>, base: Option<&Path>) -> Result<Self> {
+    pub(crate) fn new(output: Option<&OsStr>, base: Option<&Path>) -> Self {
         let parent = resolve_spill_parent(std::env::var_os(SPILL_DIR_ENV), base);
         let suffix = format!(".spill-{}", uuid::Uuid::new_v4());
         let output = output
@@ -121,22 +123,56 @@ impl TempRunsGuard {
         let mut name = OsString::from(".");
         name.push(output);
         name.push(suffix);
-        let dir = parent.join(name);
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| spill_io_error(&parent, "directory creation", e))?;
-        observe!(Spilled(dir.clone()));
-        Ok(Self { dir })
+        Self {
+            dir: parent.join(name),
+        }
     }
 
     /// The directory spill files go in.
     pub(crate) fn path(&self) -> &Path {
         &self.dir
     }
+
+    /// Delete the directory and the runs in it, as far as they can be.
+    fn remove(&self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 impl Drop for TempRunsGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.remove();
+    }
+}
+
+/// Make `dir`, the run directory a [`TempRunsGuard`] names. A build does so for
+/// its first run of quads, which every other file it spills follows: one whose
+/// quads fit a run and its terms a batch leaves the disk alone, and needs no
+/// writable place.
+pub(crate) fn make_run_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| spill_io_error(dir.parent().unwrap_or(dir), "directory creation", e))?;
+    observe!(Spilled(dir.to_path_buf()));
+    Ok(())
+}
+
+/// Deletes a build's run directory when dropped, whoever still holds the
+/// directory's guard. Vortex's file writer reads the runs on a task it spawns,
+/// which a write that fails or is dropped stops only at the task's next
+/// await: the directory would outlive the write, and stay for good if the
+/// process ended first. A run the task writes or keeps open meanwhile goes
+/// with the guard, once the task lets go of it.
+pub(crate) struct RunsRemoval(Arc<TempRunsGuard>);
+
+impl RunsRemoval {
+    pub(crate) fn of(runs: &Arc<TempRunsGuard>) -> Self {
+        Self(Arc::clone(runs))
+    }
+}
+
+impl Drop for RunsRemoval {
+    fn drop(&mut self) {
+        self.0.remove();
     }
 }
 
@@ -176,9 +212,11 @@ mod tests {
         }
         let base = std::env::temp_dir().join(format!("vortex_spill_test_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
-        let guard = TempRunsGuard::create(None, Some(&base)).unwrap();
+        let guard = TempRunsGuard::new(None, Some(&base));
         let dir = guard.path().to_path_buf();
         assert!(dir.starts_with(&base));
+        assert!(!dir.exists(), "made with the first run, not before");
+        make_run_dir(&dir).unwrap();
         assert!(dir.is_dir());
         drop(guard);
         assert!(!dir.exists());
@@ -198,7 +236,7 @@ mod tests {
             (Some(OsStr::new("out.vortex")), ".out.vortex.spill-"),
             (None, ".vortex-rdf.spill-"),
         ] {
-            let guard = TempRunsGuard::create(output, Some(&base)).unwrap();
+            let guard = TempRunsGuard::new(output, Some(&base));
             let dir = guard.path();
             assert_eq!(dir.parent(), Some(base.as_path()), "{output:?}");
             let name = dir.file_name().unwrap().to_str().unwrap();
@@ -218,9 +256,9 @@ mod tests {
         // build without an output has.
         for (len, fits) in [(211, true), (212, false), (250, false)] {
             let output = "x".repeat(len);
-            let guard = TempRunsGuard::create(Some(OsStr::new(&output)), None).unwrap();
+            let guard = TempRunsGuard::new(Some(OsStr::new(&output)), None);
             let dir = guard.path();
-            assert!(dir.is_dir(), "{len}");
+            make_run_dir(dir).unwrap_or_else(|e| panic!("{len}: {e}"));
             let name = dir.file_name().unwrap().to_str().unwrap();
             let prefix = if fits {
                 format!(".{output}.spill-")

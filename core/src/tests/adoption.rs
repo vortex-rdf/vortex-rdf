@@ -2,14 +2,18 @@
 //! the one open path every target has. The fixtures
 //! hold [`dictionary_test_quads`]: `store-default.vortex` under the Default
 //! layout with no indexes, `store-dictionary-both-indexes.vortex` under the
-//! Dictionary layout with both index families. Setting
+//! Dictionary layout with both index families, and
+//! `store-dictionary-without-counts.vortex` under the Dictionary layout with
+//! its rows and its dictionary alone, the optional per-predicate counts left
+//! out: the file the bindings' tests open for a store that has none. Setting
 //! `VORTEX_RDF_REGEN_FIXTURES` makes `test_fixtures_match_regenerated_stores`
-//! rewrite both files from the current writer before comparing.
+//! rewrite the files from the current writer before comparing.
 
 use super::*;
 
 const DEFAULT_FIXTURE: &[u8] = include_bytes!("fixtures/store-default.vortex");
 const DICTIONARY_FIXTURE: &[u8] = include_bytes!("fixtures/store-dictionary-both-indexes.vortex");
+const UNCOUNTED_FIXTURE: &[u8] = include_bytes!("fixtures/store-dictionary-without-counts.vortex");
 
 /// The Default fixture opens with its layout, empty index roster, row count
 /// and quads, and answers a predicate match by scan.
@@ -101,27 +105,54 @@ async fn test_dictionary_fixture_adopts() {
     }
 }
 
-/// The fixtures are what `to_bytes` writes for their quads today: a
-/// regeneration opens to the same layout, index roster and quads.
+/// The fixture without counts opens under the Dictionary layout with its
+/// quads, and a predicate's view of it has no distinct count.
+#[tokio::test]
+async fn test_fixture_without_counts_has_no_distinct_counts() {
+    let quads = dictionary_test_quads();
+    let store = VortexRdfStore::from_bytes(UNCOUNTED_FIXTURE).await.unwrap();
+    assert_eq!(store.layout(), LayoutStrategy::Dictionary);
+    assert!(store.indexes().is_empty());
+    assert_eq!(store.size().await.unwrap(), quads.len());
+    let p1 = iri("p1");
+    let matched = matched_view(&store, None, Some(&p1), None, None).await;
+    assert_eq!(matched.view_statistics().distinct_counts, [None; 4]);
+    assert_eq!(
+        view_strings(&matched).await,
+        expected_strings(&quads, |i| i % 3 == 1)
+    );
+}
+
+/// The fixtures are what the writer writes for their quads today, `to_bytes`
+/// with the counts and [`file_without_counts`](predicate_counts::file_without_counts)
+/// without: a regeneration opens to the same layout, index roster and quads.
 #[tokio::test]
 async fn test_fixtures_match_regenerated_stores() {
     let quads = dictionary_test_quads();
-    for (fixture, name, layout, indexes) in [
+    let written = async |layout, indexes| {
+        let regenerated = built_store(quads.clone(), layout, indexes).await;
+        regenerated.to_bytes().await.unwrap()
+    };
+    for (fixture, name, layout, bytes) in [
         (
             DEFAULT_FIXTURE,
             "store-default.vortex",
             LayoutStrategy::Default,
-            vec![],
+            written(LayoutStrategy::Default, vec![]).await,
         ),
         (
             DICTIONARY_FIXTURE,
             "store-dictionary-both-indexes.vortex",
             LayoutStrategy::Dictionary,
-            ALL_INDEX_TYPES.to_vec(),
+            written(LayoutStrategy::Dictionary, ALL_INDEX_TYPES.to_vec()).await,
+        ),
+        (
+            UNCOUNTED_FIXTURE,
+            "store-dictionary-without-counts.vortex",
+            LayoutStrategy::Dictionary,
+            predicate_counts::file_without_counts(&quads).await,
         ),
     ] {
-        let regenerated = built_store(quads.clone(), layout, indexes).await;
-        let bytes = regenerated.to_bytes().await.unwrap();
         if std::env::var_os("VORTEX_RDF_REGEN_FIXTURES").is_some() {
             let path =
                 std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/"))
@@ -130,12 +161,13 @@ async fn test_fixtures_match_regenerated_stores() {
         }
         let reread = VortexRdfStore::from_bytes(&bytes).await.unwrap();
         let checked_in = VortexRdfStore::from_bytes(fixture).await.unwrap();
-        assert_eq!(checked_in.layout(), reread.layout(), "{layout:?}");
-        assert_eq!(checked_in.indexes(), reread.indexes(), "{layout:?}");
+        assert_eq!(checked_in.layout(), layout, "{name}");
+        assert_eq!(reread.layout(), layout, "{name}");
+        assert_eq!(checked_in.indexes(), reread.indexes(), "{name}");
         assert_eq!(
             view_strings(&checked_in).await,
             view_strings(&reread).await,
-            "{layout:?}"
+            "{name}"
         );
     }
 }

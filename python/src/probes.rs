@@ -3,6 +3,8 @@
 //! the `*_many` calls. Everything is parsed before any evaluation, so a
 //! malformed probe raises before the store is touched.
 
+use std::ops::Range;
+
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
@@ -38,7 +40,8 @@ impl FromPyObject<'_, '_> for Position {
                         *obj
                     )));
                 }
-                Err(_) => {}
+                Err(e) if e.is_instance_of::<PyTypeError>(obj.py()) => {}
+                Err(e) => return Err(e),
             }
         }
         Err(PyTypeError::new_err(format!(
@@ -149,15 +152,15 @@ fn extract_count(value: &Bound<'_, PyAny>, name: &str) -> PyResult<usize> {
 }
 
 /// The keeps of a `keep` argument: a dict from position (`"s"`, `"p"`,
-/// `"o"`, `"g"`, or 0–3) to a code set or range, applied in `(s, p, o, g)`
-/// order.
+/// `"o"`, `"g"`, or 0–3) to a code set, a code range or a list of ranges,
+/// applied in `(s, p, o, g)` order.
 fn parse_keeps(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(QuadColumn, Keep)>> {
     let Ok(dict) = obj.cast::<PyDict>() else {
         return Err(PyValueError::new_err(
             "keep must be a dict mapping a position (\"s\", \"p\", \"o\", \"g\" or 0-3) to a \
-             code set (U64Column, a u64 buffer or a list of ints) or a code range (a range \
+             code set (U64Column, a u64 buffer or a list of ints), a code range (a range \
              with step 1, or a 2-tuple (lo, hi), the half-open codes lo <= code < hi; a \
-             2-tuple is never a set)",
+             2-tuple is never a set) or a list of code ranges",
         ));
     };
     let mut keeps: Vec<(QuadColumn, Keep)> = Vec::with_capacity(dict.len());
@@ -193,48 +196,78 @@ fn parse_position(position: &Bound<'_, PyAny>) -> PyResult<QuadColumn> {
     ))
 }
 
-/// One keep: a `range` with step 1 or a 2-tuple `(lo, hi)` of ints is a code
-/// range, the half-open codes `lo <= code < hi`; a `U64Column`, a u64 buffer
-/// or any other sequence of ints is a code set, read by [`extract_u64s`] and
-/// shared as it stands when it is already ascending and unique. A 2-tuple is
-/// never a set.
+/// One keep: a [`code_range`] is the half-open codes `lo <= code < hi`; a
+/// list whose first item is a tuple or a `range` is several such ranges, in
+/// any order, which may overlap; a `U64Column`, a u64 buffer or any other
+/// sequence of ints is a code set, read by [`extract_u64s`] and shared as it
+/// stands when it is already ascending and unique. A 2-tuple is never a set,
+/// and an empty list keeps nothing.
 fn parse_keep(spec: &Bound<'_, PyAny>) -> PyResult<Keep> {
-    let py = spec.py();
-    let range_type = py.import("builtins")?.getattr("range")?;
-    let bounds = if spec.is_instance(&range_type)? {
-        let step: i64 = spec.getattr("step")?.extract()?;
-        if step != 1 {
-            return Err(PyValueError::new_err("a keep range must have step 1"));
-        }
-        Some((spec.getattr("start")?, spec.getattr("stop")?))
-    } else if let Ok(tuple) = spec.cast::<PyTuple>()
-        && tuple.len() == 2
+    if let Some(range) = code_range(spec)? {
+        return Ok(Keep::range(range));
+    }
+    if let Ok(list) = spec.cast::<PyList>()
+        && let Ok(first) = list.get_item(0)
+        && (first.is_instance_of::<PyTuple>() || is_range(&first)?)
     {
-        Some((tuple.get_item(0)?, tuple.get_item(1)?))
-    } else {
-        None
-    };
-    if let Some((lo, hi)) = bounds {
-        return Ok(Keep::range(code_bound(&lo)?..code_bound(&hi)?));
+        let ranges = list
+            .iter()
+            .enumerate()
+            .map(|(at, item)| {
+                code_range(&item)?.ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "a keep of several code ranges holds ranges only: item {at} is no code \
+                         range (a range with step 1, or a 2-tuple (lo, hi))"
+                    ))
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        return Ok(Keep::ranges(ranges));
     }
     let codes = extract_u64s(spec).map_err(|e| {
         PyValueError::new_err(format!(
             "a keep is a code set (U64Column, a u64 buffer or a list of non-negative ints below \
-             2**64) or a code range (a range with step 1, or a 2-tuple (lo, hi), the half-open \
-             codes lo <= code < hi; a 2-tuple is never a set): {e}"
+             2**64), a code range (a range with step 1, or a 2-tuple (lo, hi), the half-open \
+             codes lo <= code < hi; a 2-tuple is never a set) or a list of code ranges: {e}"
         ))
     })?;
     Ok(Keep::from(codes))
 }
 
+/// The half-open code range `spec` spells, a `range` with step 1 or a
+/// 2-tuple, its ends as given; `None` for a value of another shape. A
+/// `range` of another step, or an end that is no code, is a `ValueError`.
+pub(crate) fn code_range(spec: &Bound<'_, PyAny>) -> PyResult<Option<Range<TermCode>>> {
+    let (lo, hi) = if let Ok(tuple) = spec.cast::<PyTuple>() {
+        if tuple.len() != 2 {
+            return Ok(None);
+        }
+        (tuple.get_item(0)?, tuple.get_item(1)?)
+    } else if is_range(spec)? {
+        let step: i64 = spec.getattr("step")?.extract()?;
+        if step != 1 {
+            return Err(PyValueError::new_err("a code range must have step 1"));
+        }
+        (spec.getattr("start")?, spec.getattr("stop")?)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(code_bound(&lo)?..code_bound(&hi)?))
+}
+
+/// Whether `obj` is a Python `range`.
+fn is_range(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    obj.is_instance(&obj.py().import("builtins")?.getattr("range")?)
+}
+
 /// A range bound as a code: a non-negative int below 2**64.
 fn code_bound(value: &Bound<'_, PyAny>) -> PyResult<TermCode> {
     let bound: i128 = value.extract().map_err(|_| {
-        PyValueError::new_err("a keep range bound must be an integer from 0 to 2**64 - 1")
+        PyValueError::new_err("a code range bound must be an integer from 0 to 2**64 - 1")
     })?;
     TermCode::try_from(bound).map_err(|_| {
         PyValueError::new_err(format!(
-            "keep range bound {bound} is outside the code range 0 to 2**64 - 1"
+            "code range bound {bound} is outside 0 to 2**64 - 1"
         ))
     })
 }

@@ -3,7 +3,7 @@
 import { describe, test, expect } from 'vitest';
 import { Readable } from 'node:stream';
 import type { Quad, Term } from '@rdfjs/types';
-import { VortexRdfStore } from '@vortex-rdf/vortex-rdf-store';
+import { VortexRdfStore, deserializeRdf, serializeRdf } from '@vortex-rdf/vortex-rdf-store';
 import { NEW_QUAD, df, ex, nquadsStore } from './support.js';
 
 describe('term validation and malformed input', () => {
@@ -193,5 +193,92 @@ describe('error types', () => {
             expect(thrown).not.toBeInstanceOf(RangeError);
         }
         await expect(VortexRdfStore.fromBytes(new Uint8Array([1, 2, 3]))).rejects.not.toThrow(TypeError);
+    });
+});
+
+// wasm-bindgen's glue checks no string it passes to Rust, so each export that
+// takes one checks it itself.
+describe('a string argument that is no string', () => {
+    const values: [unknown, string][] = [[5, 'number'], [null, 'null'], [{}, 'object']];
+
+    /** Every value of `values` handed to `call` rejects with a `TypeError`
+     *  naming the argument as `what`. */
+    async function rejectsNonStrings(what: string, call: (value: any) => Promise<unknown>): Promise<void> {
+        for (const [value, shape] of values) {
+            const message = `${what} is a string, got ${shape}`;
+            const thrown = await call(value).then(() => undefined, (error: unknown) => error);
+            expect(thrown, message).toBeInstanceOf(TypeError);
+            expect((thrown as TypeError).message).toBe(message);
+        }
+    }
+
+    test('TermDict.encode throws a TypeError', async () => {
+        const dict = (await nquadsStore()).termDict()!;
+        for (const [value, shape] of [...values, [[], 'an array'] as const]) {
+            const message = `a term is a string, got ${shape}`;
+            expect(() => dict.encode(value as string), message).toThrow(TypeError);
+            expect(() => dict.encode(value as string), message).toThrow(new TypeError(message));
+        }
+    });
+
+    test('fromString rejects a text that is no string', async () => {
+        await rejectsNonStrings('the RDF text', (text) => VortexRdfStore.fromString(text, 'ntriples'));
+    });
+
+    test('fromString rejects a format that is no string', async () => {
+        await rejectsNonStrings('a format name', (format) => VortexRdfStore.fromString('', format));
+    });
+
+    test('toRdf rejects a format that is no string', async () => {
+        const store = await nquadsStore();
+        await rejectsNonStrings('a format name', (format) => store.toRdf(format));
+    });
+
+    test('serializeRdf rejects an input that is no string', async () => {
+        await rejectsNonStrings('the RDF text', (input) => serializeRdf(input, 'ntriples'));
+    });
+
+    test('serializeRdf rejects a format that is no string', async () => {
+        await rejectsNonStrings('a format name', (format) => serializeRdf('', format));
+    });
+
+    test('deserializeRdf rejects a format that is no string', async () => {
+        const bytes = await (await nquadsStore()).toBytes();
+        await rejectsNonStrings('a format name', (format) => deserializeRdf(bytes, format));
+    });
+
+    test('the arguments are checked in their order, before anything is read', async () => {
+        const five = 5 as any;
+        await expect(VortexRdfStore.fromString(five, five)).rejects
+            .toThrow(new TypeError('the RDF text is a string, got number'));
+        await expect(serializeRdf(five, five)).rejects
+            .toThrow(new TypeError('the RDF text is a string, got number'));
+        // Bytes that are no store are not read.
+        await expect(deserializeRdf(new Uint8Array([1, 2, 3]), five)).rejects
+            .toThrow(new TypeError('a format name is a string, got number'));
+    });
+});
+
+describe('a refusal names null and an array as what they are', () => {
+    test('a code, a count, a column name, a term code and a predicate key', async () => {
+        const store = await nquadsStore();
+        const dict = store.termDict()!;
+        const predicate = (keys: object) => dict.filterRanges({ kind: 'contains', arg: '"a"', ...keys } as any);
+        const refusals: [() => unknown, string][] = [
+            [() => store.countQuads(null, null, null, null, { keep: { o: [null as any] } }), 'a keep code is a number, got null'],
+            [() => store.countQuads(null, null, null, null, { limit: [] as any }), 'limit is a number, got an array'],
+            [() => store.matchCodeBounds(null as any), 'a column name is a string, got null'],
+            [
+                () => dict.decode(null as any),
+                'a term code is a number, an integer from 0 to 2^53 - 1 (Number.MAX_SAFE_INTEGER), got null',
+            ],
+            [() => predicate({ asStr: [] }), "a predicate's asStr is a boolean, got an array"],
+            [() => predicate({ arg: [] }), "a predicate's arg is a string, got an array"],
+            [() => predicate({ case: [] }), "a predicate's case is 'lower' or 'upper', got an array"],
+        ];
+        for (const [call, message] of refusals) {
+            expect.soft(call, message).toThrow(TypeError);
+            expect.soft(call, message).toThrow(new TypeError(message));
+        }
     });
 });

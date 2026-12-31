@@ -1,7 +1,7 @@
 //! A build's batches of terms. The interner holds one batch within the
 //! term share of the build's budget (`MemoryPlan::term_share`); a full batch
 //! closes ([`Batches::close`]) into files under the build's run directory
-//! (its distinct terms in byte order, `terms_{b}.bin`; each id's rank among
+//! (its distinct terms in the build's order, `terms_{b}.bin`; each id's rank among
 //! them, `rank_of_{b}.bin`; the runs of its quads' ids) and the interner
 //! starts over. A build that never closes a batch takes the single-batch
 //! path; one that closes any freezes them together ([`Batches::freeze`]):
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::BuildSizes;
-use super::interner::TermInterner;
+use super::interner::{TermInterner, TermOrder};
 use super::runs::{
     QuadRunFile, QuadRuns, QuadSpiller, RankTable, RankWidth, RecordWriter, SpilledQuads,
 };
@@ -76,8 +76,8 @@ pub(crate) struct FrozenBatches {
     pub(crate) width: RankWidth,
 }
 
-/// The terms of a build of several batches, every batch's in one byte
-/// order, the rank of each its place in that order.
+/// The terms of a build of several batches, every batch's in the build's
+/// one order, the rank of each its place in that order.
 pub(crate) enum BatchTerms {
     /// The Dictionary layout's term dictionary, its windows spilled.
     Dictionary(Arc<SpilledDictionary>),
@@ -87,9 +87,11 @@ pub(crate) enum BatchTerms {
 }
 
 impl BatchTerms {
-    /// The terms of the `closed` batches under `dir`, merged into one byte
-    /// order `fan_in` runs at a time and written where `target` says, kept as
-    /// long as `keep` is; beside them, each batch's terms' global ranks.
+    /// The terms of the `closed` batches under `dir`, merged into the one
+    /// order `target` reads them in (the dictionary's for its windows, byte
+    /// order for the block store) `fan_in` runs at a time and written where
+    /// it says, kept as long as `keep` is; beside them, each batch's terms'
+    /// global ranks.
     fn merge(
         target: MergeTarget,
         dir: &Path,
@@ -101,7 +103,8 @@ impl BatchTerms {
             MergeTarget::Dictionary => {
                 let spill = SpillWindows::create(&dir.join("dict_windows.bin"))?;
                 let mut windows = WindowBuilder::new(DICT_CHUNK_ROWS, spill);
-                let ranks = merge_terms(dir, closed, fan_in, &mut windows)?;
+                let order = TermOrder::Dictionary;
+                let ranks = merge_terms(dir, closed, fan_in, order, &mut windows)?;
                 let (spill, built) = windows.finish()?;
                 let dict = SpilledDictionary::from_spill(spill, built, keep)?;
                 Ok((BatchTerms::Dictionary(Arc::new(dict)), ranks))
@@ -110,7 +113,7 @@ impl BatchTerms {
                 let compressor = sample.train()?;
                 drop(sample);
                 let mut blocks = BlockStoreWriter::create(dir, compressor)?;
-                let ranks = merge_terms(dir, closed, fan_in, &mut blocks)?;
+                let ranks = merge_terms(dir, closed, fan_in, TermOrder::Bytes, &mut blocks)?;
                 Ok((BatchTerms::Blocks(blocks.finish(keep)?), ranks))
             }
         }
@@ -160,8 +163,8 @@ impl Batches {
     }
 
     /// Close the batch `terms` holds: its quads' last run spilled
-    /// ([`QuadSpiller::close_batch`]), its terms written in byte order, each
-    /// as a little-endian `u32` length and its bytes, beside each id's rank
+    /// ([`QuadSpiller::close_batch`]), its terms written in the build's
+    /// order, each as a little-endian `u32` length and its bytes, beside each id's rank
     /// as a little-endian `u32` in id order, its terms folded into the
     /// block store's sample for a string layout, and `terms` cleared for the
     /// next batch.
@@ -206,8 +209,8 @@ impl Batches {
     }
 
     /// Freeze a build that closed a batch: the open batch, if `terms` holds
-    /// any, closed too; then every batch's terms merged into one byte order
-    /// and written where the layout reads them ([`BatchTerms::merge`]), beside
+    /// any, closed too; then every batch's terms merged into the build's
+    /// one order and written where the layout reads them ([`BatchTerms::merge`]), beside
     /// the runs and kept as long as `guard`; then each batch's runs
     /// rewritten as global ranks at the width the distinct terms take, and
     /// pre-merged down to `sizes.fan_in` runs.
@@ -348,7 +351,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut batches = Batches::new(dir.path(), LayoutStrategy::Default);
         assert!(batches.is_empty());
-        let mut terms = TermInterner::new();
+        let mut terms = TermInterner::new(TermOrder::Bytes);
         let mut spiller = QuadSpiller::new(dir.path(), 100);
         // Ids by arrival: c 0, a 1, b 2, é 3.
         ingest(
@@ -385,7 +388,7 @@ mod tests {
     fn each_batch_owns_the_runs_written_since_the_last_close() {
         let dir = tempfile::tempdir().unwrap();
         let mut batches = Batches::new(dir.path(), LayoutStrategy::Default);
-        let mut terms = TermInterner::new();
+        let mut terms = TermInterner::new(TermOrder::Bytes);
         // Runs of one quad: three quads cut two runs as they are pushed and
         // a third as their batch closes.
         let mut spiller = QuadSpiller::new(dir.path(), 1);

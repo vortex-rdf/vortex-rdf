@@ -1,5 +1,8 @@
+mod values;
+
 use super::fixtures::{native_over, windowed_handle};
 use super::*;
+use crate::store::layouts::dictionary::order::cmp_terms;
 use futures::FutureExt as _;
 use vortex_array::arrays::VarBinViewArray;
 
@@ -46,15 +49,23 @@ async fn window_search_reads_one_window_at_most() {
     let (before, asked) = (fbd.debug_windows_rebuilt(), fbd.debug_windows_requested());
     let between = format!("{}~", terms[99]);
     assert_eq!(fbd.encode_exact(&between).await.unwrap(), None);
-    assert_eq!(fbd.lower_bound(between.as_bytes()).await.unwrap(), 100);
-    assert_eq!(fbd.encode_exact("!").await.unwrap(), None);
-    assert_eq!(fbd.lower_bound(b"!").await.unwrap(), 0);
+    assert_eq!(fbd.lower_bound(&between).await.unwrap(), 100);
+    // Terms of sections the dictionary lacks, before its IRIs and after.
+    assert_eq!(fbd.encode_exact("").await.unwrap(), None);
+    assert_eq!(fbd.lower_bound("").await.unwrap(), 0);
+    assert_eq!(fbd.encode_exact("\"a\"").await.unwrap(), None);
+    assert_eq!(fbd.lower_bound("\"a\"").await.unwrap(), 0);
     assert_eq!(fbd.encode_exact("~").await.unwrap(), None);
-    assert_eq!(fbd.lower_bound(b"~").await.unwrap(), 600);
+    assert_eq!(fbd.lower_bound("~").await.unwrap(), 600);
+    // An IRI below the first, and one above the last.
+    assert_eq!(fbd.encode_exact("<a>").await.unwrap(), None);
+    assert_eq!(fbd.lower_bound("<a>").await.unwrap(), 0);
+    assert_eq!(fbd.encode_exact("<z>").await.unwrap(), None);
+    assert_eq!(fbd.lower_bound("<z>").await.unwrap(), 600);
     assert_eq!(fbd.debug_windows_rebuilt(), before);
     assert_eq!(fbd.debug_windows_requested(), asked);
     let inside = format!("{}~", terms[150]);
-    assert_eq!(fbd.lower_bound(inside.as_bytes()).await.unwrap(), 151);
+    assert_eq!(fbd.lower_bound(&inside).await.unwrap(), 151);
     assert_eq!(fbd.debug_windows_requested(), asked + 1);
 }
 
@@ -87,7 +98,7 @@ async fn probes_of_one_window_rebuild_it_once() {
     assert_eq!(fbd.debug_windows_rebuilt() - before, 1);
     assert_eq!(fbd.encode_exact(&terms[142]).await.unwrap(), Some(142));
     let inside = format!("{}~", terms[150]);
-    assert_eq!(fbd.lower_bound(inside.as_bytes()).await.unwrap(), 151);
+    assert_eq!(fbd.lower_bound(&inside).await.unwrap(), 151);
     assert_eq!(fbd.debug_windows_rebuilt() - before, 1);
 
     fbd.debug_clear_cache();
@@ -159,16 +170,13 @@ async fn windows_of_widely_varying_term_lengths_resolve() {
         let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
         for (i, term) in terms.iter().enumerate() {
             assert_eq!(fbd.encode_exact(term).await.unwrap(), Some(i as TermCode));
-            assert_eq!(
-                fbd.lower_bound(term.as_bytes()).await.unwrap(),
-                i as TermCode
-            );
+            assert_eq!(fbd.lower_bound(term).await.unwrap(), i as TermCode);
         }
         let past_the_longest = format!("{}~", terms[9]);
         assert_eq!(fbd.encode_exact(&past_the_longest).await.unwrap(), None);
         assert_eq!(
-            fbd.lower_bound(past_the_longest.as_bytes()).await.unwrap(),
-            d.lower_bound(past_the_longest.as_bytes())
+            fbd.lower_bound(&past_the_longest).await.unwrap(),
+            d.lower_bound(&past_the_longest)
         );
         // Ascending codes decode short, long and short terms through one
         // cursor per window.
@@ -190,8 +198,8 @@ async fn windows_of_widely_varying_term_lengths_resolve() {
 fn stored_spellings() -> Vec<String> {
     [
         "",
-        "\"x\"@EN",
         "\"y\"",
+        "\"x\"@EN",
         "<http://ex/a b>",
         "<http://ex/c>",
         "_:b0",
@@ -213,7 +221,7 @@ async fn decode_terms_with_reads_stored_spellings_window_by_window() {
     let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
     let reader = reader(&fbd);
 
-    let codes = [4, 3, 1, 99, 2, 5];
+    let codes = [4, 3, 2, 99, 1, 5];
     let mut terms = vec![None; codes.len()];
     let mut visits = [0usize; 6];
     reader
@@ -475,9 +483,9 @@ async fn lookups_decompress_alike_on_either_residency() {
                     read_resident,
                     "{pass} encode {probe}, windows of {window}"
                 );
-                let resident = d.lower_bound(probe.as_bytes());
+                let resident = d.lower_bound(probe);
                 let read_resident = decompressed();
-                assert_eq!(fbd.lower_bound(probe.as_bytes()).await.unwrap(), resident);
+                assert_eq!(fbd.lower_bound(probe).await.unwrap(), resident);
                 assert_eq!(
                     decompressed(),
                     read_resident,
@@ -514,7 +522,7 @@ async fn window_searches_match_the_resident_dictionary() {
     );
     terms.extend((0..300).map(|i| format!("<http://example.org/iri/{i:04}>")));
     terms.extend((0..80).map(|i| format!("_:b{i:03}")));
-    terms.sort();
+    terms.sort_by(|a, b| cmp_terms(a, b));
     terms.dedup();
     assert_eq!(terms.len(), 591);
     let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
@@ -523,7 +531,7 @@ async fn window_searches_match_the_resident_dictionary() {
     let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
     assert_eq!(fbd.debug_window_count(), 6);
 
-    assert_eq!(fbd.kind_ranges().await.unwrap(), *d.kind_ranges());
+    assert_eq!(fbd.kind_ranges().clone(), *d.kind_ranges());
     let all: Vec<TermCode> = (0..terms.len() as TermCode).collect();
     let sparse: Vec<TermCode> = all.iter().copied().step_by(7).collect();
     let mut probes: Vec<String> = [
@@ -545,13 +553,14 @@ async fn window_searches_match_the_resident_dictionary() {
     }
     for probe in &probes {
         assert_eq!(
-            fbd.lower_bound(probe.as_bytes()).await.unwrap(),
-            d.lower_bound(probe.as_bytes()),
+            fbd.lower_bound(probe).await.unwrap(),
+            d.lower_bound(probe),
             "lower_bound {probe:?}"
         );
+        // A prefix inside a literal is refused, alike.
         assert_eq!(
-            fbd.prefix_range(probe).await.unwrap(),
-            d.prefix_range(probe),
+            fbd.prefix_range(probe).await.map_err(|e| e.to_string()),
+            d.prefix_range(probe).map_err(|e| e.to_string()),
             "prefix_range {probe:?}"
         );
     }
@@ -580,7 +589,6 @@ async fn window_searches_match_the_resident_dictionary() {
 #[tokio::test]
 async fn filter_codes_rebuilds_only_candidate_windows() {
     let (fbd, _) = windowed_handle(600, 100).await;
-    fbd.kind_ranges().await.unwrap();
     let (before, asked) = (fbd.debug_windows_rebuilt(), fbd.debug_windows_requested());
     // An IRI is a text only under `STR()`; a `contains` reads it, where a
     // prefix is a code range (below).
@@ -632,7 +640,6 @@ async fn an_iri_prefix_under_str_is_a_code_range() {
 
     let (fbd, _) = windowed_handle(600, 100).await;
     assert!(fbd.bracketed_iris());
-    fbd.kind_ranges().await.unwrap();
     let options = TextOptions {
         as_str: true,
         ..Default::default()
@@ -748,7 +755,6 @@ async fn the_iri_range_stands_in_only_for_bracketed_iris() {
 #[tokio::test]
 async fn filter_codes_refuses_bad_candidates_before_reading() {
     let (fbd, _) = windowed_handle(600, 100).await;
-    fbd.kind_ranges().await.unwrap();
     let (before, asked) = (fbd.debug_windows_rebuilt(), fbd.debug_windows_requested());
     let predicate = TermPredicate::parse("str_prefix", "http://").unwrap();
     for codes in [
@@ -792,14 +798,14 @@ async fn filter_codes_survives_foreign_spellings() {
     ]
     .map(String::from)
     .into();
-    terms.sort();
+    terms.sort_by(|a, b| cmp_terms(a, b));
     let code = |spelling: &str| terms.iter().position(|t| t == spelling).unwrap() as TermCode;
     let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
     let d = TermDictionary::compress_windowed(plain, 3).unwrap();
     let native = crate::tests::open_native_bytes(crate::tests::write_dict_only_store(&d).await);
     let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
     assert_eq!(fbd.debug_window_count(), 3);
-    assert_eq!(fbd.kind_ranges().await.unwrap(), *d.kind_ranges());
+    assert_eq!(fbd.kind_ranges().clone(), *d.kind_ranges());
 
     let all: Vec<TermCode> = (0..terms.len() as TermCode).collect();
     let (quote, lt, lt_e, underscore, blank) =
@@ -943,10 +949,9 @@ async fn lookups_answer_as_bisection_at_every_window_size() {
                     found(probe),
                     "{case}"
                 );
-                let needle = probe.as_bytes();
-                assert_eq!(d.lower_bound(needle), bound(probe), "{case}");
+                assert_eq!(d.lower_bound(probe), bound(probe), "{case}");
                 assert_eq!(
-                    fbd.lower_bound(needle).await.unwrap(),
+                    fbd.lower_bound(probe).await.unwrap(),
                     bound(probe),
                     "{case}"
                 );

@@ -433,43 +433,43 @@ fn records_value_counts() -> bool {
     true
 }
 
-/// The dictionary child's strategy: every source chunk written verbatim as
-/// one flat leaf under a chunked node (no sampling, no re-encoding), so the
-/// leaves are the self-contained FSST windows (`TermDictionary::compress`)
-/// the file-backed dictionary reads. With `zone_rows` (the window length) the
-/// term column gets one zone per window, recording the window's exact first
-/// and last term (`vortex.min()`/`vortex.max()`); `None`, for chunks of uneven
-/// length, writes no zone map, and so does a window of more rows than a zone
-/// can span (`u32::MAX`).
-pub(crate) fn dict_child_strategy(
-    zone_rows: Option<std::num::NonZeroUsize>,
+/// The dictionary child's strategy. The term column's chunks are each
+/// written verbatim as one flat leaf under a chunked node (no sampling, no
+/// re-encoding), so the leaves are the self-contained FSST windows
+/// (`TermDictionary::compress`) the file-backed dictionary reads. The term
+/// column carries no zone map: its terms are in the dictionary's order, not
+/// their bytes', so the least and greatest bytes of a window bound no
+/// search, and each window's first and last term are written beside the
+/// child instead ([`dict_bounds_strategy`]). Each of `value_fields`, the
+/// child's value columns, is written a leaf a piece
+/// ([`PieceStrategy`](super::pieces::PieceStrategy)): a leaf all null, or
+/// the values of one valued part's terms of one window, compressed with the
+/// [`store_compressor`].
+pub(crate) fn dict_child_strategy<'a>(
+    value_fields: impl IntoIterator<Item = &'a str>,
 ) -> Arc<dyn vortex_layout::LayoutStrategy> {
     use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex_layout::layouts::struct_::StructStrategy;
-    use vortex_layout::layouts::zoned::writer::{
-        ZoneMapOptions, ZonedLayoutOptions, ZonedStrategy,
-    };
 
-    let leaves = ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
-    let zone_len = zone_rows.and_then(|rows| NonZeroU32::try_from(rows).ok());
-    let terms: Arc<dyn vortex_layout::LayoutStrategy> = match zone_len {
-        Some(zone_len) => Arc::new(ZonedStrategy::new(
-            leaves,
-            FlatLayoutStrategy::default(),
-            ZonedLayoutOptions::default()
-                .with_default_zone_maps([ZoneMapOptions::new(
-                    zone_len,
-                    crate::zone_stats::zone_map::exact_bound_aggregates()
-                        .iter()
-                        .cloned(),
-                )])
-                .with_concurrency(NonZeroUsize::MIN),
-        )),
-        None => Arc::new(leaves),
-    };
-    Arc::new(StructStrategy::new(
-        Arc::new(FlatLayoutStrategy::default()),
-        terms,
-    ))
+    let leaves = || Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
+    let mut child = StructStrategy::new(Arc::new(FlatLayoutStrategy::default()), leaves());
+    let mut pieces: Option<Arc<dyn vortex_layout::LayoutStrategy>> = None;
+    for field in value_fields {
+        let pieces = pieces.get_or_insert_with(|| {
+            Arc::new(super::pieces::PieceStrategy::new(
+                leaves(),
+                store_compressor().build(),
+            ))
+        });
+        child = child.with_field_writer(field, Arc::clone(pieces));
+    }
+    Arc::new(child)
+}
+
+/// The strategy of the dictionary's window bounds
+/// ([`bounds`](crate::store::layouts::dictionary::bounds)): their one chunk
+/// written verbatim as one flat leaf, which an open reads whole in one read.
+pub(crate) fn dict_bounds_strategy() -> Arc<dyn vortex_layout::LayoutStrategy> {
+    Arc::new(vortex_layout::layouts::flat::writer::FlatLayoutStrategy::default())
 }

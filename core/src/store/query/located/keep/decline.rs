@@ -19,27 +19,31 @@ impl LocatedRun {
     /// `slot` admits for less than testing the run's rows costs
     /// ([`Question::RunDecline`]), asked of a keep it looks up: one it
     /// searches, a set code by code and a range by its bounds, on the slot a
-    /// sorted run sorts or on the subject of a reference run, whose rows
-    /// come in the quad table's order (by subject where the store sorts it,
-    /// as the general match then searches them, and as the run then searches
-    /// a range itself; on another it tests the keep, so a decline costs the
-    /// run's test, never more than the general match); and a set of
-    /// subjects, which it locates in the base, sorted by subject, and reads
-    /// there in base order. On a copy index's run, whose view the general
-    /// match serves, only while it looks them up rather than pass over the
-    /// `view_rows` rows of its view, the run's positions before its keeps:
-    /// on a gap run the most it may hold, as the general match weighs its
-    /// lookups, which check the graph only at the rows they find where that
-    /// costs less than checking the run, or, weighing a set of subjects
-    /// again, the run's rows in the zones its checks leave it to read
+    /// sorted run sorts or on the subject of a reference run, whose rows come
+    /// in the quad table's order (by subject where the store sorts it, as the
+    /// general match then searches them, and as the run then searches a range
+    /// itself; on another it tests the keep, so a decline costs the run's
+    /// test, never more than the general match); and a set of subjects, which
+    /// it locates in the base, sorted by subject, and reads there in base
+    /// order. On a copy index's run, whose view the general match serves,
+    /// only while it looks them up rather than pass over the `view_rows` rows
+    /// of its view, the run's positions before its keeps: on a gap run the
+    /// most it may hold, as the general match weighs its lookups, which check
+    /// the graph only at the rows they find where that costs less than
+    /// checking the run, or, weighing a set of subjects again, the run's rows
+    /// in the zones its checks leave it to read
     /// ([`declined`](Self::declined)). On a copy index's gap run, a set on
     /// the slot the run sorts is weighed with the rows its searches find
     /// ([`found_rows`](Self::found_rows), `end_rows` its end codes' fewer)
     /// against the run's test of the set's span, the run's rows
-    /// ([`Question::CopyGapDecline`]). Any other keep the general match
-    /// tests at every row, as the run does: no question. It is asked before
-    /// any set or range is listed ([`keep`](Self::keep)), so never of a
-    /// listed run.
+    /// ([`Question::CopyGapDecline`]); several ranges there, whose rows no
+    /// count tells before they are searched, are tested on their span.
+    /// Several ranges it searches on any other run are weighed as the codes
+    /// it searches them by, two a range ([`Keep::searched_codes`]); those of
+    /// subjects on a copy index's run it passes. Any other keep the general
+    /// match tests at every row, as the run does: no question. It is asked
+    /// before any set or range is listed ([`keep`](Self::keep)), so never of
+    /// a listed run.
     fn lookup_question(
         &self,
         store: &VortexRdfStore,
@@ -59,6 +63,9 @@ impl LocatedRun {
             RunTable::Listed { .. } => return None,
         };
         let (lookups, lookup) = match keep {
+            Keep::Ranges(_) if searched && !self.checked_copy() => {
+                (keep.searched_codes()?, RunLookup::Searched)
+            }
             Keep::Set(codes) if searched && self.checked_copy() => {
                 return Some(Question::CopyGapDecline {
                     codes: codes.len(),

@@ -1,6 +1,10 @@
 //! The term dictionary of [`LayoutStrategy::Dictionary`]: s/p/o/g stored as
-//! codes into one sorted dictionary of N-Triples spellings, a term's code
-//! being its rank, so code order is byte order. [`codec`] encodes and
+//! codes into one dictionary of N-Triples spellings sorted by type and then
+//! by value, a term's code being its rank in that order. [`order`] is the
+//! order and the type section map that says which codes hold which type,
+//! [`values`] the native columns of the terms' values, and [`bounds`] the
+//! windows' first and last terms, written beside the child. [`codec`]
+//! encodes and
 //! decodes chunks, [`ingest`] collects and interns terms at build time,
 //! [`storage`] holds a resident dictionary's terms and reads and writes the
 //! `dictionary` child, [`term_dict`] is the frozen dictionary,
@@ -16,12 +20,14 @@
 
 #[cfg(not(feature = "file-io"))]
 mod absent;
+pub(crate) mod bounds;
 mod codec;
 mod decode_terms;
 #[cfg(feature = "file-io")]
 pub(crate) mod file_backed;
 mod handles;
 pub(crate) mod ingest;
+pub(crate) mod order;
 pub mod predicates;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod sample;
@@ -30,6 +36,8 @@ mod sharing;
 pub(crate) mod spilled;
 pub(crate) mod storage;
 pub(crate) mod term_dict;
+pub(crate) mod values;
+mod verdicts;
 mod window_search;
 pub(crate) mod windows;
 
@@ -45,8 +53,14 @@ pub(crate) use self::file_backed::FileBackedDict;
 pub(crate) use self::handles::DictAccess;
 pub use self::handles::{DictReader, DictSnapshot};
 pub use self::ingest::DictionaryQuadSink;
+pub use self::order::{
+    LangRangeSections, TermClass, TermValue, TypeSection, TypeSectionMap, ValueColumn,
+};
 pub use self::predicates::{
-    CaseMap, KindRanges, NumOp, Number, TermPredicate, TextOptions, TextPredicate, Verdict,
+    CaseMap, KindRanges, NumOp, Number, Temporal, TermPredicate, TextOptions, TextPredicate,
+    Verdict,
 };
 pub use self::sharing::distinct_codes;
 pub(crate) use self::term_dict::TermDictionary;
+pub use self::values::{CodeValues, ValueBuffer};
+pub use self::verdicts::FilterRanges;

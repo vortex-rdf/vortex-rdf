@@ -255,14 +255,16 @@ impl VortexRdfStore {
 
     /// A keep on the subject column by located runs: in a file sorted by `s`
     /// the rows with `lo <= s < hi` are one run, as are a set of consecutive
-    /// codes' ([`Keep::as_searched`]), and each of any other set's codes one
-    /// run, found by binary search over the mapped column's leaf metadata, so
-    /// no column is read, no expression bound, and a pending filter stays
-    /// pending beside the narrowed selection. The runs intersect `selection`,
-    /// which stays a range wherever the admitted rows are one run of it.
+    /// codes' ([`Keep::as_searched`]), and each of any other set's codes, and
+    /// of several ranges, one run, found by binary search over the mapped
+    /// column's leaf metadata, so no column is read, no expression bound, and
+    /// a pending filter stays pending beside the narrowed selection. The runs
+    /// intersect `selection`, which stays a range wherever the admitted rows
+    /// are one run of it.
     ///
     /// `None` declines to the stream: the file is not sorted by `s`, a chunk
-    /// has no probe, or the set is too large to look up code by code (see
+    /// has no probe, or the set is too large to look up code by code, as
+    /// several ranges are range by range, at two codes a range (see
     /// [`Question::FileLocate`]).
     async fn keep_located(
         file: &NativeStoreFile,
@@ -271,17 +273,12 @@ impl VortexRdfStore {
         row_count: usize,
     ) -> Result<Option<RowSelection>> {
         let keep = keep.as_searched();
-        Ok(match &*keep {
-            Keep::Range(lo, hi) => subject_runs::locate_subject_code_range(file, *lo..*hi)
+        let rows = selection.len(row_count);
+        Ok(match (&*keep, keep.searched_codes()) {
+            (Keep::Range(lo, hi), _) => subject_runs::locate_subject_code_range(file, *lo..*hi)
                 .await?
                 .map(|run| selection.clone().intersect_range(run)),
-            Keep::Set(codes)
-                if decide(Question::FileLocate {
-                    codes: codes.len(),
-                    rows: selection.len(row_count),
-                })
-                .is_lookup() =>
-            {
+            (_, Some(codes)) if decide(Question::FileLocate { codes, rows }).is_lookup() => {
                 let Some(chunks) = subject_runs::sorted_subject_chunks(file) else {
                     return Ok(None);
                 };
@@ -290,7 +287,7 @@ impl VortexRdfStore {
                     .await?
                     .map(|runs| selection.clone().intersect_runs(&runs))
             }
-            Keep::Set(_) => None,
+            _ => None,
         })
     }
 
@@ -298,17 +295,17 @@ impl VortexRdfStore {
     /// file sorted by `(s, p, o, g)` that `column` orders
     /// ([`known_sorted_run`](Self::known_sorted_run),
     /// [`read_sorted_run`](Self::read_sorted_run)), as in memory
-    /// ([`SortedColumn::runs`]): when its searches cost less than reading
-    /// the run's rows point by point or passing them
-    /// ([`Question::FileSearch`]; a set of consecutive codes is searched,
-    /// and priced, as the range it fills), each a bounded search through the
-    /// column's chunk probes, which fetch only the leaves the searches
-    /// touch. The runs are intersected with the selection; no other column
-    /// is read, and a pending filter stays pending beside them.
+    /// ([`SortedColumn::runs`]): when its searches cost less than reading the
+    /// run's rows point by point or passing them ([`Question::FileSearch`]; a
+    /// set of consecutive codes is searched, and priced, as the range it
+    /// fills, and several ranges as two codes a range), each a bounded search
+    /// through the column's chunk probes, which fetch only the leaves the
+    /// searches touch. The runs are intersected with the selection; no other
+    /// column is read, and a pending filter stays pending beside them.
     ///
-    /// `None` declines to the next way the file keeps the view: a set too
-    /// large to search code by code, or a column whose chunks have no
-    /// probe.
+    /// `None` declines to the next way the file keeps the view: a set, or
+    /// ranges, too many to search one by one, or a column whose chunks have
+    /// no probe.
     async fn keep_sorted_run_file(
         file: &NativeStoreFile,
         selection: &RowSelection,
@@ -318,10 +315,7 @@ impl VortexRdfStore {
     ) -> Result<Option<RowSelection>> {
         let keep = keep.as_searched();
         let search = Question::FileSearch {
-            codes: match &*keep {
-                Keep::Set(codes) => Some(codes.len()),
-                Keep::Range(..) => None,
-            },
+            codes: keep.searched_codes(),
             rows: (window.end - window.start) as usize,
         };
         if !decide(search).is_lookup() {

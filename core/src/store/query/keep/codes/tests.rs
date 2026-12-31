@@ -46,9 +46,15 @@ fn keep_test_matches_admits() {
     let last = Keep::set([TermCode::MAX]);
     let widest = Keep::range(1..TermCode::MAX);
     let reversed = Keep::Range(20, 10);
+    // Several ranges: close together, far apart, and at both ends of the
+    // codes.
+    let near = Keep::ranges([10..20, 30..33, 500..600]);
+    let apart = Keep::ranges([3..9, 1_000_000..1_000_002, far - 1..far + 1]);
+    let ends = Keep::ranges([0..3, TermCode::MAX - 3..TermCode::MAX]);
     let rows = usize::MAX;
     for keep in [
-        &dense, &spread, &sparse, &range, &one, &first, &last, &widest, &reversed,
+        &dense, &spread, &sparse, &range, &one, &first, &last, &widest, &reversed, &near, &apart,
+        &ends,
     ] {
         let test = keep.test(rows);
         let edges = [
@@ -92,6 +98,10 @@ fn keep_test_matches_admits() {
     assert!(matches!(dense.test(rows), KeepTest::Bitmap { .. }));
     assert!(matches!(spread.test(rows), KeepTest::Bitmap { .. }));
     assert!(matches!(sparse.test(rows), KeepTest::Sorted(_)));
+    for keep in [&near, &apart, &ends] {
+        assert!(matches!(keep, Keep::Ranges(_)), "{keep:?}");
+        assert!(matches!(keep.test(rows), KeepTest::Ranges(_)), "{keep:?}");
+    }
     // Over fewer rows a sparse set's bitmap is capped by them: the spread
     // set's span of 999,999 codes takes one from 3,907 rows (256 codes
     // each), while a dense set takes one however few the rows.
@@ -153,5 +163,84 @@ fn one_code_is_the_code_a_keep_admits_alone() {
         Keep::Range(TermCode::MAX, TermCode::MAX),
     ] {
         assert_eq!(keep.one_code(), None, "{keep:?}");
+    }
+}
+
+/// The ranges a keep of several holds, in order.
+fn ranges_of(keep: &Keep) -> Vec<Range<TermCode>> {
+    match keep {
+        Keep::Ranges(ranges) => ranges.iter().collect(),
+        other => panic!("{other:?} is not a keep of several ranges"),
+    }
+}
+
+#[test]
+fn keep_ranges_are_ascending_and_apart() {
+    // In any order given: ascending.
+    assert_eq!(ranges_of(&Keep::ranges([9..12, 3..6])), [3..6, 9..12]);
+    // Ranges that overlap or abut are one; one inside another adds nothing.
+    assert_eq!(
+        ranges_of(&Keep::ranges([20..30, 3..6, 5..8, 8..10, 22..25])),
+        [3..10, 20..30]
+    );
+    // A range of no code, built so or reversed, is dropped.
+    let (lo, hi) = (9, 2);
+    assert_eq!(
+        ranges_of(&Keep::ranges([4..4, lo..hi, 10..14, 3..7])),
+        [3..7, 10..14]
+    );
+    assert_eq!(Keep::ranges([10..14, 3..7]), Keep::ranges([3..7, 10..14]));
+    assert_eq!(
+        format!("{:?}", Keep::ranges([10..14, 3..7])),
+        "Ranges([3..7, 10..14])"
+    );
+}
+
+#[test]
+fn keep_ranges_of_one_range_or_none_are_that_range() {
+    assert!(Keep::ranges([]).is_empty());
+    assert!(Keep::ranges([4..4, 7..7]).is_empty());
+    assert_eq!(Keep::ranges(std::iter::once(3..7)), Keep::Range(3, 7));
+    assert_eq!(Keep::ranges([5..7, 3..5, 4..4]), Keep::Range(3, 7));
+    assert_eq!(Keep::ranges(std::iter::once(7..8)), Keep::Range(7, 8));
+}
+
+/// Ranges of one or two codes each cost a search a code as a set, where
+/// each costs two as a range.
+#[test]
+fn keep_ranges_of_two_codes_at_most_each_are_their_set() {
+    assert_eq!(Keep::ranges([7..9, 3..4]), Keep::set([3, 7, 8]));
+    assert_eq!(Keep::ranges([3..4, 9..10, 5..6]), Keep::set([3, 5, 9]));
+    // One range of three codes among them: ranges.
+    assert_eq!(ranges_of(&Keep::ranges([7..10, 3..4])), [3..4, 7..10]);
+    // Two ranges that are one of four codes: that range.
+    assert_eq!(Keep::ranges([3..5, 5..7]), Keep::Range(3, 7));
+}
+
+#[test]
+fn keep_ranges_admit_the_codes_of_each_range() {
+    let top = TermCode::MAX;
+    for ranges in [
+        vec![3..6, 9..12],
+        vec![0..3, 4..5, 20..30],
+        vec![1..4, 35..40],
+        vec![0..3, top - 3..top],
+    ] {
+        let keep = Keep::ranges(ranges.clone());
+        assert!(matches!(keep, Keep::Ranges(_)), "{keep:?}");
+        assert!(!keep.is_empty() && keep.is_ascending(), "{keep:?}");
+        assert_eq!(keep.one_code(), None, "{keep:?}");
+        assert!(
+            matches!(keep.as_searched(), Cow::Borrowed(same) if *same == keep),
+            "{keep:?}"
+        );
+        assert!(
+            matches!(keep.ascending(), Cow::Borrowed(same) if *same == keep),
+            "{keep:?}"
+        );
+        for code in (0..45).chain(top - 5..=top) {
+            let held = ranges.iter().any(|range| range.contains(&code));
+            assert_eq!(keep.admits(code), held, "{keep:?} at {code}");
+        }
     }
 }

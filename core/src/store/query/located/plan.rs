@@ -277,8 +277,7 @@ impl VortexRdfStore {
             let Some(found) = locate_run(columns, order, prefix, &codes).await? else {
                 continue;
             };
-            // Built here, not by `sorted_run`: an exact run checks nothing, and
-            // the call would cost a point search 2% of its instructions.
+            // An exact run needs none of `sorted_run`'s checks.
             let table = RunTable::Sorted {
                 columns: columns.clone(),
                 table: *store_table,

@@ -245,6 +245,10 @@ describe('matchCodes / termDict gates', () => {
             [{ keep: { p: { start: '1', end: 2 } } }, TypeError],
             [{ keep: { p: { start: -1, end: 2 } } }, RangeError],
             [{ keep: { p: { start: 0, end: 2 ** 53 + 2 } } }, RangeError],
+            [{ keep: { p: [{ start: 1, end: 2 }, 3] } }, TypeError],
+            [{ keep: { p: [3, { start: 1, end: 2 }] } }, TypeError],
+            [{ keep: { p: [{ start: 1 }] } }, TypeError],
+            [{ keep: { p: [{ start: -1, end: 2 }] } }, RangeError],
             [{ keep: { p: 1 } }, TypeError],
             [{ limit: -1 }, RangeError],
             [{ offset: 1.5 }, RangeError],
@@ -257,6 +261,23 @@ describe('matchCodes / termDict gates', () => {
                 expect(() => each.matchCodes(null, null, null, null, options as ReadOptions), name).toThrow(error);
                 expect(() => each.countQuads(null, null, null, null, options as ReadOptions), name).toThrow(error);
             }
+        }
+    });
+
+    test('a keep of several ranges names an item that is no range', async () => {
+        const store = await nquadsStore({ layout: 'dictionary' });
+        const bad: [unknown, string][] = [
+            [3, 'number'],
+            [null, 'null'],
+            [[1, 2], 'an array'],
+            [new Float64Array(2), 'a typed array'],
+            [new DataView(new ArrayBuffer(8)), 'a DataView'],
+        ];
+        for (const [item, shape] of bad) {
+            const options = { keep: { p: [{ start: 1, end: 2 }, item] } } as ReadOptions;
+            const message = `a keep of several code ranges holds ranges only, each { start, end }, got ${shape}`;
+            expect(() => store.countQuads(null, null, null, null, options), shape).toThrow(TypeError);
+            expect(() => store.countQuads(null, null, null, null, options), shape).toThrow(new TypeError(message));
         }
     });
 

@@ -4,9 +4,9 @@
 //! order. Every record is little-endian, one width per kind of run, so a
 //! run's size is its record count times that width (plus the header). A
 //! rank takes the build's [`RankWidth`], W bytes: four while every rank
-//! fits a `u32`, eight past that. An index entry holds its ranks at that
-//! width in memory too ([`EntryRank`]), so a family's buffer of a build of
-//! up to 2^32 terms costs what four-byte ranks always did:
+//! fits a `u32`, eight otherwise. In-memory index entries use the same
+//! width ([`EntryRank`]). Each index run stores row offsets relative to
+//! its first row id, while merged runs store full row ids:
 //!
 //! | Run | Header | Record |
 //! |---|---|---|
@@ -23,7 +23,7 @@
 //!
 //! | File | Record |
 //! |---|---|
-//! | `terms_N.bin` | a batch's distinct terms in byte order: length `u32`, then its bytes |
+//! | `terms_N.bin` | a batch's distinct terms in the build's order: length `u32`, then its bytes |
 //! | `rank_of_N.bin` | per id of the batch, its term's rank within the batch: `u32` |
 //! | `terms_merged_N.bin` | a pre-merge of term files: length `u32`, bytes, batch `u32`, rank within the batch `u32` |
 //! | `granks.bin` | per batch, per rank within it, the term's global rank: `u64` |
@@ -47,7 +47,7 @@
 //! is sorted in its terms' order before it is written (term by term through
 //! [`TermInterner::cmp_terms`](super::interner::TermInterner::cmp_terms),
 //! or as ranks among its own terms where they repeat) and read back through
-//! `rank_of`, each id mapped to its term's rank in byte order. A rank keeps
+//! `rank_of`, each id mapped to its term's rank in the build's order. A rank keeps
 //! its term's order, so a run read back is sorted by rank tuple, the order
 //! the merge compares. An index run is sorted by key, then row id; its row
 //! ids are offsets from the run's first, which a `u32` holds because a run
@@ -93,10 +93,8 @@ pub(crate) use quads::{
 /// widens them as they are spelled.
 pub(crate) type Rank = u64;
 
-/// The bytes a spill record gives each rank. Chosen once, at the freeze
-/// ([`for_terms`](Self::for_terms)), and handed to every run that stores
-/// ranks: a build of up to 2^32 terms spills four bytes a rank, as it
-/// always has.
+/// All spill runs use the same rank width, chosen by [`for_terms`](Self::for_terms)
+/// when the dictionary freezes. Up to 2^32 terms fit in four bytes per rank.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RankWidth {
     Four,
@@ -302,9 +300,7 @@ impl<R: RunRead> RunMerger<R> {
         })
     }
 
-    /// The next item in global order, a repeat of the last one skipped, or
-    /// `None` once every run is drained. Inlined into each caller: called
-    /// once an item, it cost an indexed build about 0.5% more instructions.
+    /// Return the next distinct item in global order, or `None` after all runs end.
     #[inline(always)]
     pub(crate) fn next(&mut self) -> Result<Option<R::Item>> {
         loop {
