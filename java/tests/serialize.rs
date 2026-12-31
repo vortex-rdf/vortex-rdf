@@ -23,7 +23,7 @@ fn file(dir: &Path, name: &str, text: &str) -> PathBuf {
     path
 }
 
-/// The names in `dir`, sorted: a temp file or a spill directory a build left would be among them.
+/// The names in `dir`, sorted: a temp file a build left would be among them.
 fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .unwrap()

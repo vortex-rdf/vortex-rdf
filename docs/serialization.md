@@ -61,11 +61,11 @@ A builder hands these back in one of two shapes
 | Rust | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L68), or [`SortedStreamBuilder::build_vortex_array`](../core/src/store/builders/sorted_stream.rs#L78) / [`SortedInMemoryBuilder::build_vortex_array`](../core/src/store/builders/sorted_in_memory.rs#L33) then [`VortexRdfStore::from_built`](../core/src/store/construct.rs#L114) to name the builder | either | in-memory store |
 | Rust | [`VortexRdfStore::to_bytes`](../core/src/store/persist/serialize.rs#L122) | — (re-serializes a store; one opened from a file and left untouched copies the file) | bytes |
 | Rust | [`VortexRdfStore::from_file_in_memory`](../core/src/store/persist/open/file.rs#L84) | — (reads a `.vortex` file whole, then adopts it in memory) | in-memory store |
-| Python | `serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])` ([`serialize_rdf`](../python/src/serialize.rs#L40)) | out-of-core | file |
-| Python | `VortexRdfStore.from_rdf(data, format, *, layout="dictionary", indexes=[])` ([`from_rdf`](../python/src/serialize.rs#L104)) | out-of-core | in-memory store |
+| Python | `serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])` ([`serialize_rdf`](../python/src/serialize.rs#L41)) | out-of-core | file |
+| Python | `VortexRdfStore.from_rdf(data, format, *, layout="dictionary", indexes=[])` ([`from_rdf`](../python/src/serialize.rs#L105)) | out-of-core | in-memory store |
 | Python | `VortexRdfStore(path, in_memory=True)` | — (calls `from_file_in_memory`) | in-memory store |
 | Python | `store.to_bytes()` / `VortexRdfStore.from_bytes(data)` | — | bytes |
-| Java | `VortexRdfStore.serializeRdf(input, output, indexes)`, or `serializeRdf(input, output, format, layout, indexes, cancel)` ([`serialize_rdf`](../java/src/serialize.rs#L26)) | out-of-core | file |
+| Java | `VortexRdfStore.serializeRdf(input, output, indexes)`, or `serializeRdf(input, output, format, layout, indexes, cancel)` ([`serialize_rdf`](../java/src/serialize.rs#L32)) | out-of-core | file |
 | Java | `VortexRdfStore.fromRdf(data, format, indexes)`, or `fromRdf(data, format, layout, indexes, cancel)` ([`from_rdf`](../java/src/serialize.rs#L72)) | out-of-core | in-memory store |
 | JavaScript | `VortexRdfStore.fromQuads(quads \| Stream<Quad>, {layout, indexes})`, `fromString(text, format, options)` ([`fromString`](../js/src/store.rs#L167-L168)), `serializeRdf(text, format, options)` ([`serializeRdf`](../js/src/lib.rs#L39-L40)) | in memory (the only pipeline compiled to wasm) | in-memory store / bytes |
 | JavaScript | `store.toBytes()` / `VortexRdfStore.fromBytes(bytes)`; `deserializeRdf(bytes, format)` ([`deserializeRdf`](../js/src/lib.rs#L53-L54)) writes RDF text back | — | bytes |
@@ -99,7 +99,7 @@ literals go through `oxrdf`'s `Display`, which escapes them.
 
 Where the stream comes from:
 
-- **RDF text** — [`parse_quads_from_reader`](../core/src/common/terms.rs#L357)
+- **RDF text** — [`parse_quads_from_reader`](../core/src/common/terms.rs#L359)
   drives an `oxrdfio` parser and converts each parsed quad on the spot, so no
   second copy of the terms outlives the conversion. Formats: N-Triples,
   N-Quads, Turtle, TriG, N3, RDF/XML, JSON-LD — named through
@@ -129,6 +129,28 @@ parser, or [`RawQuad::canonical`](../core/src/common/quad.rs#L141), which
 turns four strings into a `RawQuad` and rejects what is no quad (a literal
 subject, a malformed IRI). A `RawQuad` written by hand in some other spelling
 of the same terms is a different quad.
+
+### 3.1 What a document must be
+
+The parsers ask the same of an RDF document whichever surface it comes
+through:
+
+- **Trusted.** They bound neither how deep a JSON-LD document nests its
+  objects, each level more of the stack, nor how far RDF/XML entities nested
+  in one another expand, all of it in memory: a few kilobytes of either, made
+  for it, can end the process.
+- **UTF-8.** RDF/XML that declares another encoding is refused, even as text
+  its caller has decoded. A byte order mark is accepted at the start of
+  RDF/XML and JSON-LD, and is a parse error in the other formats.
+- **Of absolute IRIs, or with a base of its own** (`@base`, `xml:base`): no
+  surface gives the parser one, such as the address the document came from.
+  Any other relative IRI is a parse error, but in JSON-LD, which leaves out
+  the statement it is in, as its specification has it.
+- **Complete.** A JSON-LD `@context` given by its address is not fetched: the
+  document is refused. An empty document has no quads, but in JSON-LD, where
+  it does not parse; `[]` does.
+- **Of terms up to 16 MiB** as it spells them, 8 MiB in JSON-LD. RDF/XML sets
+  no limit.
 
 ---
 
@@ -511,7 +533,7 @@ batch is rewritten, its runs twice. A record cut off partway, a term file out of
 id or rank past its table, is a `Deserialization` error.
 
 A build makes its run directory with its first quad run
-([`make_run_dir`](../core/src/store/builders/spill.rs#L151)), which every other
+([`make_run_dir`](../core/src/store/builders/spill.rs#L152)), which every other
 file it spills follows. One whose quads fit a run and whose terms fit a batch
 leaves the disk alone, and needs no writable place; one that has none fails
 only once it spills. A build that writes a file names the directory after
@@ -522,7 +544,7 @@ to; a build with no output path (an in-memory store, or
 [`quads_stream_to_vortex_writer`](../core/src/io/write/file.rs#L40) into a caller's
 writer), or one whose file name would make the directory's name longer than
 255 bytes, uses `.vortex-rdf.spill-<uuid>`. The directory goes when the build
-ends, however it ends ([`RunsRemoval`](../core/src/store/builders/spill.rs#L164)):
+ends, however it ends ([`RunsRemoval`](../core/src/store/builders/spill.rs#L165)):
 Vortex's file writer reads the runs on a task of its own, which a write that
 fails or is dropped can leave running for a moment, and the removal does not
 wait for it. The parent directory is resolved in
@@ -636,6 +658,9 @@ What the budget does not hold:
   500,000 BSBM quads, an 82 MB document, peaks at 440 MiB, where the same
   quads as N-Triples take 150. A document that is an array of nodes, as
   `vortex-rdf-cli deserialize` writes it, is parsed a node at a time.
+- **The store a build into memory leaves.** Under the string layouts it takes
+  many times the memory of the same store loaded from its file
+  ([§10](#10-adopting-a-build-in-memory)).
 - **The process and its allocator.** The budget bounds what the build
   allocates, not the process's resident memory: the process's code and
   runtime are outside it, and an allocator keeps freed memory a while before
@@ -983,6 +1008,13 @@ store's *compressed-resident* form (through
 - each zone map keeps its column's smallest and largest value, its zones'
   folded once ([`column_bounds`](../core/src/zone_stats/zone_map.rs#L237)), the
   whole-column level a residual asks first.
+
+The string layouts' term columns stay as the build cut them, uncompressed,
+where a store loaded from its file or its bytes keeps the file's encodings.
+That is memory spent on speed: a Default store built of 1M quads, a 96 MiB
+N-Triples document, holds 154 MiB and looks a subject up 25 times as fast as
+the same store loaded from its bytes, which holds 9 MiB. `from_bytes` of a
+built store's `to_bytes` gives the smaller one.
 
 The other in-memory adoption, [`from_parts`](../core/src/store/construct.rs#L97)
 (crate-private; `from_file_in_memory` calls it), takes a store's split parts:

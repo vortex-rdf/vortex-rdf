@@ -88,7 +88,7 @@ VortexRdfStore.fromRdf(bytes, format, indexes);                  // a byte[] of 
 VortexRdfStore.fromRdf(bytes, format, layout, indexes, cancel);  // a null cancel is none
 ```
 
-`fromRdf` builds an open store from an RDF document already in memory, a web response or a test's data say, with no file in between. Close it like any other store. It answers as the file `serializeRdf` writes of the same input does once `open(file, true)` has loaded it, and takes the same names for its options; there is no extension to go by, so the format is always given.
+`fromRdf` builds an open store from an RDF document already in memory, the answer to a `CONSTRUCT` query or a test's data say, with no file in between. Close it like any other store. It answers as the file `serializeRdf` writes of the same input does once `open(file, true)` has loaded it, but for the labels of blank nodes the input leaves unnamed, and takes the same names for its options; there is no extension to go by, so the format is always given.
 
 ```java
 try (VortexRdfStore store = VortexRdfStore.fromRdf(response.body(), "turtle", List.of())) {
@@ -96,7 +96,11 @@ try (VortexRdfStore store = VortexRdfStore.fromRdf(response.body(), "turtle", Li
 }
 ```
 
-The build reads a `byte[]` where it is, so do not change it before the call returns. A `String` is encoded into a `byte[]` first, a second copy of the document while the build runs: give the bytes where you have them. The memory budget is `serializeRdf`'s, and the finished store too is held outside the Java heap. A document of up to 1,048,576 quads leaves the disk alone, unless its terms outgrow the budget; a larger one is sorted on disk while it is built, inside the system's temporary directory or the one `VORTEX_RDF_SPILL_DIR` names. Java has no call to save a built store: to keep one, write its file with `serializeRdf`.
+Build only from documents you trust, with either call: a few kilobytes of JSON-LD or RDF/XML made for it can end the JVM. A document's IRIs must be absolute, or relative to a base the document names itself; [docs/serialization.md §3.1](../docs/serialization.md#31-what-a-document-must-be) has what else it must be.
+
+The build reads a `byte[]` where it is, so do not change it before the call returns. A `String` is encoded into a `byte[]` first, a second copy of the document while the build runs: give the bytes where you have them, and for another layout or a token. An array ends at 2 GiB; a longer document has to come from a file.
+
+The memory budget is `serializeRdf`'s, with a JSON-LD document that is one object on top of it here too. A document of up to 1,048,576 quads leaves the disk alone, unless its terms outgrow the budget; a larger one is sorted on disk while it is built, inside the system's temporary directory (`TMPDIR`, not `java.io.tmpdir`) or the one `VORTEX_RDF_SPILL_DIR` names. The finished store is held outside the Java heap too, and the budget does not bound it: a `default` or `typed-object` store holds its terms uncompressed, which reads faster and takes many times the memory of the same store loaded from its file. Java has no call to save a built store: to keep one, write its file with `serializeRdf`.
 
 ## Reading quads
 
@@ -253,7 +257,7 @@ cancel.cancel();                                         // from any thread: the
 
 `count`, `countMany`, `matchCodes`, `iterateQuads`, `matchCodeChunks` and `viewStatistics` take a `CancelToken`, one token serving any number of reads, of any stores, on any threads. Once it is cancelled, a read waiting for data stops there (on file, at the next split boundary or block of 65,536 rows) and throws `java.util.concurrent.CancellationException`, a `countMany` dropping every probe in flight; an iterator throws so at its next chunk and then answers no more rows; and a read given the token later throws before it reads. A result already complete is returned. Without a token, or with `null`, a read is not raced, and it runs on the calling thread, except `countMany`'s probes, which always run as tasks of their own.
 
-The longer `serializeRdf` takes a token too. A cancel stops the build at the next quad while it reads its input, and at the next wait while it writes the store; a sort, which takes a second or two for a few million quads, and the parse of a JSON-LD document that is one object are finished first. The call then throws `CancellationException`, with nothing of the build left behind and a store already at `output` as it was.
+The longer `serializeRdf` and `fromRdf` take a token too. A cancel stops a build at the next quad while it reads its input, and `serializeRdf` at the next wait while it writes the store. The parse of a JSON-LD document that is one object is finished first, and so is what follows the input: `serializeRdf`'s sort, and all the rest of a `fromRdf`, each a second or two for a few million quads. The call then throws `CancellationException`, with nothing of the build left behind and a store already at `output` as it was.
 
 ## Threads, memory and lifetime
 
@@ -265,7 +269,7 @@ On Linux with glibc, the buffers a large read frees go back to the kernel and th
 
 ## Development
 
-The Rust side (`src/engine.rs` and the modules beside it, the logic, and `src/lib.rs`, the JNI glue) is tested by `tests/engine.rs`, `tests/payload.rs` and `tests/streams.rs` against a scan of the quads it was built from, for every pattern shape, layout and index set, by terms and by codes, and by `tests/serialize.rs`, which compares the files `serializeRdf` writes with core's, byte for byte. The JUnit suite checks the same through the real library; it reads the RDF file, stores and oracle files that the crate's `fixtures` example writes:
+The Rust side (`src/engine.rs` and the modules beside it, the logic, and `src/lib.rs`, the JNI glue) is tested by `tests/engine.rs`, `tests/payload.rs` and `tests/streams.rs` against a scan of the quads it was built from, for every pattern shape, layout and index set, by terms and by codes, by `tests/serialize.rs`, which compares the files `serializeRdf` writes with core's, byte for byte, and by `tests/from_rdf.rs`, which compares the stores `fromRdf` builds with those files loaded whole. The JUnit suite checks the same through the real library; it reads the RDF file, stores and oracle files that the crate's `fixtures` example writes:
 
 ```bash
 cargo build -p vortex-rdf-java

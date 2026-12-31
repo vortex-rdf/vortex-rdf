@@ -353,7 +353,9 @@ pub(crate) fn canonical_spelling(spelling: &str) -> Result<String> {
 /// [`RawQuad`]s: each parsed `Quad` is converted and dropped at once, so no
 /// second copy of its terms stays alive. A parse error is a
 /// [`Deserialization`](VortexRdfError::Deserialization) item, and a read of
-/// `reader` that fails an [`Io`](VortexRdfError::Io) one.
+/// `reader` that fails an [`Io`](VortexRdfError::Io) one. The parser is given
+/// no base IRI. The document is trusted: JSON-LD objects or RDF/XML entities
+/// nested deep enough overflow the stack or the memory.
 pub fn parse_quads_from_reader<R: std::io::Read + Send + 'static>(
     reader: R,
     format: RdfFormat,

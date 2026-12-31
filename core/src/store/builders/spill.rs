@@ -147,7 +147,8 @@ impl Drop for TempRunsGuard {
 
 /// Make `dir`, the run directory a [`TempRunsGuard`] names. A build does so for
 /// its first run of quads, which every other file it spills follows: one whose
-/// quads fit a run leaves the disk alone, and needs no writable place.
+/// quads fit a run and its terms a batch leaves the disk alone, and needs no
+/// writable place.
 pub(crate) fn make_run_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)
         .map_err(|e| spill_io_error(dir.parent().unwrap_or(dir), "directory creation", e))?;

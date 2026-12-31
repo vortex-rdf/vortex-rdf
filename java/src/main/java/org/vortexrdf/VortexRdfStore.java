@@ -20,12 +20,12 @@ import java.util.function.LongToIntFunction;
 import java.util.function.LongUnaryOperator;
 
 /**
- * A read-only <a href="https://github.com/vortex-rdf/vortex-rdf">Vortex-RDF</a> store opened from a
- * {@code .vortex} file and queried in place by {@link Probe}s: patterns whose positions are free, bound to
- * <b>terms</b> (N-Triples spellings), for every layout, or bound to <b>term codes</b> (the store's own integers), for a
- * store with a term dictionary; each with what to keep of its match. Each read also takes a plain pattern of four terms
- * or four codes. {@link #serializeRdf} writes that file from an RDF file, and {@link #fromRdf(byte[], String, List)}
- * builds a store in memory from an RDF document, without one.
+ * A read-only <a href="https://github.com/vortex-rdf/vortex-rdf">Vortex-RDF</a> store, opened from a
+ * {@code .vortex} file or built in memory, and queried in place by {@link Probe}s: patterns whose positions are free,
+ * bound to <b>terms</b> (N-Triples spellings), for every layout, or bound to <b>term codes</b> (the store's own
+ * integers), for a store with a term dictionary; each with what to keep of its match. Each read also takes a plain
+ * pattern of four terms or four codes. {@link #serializeRdf} writes a {@code .vortex} file from an RDF file, and
+ * {@link #fromRdf(byte[], String, List)} builds a store in memory from an RDF document.
  *
  * <p>A pattern has four positions, {@code (s, p, o, g)}; a {@code null} term is a free position. Terms are N-Triples
  * spellings ({@code <iri>}, {@code _:b0}, {@code "lit"@en}, {@code "3"^^<http://www.w3.org/2001/XMLSchema#integer>});
@@ -135,17 +135,26 @@ public final class VortexRdfStore implements AutoCloseable {
 
 	/**
 	 * Builds a store in memory from an RDF document, with no file in between. The store answers as the one
-	 * {@link #open(Path, boolean)} loads whole from the file {@link #serializeRdf} writes of the same input, and is closed
-	 * the same way.
+	 * {@link #open(Path, boolean)} loads whole from the file {@link #serializeRdf} writes of the same input, but for the
+	 * labels of blank nodes the input leaves unnamed, and is closed the same way.
+	 *
+	 * <p>Build only from documents you trust: a few kilobytes of JSON-LD or RDF/XML made for it can end the JVM. An IRI
+	 * must be absolute, or relative to a base the document names itself: any other is a parse error, but in JSON-LD, which
+	 * leaves its statement out.
 	 *
 	 * <p>The build runs on the calling thread and reads {@code data} in place, so the array must not change until the call
-	 * returns. It holds its memory, and the store, outside the Java heap, and builds within the budget
-	 * {@link #serializeRdf} does. A document of up to a million quads or so leaves the disk alone, unless its terms outgrow
-	 * the budget; what does not fit is sorted on disk, in the directory {@code VORTEX_RDF_SPILL_DIR} names or else the
-	 * system's temporary one, and gone when the call returns.
+	 * returns. It holds its memory outside the Java heap, within the budget {@link #serializeRdf} has. A document of up to
+	 * a million quads or so leaves the disk alone, unless its terms outgrow the budget; what does not fit is sorted on
+	 * disk, in the directory {@code VORTEX_RDF_SPILL_DIR} names or else the system's temporary one ({@code TMPDIR}, not
+	 * {@code java.io.tmpdir}), and gone when the call returns.
 	 *
-	 * <p>A cancel stops the build at the next quad while it reads its input. Then it sorts what it read and lays the store
-	 * out, and stops once that is done.
+	 * <p>The store stays outside the Java heap, and the budget does not bound it: under the {@code default} and
+	 * {@code typed-object} layouts it holds its terms uncompressed, which reads faster and takes many times the memory of
+	 * the same store loaded from its file.
+	 *
+	 * <p>A cancel stops the build at the next quad while it reads its input; a JSON-LD document that is one object gives
+	 * its first quad once all of it is parsed. Then the build sorts what it read and lays the store out, and stops once
+	 * that is done.
 	 *
 	 * @param data the RDF document's bytes, in UTF-8
 	 * @param format its format, one of {@code "ntriples"}, {@code "nquads"}, {@code "turtle"}, {@code "trig"},
@@ -330,7 +339,7 @@ public final class VortexRdfStore implements AutoCloseable {
 	}
 
 	/**
-	 * {@return the secondary indexes the file carries: {@code "secondary-by-copy"}, {@code "secondary-by-reference"}}
+	 * {@return the secondary indexes the store carries: {@code "secondary-by-copy"}, {@code "secondary-by-reference"}}
 	 */
 	public List<String> indexes() {
 		return List.of(call(Native::indexes));

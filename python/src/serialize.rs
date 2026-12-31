@@ -26,8 +26,9 @@ use crate::{detached, py_err};
 /// the default shared by the JS bindings and the CLI. `indexes` lists the
 /// secondary index components to build into the file ("secondary-by-copy",
 /// "secondary-by-reference"). Rows are always written in global
-/// (s, p, o, g) order, through the out-of-core sort that bounds peak memory
-/// below the dataset size.
+/// (s, p, o, g) order, through an out-of-core sort that keeps the build's
+/// memory within the budget the environment variable `VORTEX_RDF_BUILD_MEMORY`
+/// sets, 1 GiB by default.
 #[pyfunction]
 #[pyo3(signature = (
     input_path,
@@ -98,7 +99,7 @@ impl AsRef<[u8]> for Document {
 }
 
 /// Builds `document`, of the format named, into a store in memory in `layout`
-/// with `indexes`, each by the name core gives it: the store
+/// with `indexes`, each by the name core gives it: it answers as the store
 /// [`serialize_rdf`] writes of the same document, loaded whole. The names are
 /// checked before the document is read.
 pub(crate) fn from_rdf(

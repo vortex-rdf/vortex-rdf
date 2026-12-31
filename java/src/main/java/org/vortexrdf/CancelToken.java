@@ -15,9 +15,10 @@ import java.lang.ref.Reference;
  * {@link VortexRdfStore#matchCodes(Probe, java.nio.ByteBuffer, int, CancelToken)}, and
  * {@link VortexRdfStore#iterateQuads(Probe, int, CancelToken)} and
  * {@link VortexRdfStore#matchCodeChunks(Probe, int, CancelToken)}, whose match and each chunk race it.
- * {@link VortexRdfStore#serializeRdf(java.nio.file.Path, java.nio.file.Path, String, String, java.util.List,
- * CancelToken)} takes one too, and says where a cancel stops a build. Its native flag is freed once this token becomes
- * unreachable; the iterators it serves keep their own hold on the flag.
+ * The builds, {@link VortexRdfStore#serializeRdf(java.nio.file.Path, java.nio.file.Path, String, String, java.util.List,
+ * CancelToken)} and {@link VortexRdfStore#fromRdf(byte[], String, String, java.util.List, CancelToken)}, take one too,
+ * and say where a cancel stops them. Its native flag is freed once this token becomes unreachable; the iterators it
+ * serves keep their own hold on the flag.
  */
 public final class CancelToken {
 	private final long handle;

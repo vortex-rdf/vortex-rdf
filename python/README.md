@@ -143,14 +143,20 @@ VortexRdfStore.from_rdf(data, format, *, layout="dictionary", indexes=[])       
 
 `serialize_rdf` writes beside `output_path` and renames the finished file into place, so a build that fails (a parse error halfway through the input, say) leaves no partial file and an existing store untouched. A store file the process cannot write (a read-only file) is never replaced: `serialize_rdf` raises `PermissionError`. On Linux and macOS rebuilding a path that an open `VortexRdfStore` has mapped is safe: the open store keeps reading the file it mapped. On Windows the rename is refused while a store has the file mapped, so the rebuild fails with an `OSError` until that store, and every `TermDict` and `U64Column` taken from it, is dropped. Every option after the two paths is keyword-only. Opening auto-detects the layout and indexes — `VortexRdfStore` takes no layout argument; `store.layout()` and `store.indexes()` report the same names.
 
-`from_rdf` builds an open store from an RDF document already in memory, a web response or a test's data say, with no file in between. It answers as the file `serialize_rdf` writes of the same document does once `VortexRdfStore(path, in_memory=True)` has loaded it:
+`from_rdf` builds an open store from an RDF document already in memory, the answer to a `CONSTRUCT` query or a test's data say, with no file in between. It answers as the file `serialize_rdf` writes of the same document does once `VortexRdfStore(path, in_memory=True)` has loaded it, but for the labels of blank nodes the document leaves unnamed (Turtle's `[]`), which every parse draws anew:
 
 ```python
 store = VortexRdfStore.from_rdf(response.content, "turtle")                 # UTF-8 bytes, or a str
 store = VortexRdfStore.from_rdf(graph.serialize(format="nt"), "ntriples")   # an rdflib graph
 ```
 
-`data` is a `str`, `bytes` or a `bytearray`, and `format` is required. Python keeps a `str` that is not all ASCII a second time, as UTF-8, once it is read: give the bytes where you have them. A document of up to 1,048,576 quads leaves the disk alone, unless its terms outgrow the memory budget ([docs/serialization.md §6.1](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/serialization.md#61-the-memory-budget)); a larger one is sorted on disk while it is built, inside the system's temporary directory or the one `VORTEX_RDF_SPILL_DIR` names. To keep the store, write `store.to_bytes()` to a file: that is its `.vortex` file.
+`data` is a `str`, `bytes` or a `bytearray`, and `format` is required. Python keeps a `str` that is not all ASCII a second time, as UTF-8, once it is read: give the bytes where you have them. To keep the store, write `store.to_bytes()` to a file: that is its `.vortex` file.
+
+Build only from documents you trust, with either call: a few kilobytes of JSON-LD or RDF/XML made for it can end the process. A document's IRIs must be absolute, or relative to a base the document names itself; [docs/serialization.md §3.1](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/serialization.md#31-what-a-document-must-be) has what else it must be.
+
+Both calls keep a build's memory within a budget of 1 GiB, or of what the environment variable `VORTEX_RDF_BUILD_MEMORY` sets (`512M`, say); a JSON-LD document that is one object, rather than an array of nodes, comes on top of it ([§6.1](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/serialization.md#61-the-memory-budget)). A build of more than 1,048,576 quads, or of more terms than the budget holds, sorts them on disk, in files gone when the call ends: beside `output_path` for `serialize_rdf`, in the system's temporary directory for `from_rdf`, or in the directory `VORTEX_RDF_SPILL_DIR` names. A Ctrl-C during either call is raised only once the build is done.
+
+The budget does not bound the store `from_rdf` leaves. A `"default"` or `"typed-object"` one holds its terms uncompressed, which reads faster and takes many times the memory of the same store loaded from its file; `VortexRdfStore.from_bytes(store.to_bytes())` gives that smaller one.
 
 **`format`** — `"ntriples"`, `"nquads"`, `"turtle"`, `"trig"`, `"n3"`, `"rdfxml"` or `"jsonld"`, or a short alias (`nt`, `nq`, `ttl`, `rdf`, `xml`). `serialize_rdf` detects it from the input file's extension when omitted.
 
@@ -175,7 +181,7 @@ A file store is **memory-mapped**: opening reads only the footer (and, under the
 
 Stores also round-trip through bytes: `store.to_bytes()` serializes to the native container (the same exchange format as the `.vortex` file, the CLI and the JS bindings), and `VortexRdfStore.from_bytes(data)` opens such a buffer — `bytes` or `bytearray` — as a fully in-memory store. `from_bytes` trusts its input as any `.vortex` reader does: it takes stored terms as UTF-8 and their offsets as written, unchecked, so open only bytes a trusted writer produced ([file format §10](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/file-format.md#10-what-a-file-must-satisfy)).
 
-The bindings start their worker threads on first use. A process that forks after calling into them (opening or building a store) leaves the child without them, and batch calls in the child hang. Call into the bindings only after forking, or use the `spawn` or `forkserver` start method.
+The bindings start their worker threads on first use. A process that forks after calling into them (opening or building a store) leaves the child without them, and a call that needs them hangs there: the `*_many` batch calls, `serialize_rdf`, `to_bytes` of a built store, opening with `in_memory=True`. Call into the bindings only after forking, or use the `spawn` or `forkserver` start method.
 
 ## Development
 

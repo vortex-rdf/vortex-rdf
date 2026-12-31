@@ -64,8 +64,8 @@ pub fn serialize_rdf(
 }
 
 /// Builds the RDF document `document` reads, of the format named, into a store in memory in `layout` with `indexes`,
-/// each by the name core gives it: the store [`serialize_rdf`] writes of the same input, loaded whole. The names are
-/// checked before the document is read.
+/// each by the name core gives it: it answers as the store [`serialize_rdf`] writes of the same input, loaded whole. The
+/// names are checked before the document is read.
 ///
 /// A cancel of `token` ends the build with [`Cancelled`](VortexRdfError::Cancelled): at the next quad while the
 /// document is read, and after that once the store is built, which waits for nothing.

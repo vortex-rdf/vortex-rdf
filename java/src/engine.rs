@@ -68,7 +68,7 @@ impl Store {
         self.store.layout().to_string()
     }
 
-    /// The secondary indexes the file carries, by name (`"secondary-by-copy"`, `"secondary-by-reference"`).
+    /// The secondary indexes the store carries, by name (`"secondary-by-copy"`, `"secondary-by-reference"`).
     pub fn indexes(&self) -> Vec<String> {
         self.store
             .indexes()

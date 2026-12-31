@@ -180,15 +180,27 @@ impl VortexRdfStore {
     /// Build a store in memory from an RDF document already there, with no
     /// file in between: the store answers as `VortexRdfStore(path,
     /// in_memory=True)` does over the file `serialize_rdf` writes of the same
-    /// document. `data` is the document, a `str`, or its UTF-8 as `bytes` or
-    /// a `bytearray`. `format`, an RDF format name, is required: there is no
+    /// document, but for the labels of blank nodes the document leaves
+    /// unnamed, which every parse draws anew.
+    ///
+    /// `data` is the document, a `str`, or its UTF-8 as `bytes` or a
+    /// `bytearray`. `format`, an RDF format name, is required: there is no
     /// file extension to go by. `layout` and `indexes` are keyword-only and
-    /// take `serialize_rdf`'s names and defaults. The build runs with the GIL
-    /// released, within the memory budget `serialize_rdf` has. A document of
-    /// up to a million quads or so leaves the disk alone, unless its terms
-    /// outgrow the budget; what does not fit is sorted on disk, in the
-    /// directory `VORTEX_RDF_SPILL_DIR` names or else the system's temporary
-    /// one, and gone when the call returns.
+    /// take `serialize_rdf`'s names and defaults. Build only from documents
+    /// you trust: a few kilobytes of JSON-LD or RDF/XML made for it can end
+    /// the process. An IRI must be absolute, or relative to a base the
+    /// document names itself: any other is a parse error, but in JSON-LD,
+    /// which leaves its statement out.
+    ///
+    /// The build runs with the GIL released, within `serialize_rdf`'s memory
+    /// budget. A document of up to a million quads or so leaves the disk
+    /// alone, unless its terms outgrow the budget; what does not fit is
+    /// sorted on disk, in the directory `VORTEX_RDF_SPILL_DIR` names or else
+    /// the system's temporary one, and gone when the call returns. The budget
+    /// does not bound the finished store: under the "default" and
+    /// "typed-object" layouts it holds its terms uncompressed, which reads
+    /// faster and takes many times the memory of the same store loaded from
+    /// its file or its `to_bytes()`.
     #[staticmethod]
     #[pyo3(signature = (data, format, *, layout="dictionary", indexes=Vec::new()))]
     fn from_rdf(
@@ -210,7 +222,7 @@ impl VortexRdfStore {
         Ok(PyBytes::new(py, &bytes))
     }
 
-    /// Column layout detected from the file: "default", "typed-object" or
+    /// The store's column layout: "default", "typed-object" or
     /// "dictionary" — core's canonical strategy names.
     fn layout(&self) -> String {
         self.store.layout().to_string()
