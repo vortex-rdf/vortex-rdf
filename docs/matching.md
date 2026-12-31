@@ -1798,16 +1798,17 @@ of a single code on a free `s`, `p` or `o`, which binds its slot instead
 where the probe so bound reads the same rows in the same order (in the reads
 that answer a probe from a run, of a view that selects every row:
 [interfaces.md §4](./interfaces.md#4-narrowing-natively),
-[`keep_bindings`](../core/src/store/query/batch.rs#L513)), and a window
+[`keep_bindings`](../core/src/store/query/batch.rs#L519)), and a window
 or a capped count takes only the first `offset + limit` rows of the kept
 match, as it does of a view whose keeps wait. On a by-reference run whose
 match names its pattern, `run_probe`'s keeps on `p`, `o` and `g` wait as a
 view's do (the table above), for its read to run them on the pattern's
 located run; a read that asks that run first and saw it decline the probe
-(`probe_codes`, `probe_code_chunks`, `count_probe`) keeps them as below,
-without asking it again. Such a read takes the keeps in column order, as
-`keep_many` does, and applies first the keeps answered without a pass over
-the rows, in that order (a view's keep applied them when called): the
+(`probe_codes`, `probe_code_chunks`, `probe_code_bounds`, `count_probe`)
+keeps them as below, without asking it again. Such a read takes the keeps in
+column order, as `keep_many` does, and applies first the keeps answered
+without a pass over the rows, in that order (a view's keep applied them when
+called): the
 binary searches, locations and listings above (a served view's subjects
 only while no keep a pass answers is before them),
 and on file the point reads. The last of them, no keep a pass answers before
@@ -2366,7 +2367,7 @@ them unread and unsorted, however short. One that checks rows walks them
 as they come, no block past a run's end, where they hold 64 rows or more on
 average, or 128 where their rows lie under 64 rows of span apart, close
 enough for the merge to set them as a bitmap's bits
-([`runs_worth_walking`](../core/src/store/query/located/run/window.rs#L381)),
+([`runs_worth_walking`](../core/src/store/query/located/run/window.rs#L395)),
 and merges shorter ones first: a block costs about what comparing 60 rows
 in the merge does (on file 0.2 µs against 3.5 ns a row), and a bitmap
 costs less a row. Runs left in the index that hold 512 rows or more on
@@ -2377,7 +2378,7 @@ which tells whether they come in row-id order and how close their rows
 lie. In memory, with glibc tuned as the Python bindings tune it, runs in
 row-id order of 256 rows took 1.15 times as long to walk a run at a time
 as to read and walk as one, and of 512 rows 0.96 times
-([`WALKED_IN_PLACE_RUN_ROWS`](../core/src/store/query/located/run/window.rs#L539)).
+([`WALKED_IN_PLACE_RUN_ROWS`](../core/src/store/query/located/run/window.rs#L553)).
 A range's slice of a reference index, its codes' runs one after another,
 is left unread in the index too where no row of it is checked in place or
 dropped outside a span. A count in memory that checks rows splits it into
@@ -2394,33 +2395,43 @@ taken as one ascending run, unsorted, whatever their length.
 
 ### 15.6 A column's bounds and value counts
 
-[`probe_code_bounds`](../core/src/store/query/batch.rs#L327)`(&Probe, column)`
+[`probe_code_bounds`](../core/src/store/query/batch.rs#L331)`(&Probe, column)`
 answers the least and the greatest code of one column over a probe's rows,
 its keeps and window applied: those of the column `probe_codes` reads,
 `None` where it has no row. Codes rank the terms by type and then by value
 ([file-format.md §5.1](file-format.md#51-the-order)), so over the valued codes
 of one type section this is a `MIN` and a `MAX`, with no term decoded. Every
 probe, keep, window and column has an answer; the probe and the column decide
-what it costs. The first of these that applies answers:
+what it costs. A window of no row answers `None` at once, nothing looked up.
+Otherwise the first of these that applies answers:
 
 | The probe and the column | Read | Cost |
 |---|---|---|
-| the pattern, its codes looked up, binds the column, or a keep of one code bound to it does ([interfaces.md §4](./interfaces.md#4-narrowing-natively)) | `count_probe` of the window cut to one row: the bound code twice where that row is there | the count's, as far as the window's first row |
-| a sorted table's run with nothing left to check, the column the one it sorts, the key after its bound prefix (`o` of `?p??` in `index:posg`, `p` of `s???` and `o` of `sp??` in the quad table) | the codes at the two ends of the window ([`end_codes`](../core/src/store/query/located/aggregate.rs#L86)) | the searches that locate the run, and two rows of one column, whatever the run's length |
+| the pattern binds the column to a code, given as one or looked up from its term, or a keep of one code bound to it does ([interfaces.md §4](./interfaces.md#4-narrowing-natively)) | `count_probe` of the window cut to one row: the bound code twice where that row is there | the count's, as far as the window's first row |
+| a sorted table's run with nothing left to check, the column the one it sorts, the key after its bound prefix (`o` of `?p??` in `index:posg`, `p` of `s???` and `o` of `sp??` in the quad table) | the codes at the two ends of the window ([`RunEnds`](../core/src/store/query/located/aggregate.rs#L95)) | the searches that locate the run, and two rows of one column, whatever the run's length |
 | a reference run with nothing left to check over a base sorted by subject, the column `s` | the row ids at the two ends of the window, then the subjects at those two rows | the same, and two row ids |
-| anything else | a pass over that column alone ([`bounds`](../core/src/store/query/batch/column_pass.rs#L14)), in chunks of 65,536 rows ([`PASS_ROWS`](../core/src/store/query/located/aggregate.rs#L18)): a located run's, as `probe_code_chunks` streams it, or the general match's view's | every row of the window, one column of it, beside the checks and keeps that find the rows |
+| anything else | a pass over that column alone ([`bounds`](../core/src/store/query/batch/column_pass.rs#L14)), in chunks of 65,536 rows ([`PASS_ROWS`](../core/src/store/query/located/aggregate.rs#L19)): a located run's, as `probe_code_chunks` streams it, or the general match's view's | every row of the window, one column of it, beside the checks and keeps that find the rows |
+
+A probe's terms are looked up as codes only on a view a located run can read,
+one that selects every row. On a view narrowed to some rows, or with locating
+off (`VORTEX_RDF_LOCATE=0`), a probe binding a term keeps it and takes the
+pass whether or not it binds the column: every row of its window is read, not
+the first alone.
 
 A run has nothing left to check where its bound slots are a prefix of its
-table's key and its keeps are applied whole: a range, or a set of one code or
+table's key and its keeps are applied whole. A range, or a set of one code or
 of consecutive codes, on the slot the run sorts narrows it to a shorter run,
-whose ends are then the answer's. Before the ends are given up, a run with no
-keep left to test asks the base's statistics, so a check every row passes (a
-bound graph that every quad is in) leaves it its ends too. A keep left to
-test, a check its rows decide, or a list of rows merged from another index
-takes the pass.
+and a subject range over a base sorted by subject cuts a reference run to the
+positions listing the range's rows; the ends of what is left are then the
+answer's. A run that ascends in the column, with no keep left to test, asks
+the base's statistics before its ends are given up, so a check every row
+passes (a bound graph that every quad is in) leaves it its ends too. Any other
+run asks them only as its pass needs them, as `probe_code_chunks` does: a
+first window its first rows fill asks nothing. A keep left to test, a check
+its rows decide, or a list of rows merged from another index takes the pass.
 
 A reference index has ends for subjects alone
-([`ascends_in`](../core/src/store/query/located/aggregate.rs#L71)).
+([`ends_in`](../core/src/store/query/located/aggregate.rs#L74)).
 `index:ref-p` lists a predicate's rows by row id, which is the quad table's
 order: over a base sorted by subject the run's first row holds the least
 subject and its last the greatest, but its objects start again with each

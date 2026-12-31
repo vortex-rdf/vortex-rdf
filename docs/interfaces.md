@@ -130,7 +130,7 @@ are, each leaf's in one read, where a whole read of more than 1,024 takes
 them by Vortex, decoding each chunk they touch; any other probe streams
 its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L387) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L393) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
@@ -382,7 +382,7 @@ unbound or ill-typed operand does to its group, and `DISTINCT` are the
 engine's.
 
 A `MIN` or a `MAX` over a pattern's column needs no fold.
-[`probe_code_bounds`](../core/src/store/query/batch.rs#L327)`(probe, column)`
+[`probe_code_bounds`](../core/src/store/query/batch.rs#L331)`(probe, column)`
 answers the least and the greatest code of one column over a probe's rows, its
 keeps and window applied, or `None` where it has no row; a sorted run is read
 at its two ends alone, whatever its length, and any other probe's rows are
@@ -452,9 +452,9 @@ row to a filter), and only in the reads that answer a probe from a run:
 `count_probe`, `count_many`, `probe_codes`, `probe_code_chunks`,
 `probe_code_bounds`, and `probe_rows` and `probe_row_chunks` on a store
 whose rows are all in its dictionary. `run_probe` and `probe_statistics`,
-which build the probe's view, bind none. A probe's keeps apply to its run: a keep on a slot the
-pattern binds keeps the run
-or none of it, by the bound code; one on the slot the run is sorted by
+which build the probe's view, bind none. A probe's keeps apply to its run:
+a keep on a slot the pattern binds keeps the run or none of it, by the
+bound code; one on the slot the run is sorted by
 (the key after its bound prefix: `o` of `s p ? ?`, `s` of `? p o ?` in
 `index:posg`) narrows the run by binary search, a range, a set of one
 code or a set of consecutive codes (the range it fills) wholly, and several

@@ -317,11 +317,15 @@ impl VortexRdfStore {
     /// [`probe_codes`](Self::probe_codes)' column, `None` where it has no
     /// row. Codes rank the terms by type, then by value, so within the valued
     /// codes of one of the dictionary's sections they are the least and the
-    /// greatest value. A column the pattern binds holds one code, so the
-    /// probe is only counted, as far as its first row; a located run with
-    /// nothing left to check, of a table that sorts the column, is read at
-    /// the window's two ends; any other probe's rows are passed over, that
-    /// column alone, a chunk at a time. An
+    /// greatest value. A window of no row answers `None` at once, nothing
+    /// looked up. A column the pattern binds to a code holds that code alone,
+    /// so the probe is only counted, as far as its first row; a located run
+    /// with nothing left to check that ascends in the column is read at the
+    /// window's two ends; any other probe's rows are passed over, that column
+    /// alone, a chunk at a time. A probe's terms are looked up as codes
+    /// first where a located run can read the view; on any other view (one
+    /// narrowed to some rows) a probe binding a term keeps it, and is passed
+    /// over whether or not it binds the column. An
     /// [`InvalidOperation`](crate::VortexRdfError::InvalidOperation) on a
     /// store whose rows are not all in its term dictionary.
     pub async fn probe_code_bounds(
@@ -330,6 +334,9 @@ impl VortexRdfStore {
         column: QuadColumn,
     ) -> Result<Option<(TermCode, TermCode)>> {
         self.ensure_code_view("probe_code_bounds")?;
+        if probe.limit == Some(0) {
+            return Ok(None);
+        }
         if self.has_pending_keeps() {
             let resolved = self.resolved().await?;
             return Box::pin(resolved.probe_code_bounds(probe, column)).await;
@@ -344,8 +351,7 @@ impl VortexRdfStore {
         };
         let probe: &Probe = &coded;
         if let Some(code) = probe.bound_code(column) {
-            let limit = probe.limit.map_or(1, |limit| limit.min(1));
-            let first = probe.clone().window(probe.offset, Some(limit));
+            let first = probe.clone().window(probe.offset, Some(1));
             let held = self.count_probe(&first).await? > 0;
             return Ok(held.then_some((code, code)));
         }

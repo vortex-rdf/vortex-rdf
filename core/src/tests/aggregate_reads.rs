@@ -307,6 +307,22 @@ async fn test_a_reference_run_ends_only_its_subjects() {
     }
 }
 
+/// 9,000 quads `s{i:04} p0 "a{i % 9}"`, each in the default graph, whose
+/// code every row of the graph column so holds: a zone's rows and more, so a
+/// run of them checked against the graph asks the statistics.
+fn one_graph_quads() -> Vec<Quad> {
+    (0..9_000)
+        .map(|i| {
+            make_quad(
+                &format!("http://example.org/s{i:04}"),
+                "http://example.org/p0",
+                &format!("a{}", i % 9),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect()
+}
+
 /// A check the statistics settle for every row leaves a run its ends: a
 /// predicate's objects by copy, bound to the default graph, which holds
 /// every one of the 9,000 quads.
@@ -316,16 +332,7 @@ async fn test_a_graph_every_quad_is_in_leaves_the_ends() {
         return;
     }
     let _zones = ForcedZones::set(true);
-    let quads: Vec<Quad> = (0..9_000)
-        .map(|i| {
-            make_quad(
-                &format!("http://example.org/s{i:04}"),
-                "http://example.org/p0",
-                &format!("a{}", i % 9),
-                GraphName::DefaultGraph,
-            )
-        })
-        .collect();
+    let quads = one_graph_quads();
     let copy = IndexConfig::Copy.types();
     let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, copy).await;
     for (residency, store) in &stores {
@@ -340,6 +347,48 @@ async fn test_a_graph_every_quad_is_in_leaves_the_ends() {
         assert_eq!(ends_read(&rec), [(0, 8_999)], "{residency}");
         let blocks = rec.count_where(|event| matches!(event, Event::LocatedBlock(_)));
         assert_eq!(blocks, 0, "{residency}");
+    }
+}
+
+/// The statistics are asked only where a run's ends could answer: the
+/// subjects of a predicate's run by copy, which sorts the objects, are read
+/// from its first rows without them, where the objects' bounds ask them once
+/// for the ends. A window of no row asks and reads nothing at all, not the
+/// code of its term.
+#[tokio::test]
+async fn test_statistics_are_asked_only_for_a_columns_ends() {
+    if !locate_enabled() {
+        return;
+    }
+    let _zones = ForcedZones::set(true);
+    let copy = IndexConfig::Copy.types();
+    let (_dir, stores) = residencies(&one_graph_quads(), LayoutStrategy::Dictionary, copy).await;
+    for (residency, store) in &stores {
+        let [_, p, _, g] = row_list(store).await[0];
+        let window = probe_of([None, Some(p), None, Some(g)]).window(0, Some(100));
+        assert_bounds_of_rows(store, &window, residency).await;
+        for (column, asked) in [(QuadColumn::S, 0), (QuadColumn::O, 1)] {
+            let tag = format!("{residency}: {column:?}");
+            let rec = Recorder::start();
+            code_bounds(store, &window, column).await.unwrap();
+            assert_eq!(rec.count(&Event::StatisticsAsked), asked, "{tag}");
+            let ends = vec![(0, 99); asked];
+            assert_eq!(ends_read(&rec), ends, "{tag}");
+            if asked == 0 {
+                let read = rec.count_where(|event| {
+                    matches!(event, Event::FooterBounds(_) | Event::ZoneMapRead)
+                });
+                assert_eq!(read, 0, "{tag}: statistics read");
+            }
+        }
+        let term = Probe::new(None, Some(iri("p0")), None, None);
+        for none in [window.window(0, Some(0)), term.window(3, Some(0))] {
+            for column in QuadColumn::ALL {
+                let rec = Recorder::start();
+                assert_eq!(code_bounds(store, &none, column).await, None);
+                assert_eq!(rec.events(), [], "{residency}: {column:?} of {none:?}");
+            }
+        }
     }
 }
 
