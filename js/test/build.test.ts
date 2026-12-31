@@ -231,6 +231,23 @@ describe('a built store holds each quad once', () => {
 });
 
 describe('fromQuads with an RDF/JS Stream', () => {
+    test('handles a stream that starts as soon as a data listener is added', async () => {
+        const stream = new Readable({ objectMode: true, read() {} });
+        stream.on('newListener', event => {
+            if (event === 'data') stream.emit('error', new Error('source failed'));
+        });
+        await expect(VortexRdfStore.fromQuads(stream)).rejects.toThrow(/source failed/);
+    });
+
+    test('keeps registered callbacks valid when listener setup fails', async () => {
+        const stream = new Readable({ objectMode: true, read() {} });
+        stream.on('newListener', event => {
+            if (event === 'end') throw new Error('cannot subscribe');
+        });
+        await expect(VortexRdfStore.fromQuads(stream)).rejects.toThrow(/cannot subscribe/);
+        expect(() => stream.emit('error', new Error('late error'))).not.toThrow();
+    });
+
     test('accepts a Node Readable in object mode', async () => {
         const viaString = await nquadsStore();
         const quads = viaString.getQuads(null, null, null, null);

@@ -244,13 +244,7 @@ pub(crate) fn bitmap_sorts(reach: u64, len: usize) -> bool {
 
 /// The most ascending runs in which [`sort_unique_ids`] merges `len` ids
 /// spread too wide for its bitmap: two at any count, and up to four from
-/// 2,048 ids. Rust's stable sort takes a run as it comes once it holds 64
-/// ids (about the square root of `len` past 4,096) and sorts shorter
-/// stretches as if unordered. Timed on ids 100 rows apart (Rust 1.97, one
-/// core), two runs took 0.38 to 0.82 times the comparison sort's time from
-/// 128 to 4,096 ids. Three or four runs of equal length took 0.57 to 0.85
-/// times from 2,048 ids up, but up to 1.65 times below. More runs pay only
-/// on more ids: five from about 5,500, sixteen from about 90,000.
+/// 2,048 ids. Use a comparison sort for more fragmented input.
 fn merged_runs_max(len: usize) -> usize {
     if len >= 2_048 { 4 } else { 2 }
 }

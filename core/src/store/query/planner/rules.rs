@@ -71,8 +71,7 @@ fn lookups_test_rows(lookups: usize, per_lookup: u64) -> u64 {
 /// (`copy`), whose view the general match serves, only while it looks the
 /// keep up rather than pass over the rows of its view, `view_rows`
 /// ([`looks_up_rather_than_pass`]), as that pass costs more than
-/// the run's test: by copy, over a predicate's 99,999 rows kept to 256 to
-/// 1,024 objects, 1.5 to 1.9 times on file and 5.4 to 5.8 in memory. The
+/// the run's test. The
 /// rows a location reads in every graph, where the view binds one
 /// ([`CHECKED_ROW_ROWS`]), are not known before it searches for them: the
 /// run declines as though they fit the pass, and the general match passes
@@ -187,10 +186,7 @@ pub(crate) fn moves_to_some_base(rows: u64) -> bool {
 ///
 /// The whole column's encoding also searches a pass over every row, or a
 /// pending compare's rows, but their declines cost less than an id list's
-/// pass, so their searches keep the bounded price. Over a BSBM-shaped base of
-/// 3.37 M rows, a pass over every row took 1.1 ns a row, where one over a
-/// predicate's id list took 3.6 ns or more; and a pattern's compare took 0.05
-/// to 1.6 ms, where the pass over its rows is priced at about 10 ms.
+/// pass, so their searches keep the bounded price.
 pub(super) fn searches_cost_less(
     codes: Option<usize>,
     window_rows: usize,
@@ -250,14 +246,7 @@ pub(super) fn set_is_located(codes: usize, rows: usize) -> bool {
 /// Whether listing a keep's `codes` codes, whose runs list `listed`
 /// rows between them, costs less than the run's test of the `tested` rows
 /// it reads ([`LISTED_CODE_TEST_ROWS`] a code, [`LISTED_ROW_TEST_ROWS`] a
-/// row listed, or what a test forced on this thread). Over 604 reads
-/// (counts, whole reads and windows of 1 to 1,000 rows, in memory and on
-/// file) of a tree's, BSBM's and a generated store's predicate runs of
-/// 10,000 to 336,255 rows, kept to 1 to 16,384 of their objects, each at
-/// its fastest of five runs, the rule took 328 ms, and 362 ms weighing a
-/// row listed at 8 rows of the test, which tests sets this rule lists: one
-/// class's 100,000 rows of BSBM's 336,255, counted, listed in a fifth to a
-/// quarter of the test's time, and 16 classes' 100,602 rows in 0.6 to 0.8.
+/// row listed, or what a test forced on this thread).
 pub(super) fn listing_costs_less(codes: usize, listed: u64, tested: u64) -> bool {
     let (per_code, per_row) = (LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS);
     #[cfg(test)]

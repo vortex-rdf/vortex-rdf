@@ -22,12 +22,7 @@ const INTERPOLATION_MIN: usize = 16;
 /// bisection's; the bracketing values are ones the probes read anyway, so long
 /// plateaus and small windows cost what bisection does.
 ///
-/// `#[inline]`, the search ([`ascending`]) with it: each caller's codegen
-/// unit builds its own copy for the probe's closure, which the optimizer
-/// inlines as it judges. Built once in whichever unit the crate that
-/// searches groups its generic instances into, the copy can lie in another
-/// unit than its caller's, where a search of a run-end column's runs calls
-/// it out of line: about 350 instructions more a call.
+/// Inline the search so the optimizer can specialize it for the probe.
 #[inline]
 pub(crate) fn search_ascending(n: usize, value: impl Fn(usize) -> u64, needle: u64) -> usize {
     ascending(n, value, needle).0
@@ -159,12 +154,8 @@ impl EqSink for Count {
 
     fn matching<T: Copy + PartialEq>(&mut self, _: usize, values: &[T], needle: T) {
         self.0 += if size_of::<T>() < size_of::<u64>() {
-            // Narrow words are tallied in a byte, 255 at a time, so whole
-            // vectors of them compare and add as they are: a `usize` tally
-            // widens each comparison to 64 bits first, which made counts of
-            // byte codes a third slower than a scalar loop (the probe bench's
-            // `count_eq_probe/graphs_alternating_2m`). A byte tally of 64-bit
-            // words costs more than it saves, so those count as they compare.
+            // A byte tally avoids widening each comparison to `usize`.
+            // Limit each block to 255 values so even all matches fit in a byte.
             values
                 .chunks(usize::from(u8::MAX))
                 .map(|block| {

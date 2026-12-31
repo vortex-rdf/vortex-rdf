@@ -103,6 +103,15 @@ def test_a_code_may_be_any_int_like(dictionary_store):
     assert store.count_quads_many([(None, Index(name), None, None)]) == [3]
 
 
+def test_code_preserves_index_failure(dictionary_store):
+    class BrokenIndex:
+        def __index__(self):
+            raise RuntimeError("code unavailable")
+
+    with pytest.raises(RuntimeError, match="code unavailable"):
+        dictionary_store.count_quads(s=BrokenIndex())
+
+
 @pytest.mark.parametrize("value", [-1, 1 << 64, Index(-1)])
 def test_a_code_out_of_range_raises_value_error(dictionary_store, value):
     store = dictionary_store
