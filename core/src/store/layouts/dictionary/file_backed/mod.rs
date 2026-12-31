@@ -57,8 +57,9 @@ use super::order::TypeSectionMap;
 use super::predicates::{KindRanges, TermPredicate};
 use super::storage::{ChunkStarts, TermChunk};
 use super::term_dict::{
-    Batch, CodeSpace, Needle, PrefixRange, TermDictionary, TextPrefix, check_candidates,
-    check_code, closed_iri_range, split_verdicts, tolerant_fallback, underscore_range,
+    Batch, CodeSpace, Needle, NeedleOrder, PrefixRange, TermDictionary, TextPrefix,
+    check_candidates, check_code, closed_iri_range, split_verdicts, tolerant_fallback,
+    underscore_range,
 };
 use super::verdicts::{FilterRanges, decide, ranges};
 use super::window_search::{
@@ -291,9 +292,12 @@ impl FileBackedDict {
                     Err(start + rows.start)
                 } else {
                     let chunk = inner.window_chunk(w).await?;
-                    search_inside(&mut chunk.cursor(), rows, order)
-                        .map(|row| start + row)
-                        .map_err(|row| start + row)
+                    let cursor = &mut chunk.cursor();
+                    let found = match order {
+                        NeedleOrder::Text(text) => search_inside(cursor, rows, text),
+                        NeedleOrder::Part(part) => search_inside(cursor, rows, part),
+                    };
+                    found.map(|row| start + row).map_err(|row| start + row)
                 }
             }
         };

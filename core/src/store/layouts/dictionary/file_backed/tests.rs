@@ -454,25 +454,30 @@ async fn unsorted_code_lists_are_errors_not_loops() {
     assert!(fbd.decode_many(&[]).await.unwrap().is_empty());
 }
 
-/// A lookup decompresses the same terms whether the dictionary is resident
-/// or left in the file: both find the window by its bounds, then search its
-/// inner terms alike, one at a time and in a batch, cold and once the
-/// window's search samples are held.
+/// A lookup decompresses the same terms, and the starts of the same long
+/// texts, whether the dictionary is resident or left in the file: both find
+/// the window by its bounds, then search its inner terms alike, one at a
+/// time and in a batch, cold and once the window's search samples are held.
 #[tokio::test]
 async fn lookups_decompress_alike_on_either_residency() {
     use crate::observe::{Event, Recorder};
-    for (n, window) in [(4096, 256), (8192, 2048)] {
-        let (native, d, terms) = super::fixtures::windowed_native(n, window).await;
+    type Spell = fn(&str) -> String;
+    let iri = |at: &str| format!("<http://example.org/term/{at}>");
+    let text = |at: &str| format!("\"{at} {}\"@en", "of a long text ".repeat(40));
+    let cases: [(Spell, usize, usize); 3] =
+        [(iri, 4096, 256), (iri, 8192, 2048), (text, 4096, 2048)];
+    for (spell, n, window) in cases {
+        let terms: Vec<String> = (0..n).map(|i| spell(&format!("{i:04}"))).collect();
+        let (native, d) = native_over(&terms, window).await;
         let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
-        let mut probes: Vec<&str> = terms.iter().map(String::as_str).collect();
-        probes.extend([
-            "<http://example.org/term/0255x>",
-            "<http://example.org/term/1000x>",
-            "<http://example.org/a>",
-            "<http://example.org/zzz>",
-        ]);
+        let absent = ["0255x", "1000x", "!", "zzz"].map(spell);
+        let probes: Vec<&str> = terms.iter().chain(&absent).map(String::as_str).collect();
         let mut rec = Recorder::start();
-        let mut decompressed = || rec.take_count(&Event::TermDecompressed);
+        // The terms read whole, then those read by their starts.
+        let mut decompressed = || {
+            let starts = rec.count(&Event::TermStartDecompressed);
+            (rec.take_count(&Event::TermDecompressed), starts)
+        };
         for pass in ["cold", "warm"] {
             for probe in &probes {
                 let resident = d.encode_exact(probe);
@@ -482,6 +487,12 @@ async fn lookups_decompress_alike_on_either_residency() {
                     decompressed(),
                     read_resident,
                     "{pass} encode {probe}, windows of {window}"
+                );
+                // A long text is read whole where it is found, and only there.
+                let (whole, _) = read_resident;
+                assert!(
+                    probe.starts_with('<') || whole <= usize::from(resident.is_some()),
+                    "{pass} encode {probe}: {whole} whole"
                 );
                 let resident = d.lower_bound(probe);
                 let read_resident = decompressed();

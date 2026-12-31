@@ -5,10 +5,11 @@
 //! the terms ascend against its needle. The window is found by the windows'
 //! first and last terms, held decoded ([`WindowBounds`]), and only that
 //! window's terms inside the run are read, through a cursor that
-//! decompresses each term it compares. In an FSST window the search first
-//! narrows to the run between two of the window's search samples
-//! ([`SearchSamples`]): every 512th term, held decoded once a search has
-//! decompressed it, within a small, fixed room per window.
+//! decompresses each term it compares, or for a text only the bytes a long
+//! term starts with, where they tell ([`Sought::cmp_row`]). In an FSST
+//! window the search first narrows to the run between two of the window's
+//! search samples ([`SearchSamples`]): every 512th term, held decoded once
+//! a search has decompressed it, within a small, fixed room per window.
 //!
 //! A needle is given as a comparison ([`Sought`]): a term of the column
 //! against it, `Less` for a term below the needle. A comparison that is
@@ -20,17 +21,36 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 
-use super::order::key::PartOrder;
+use super::order::key::{PartOrder, TextOrder};
 use super::storage::ChunkCursor;
-use super::term_dict::{gallops, lower_bound_by, lower_bound_from, search_by};
+use super::term_dict::{NeedleOrder, gallops, lower_bound_by, lower_bound_from, search_by};
 
 /// A search's needle: what the terms searched are compared with. Any
 /// comparison of a term is one, and so is the order of a key's part of its
 /// section ([`PartOrder`]), which a search compiles in line: a batch's
-/// searches make most of a lookup's comparisons.
+/// searches make most of a lookup's comparisons. A text's order
+/// ([`TextOrder`]) is one that reads a long term by its start.
 pub(super) trait Sought {
     /// `term` against the needle: `Less` for a term below it.
     fn cmp_term(&self, term: &[u8]) -> Ordering;
+
+    /// The term at `row` of `cursor`'s window against the needle by the
+    /// bytes it starts with, the rest of it not decompressed; `None` where
+    /// they do not tell, and from a needle that reads terms whole.
+    #[inline(always)]
+    fn cmp_row_start(&self, _cursor: &mut ChunkCursor<'_>, _row: usize) -> Option<Ordering> {
+        None
+    }
+
+    /// The term at `row` of `cursor`'s window against the needle, by its
+    /// start or else whole.
+    #[inline(always)]
+    fn cmp_row(&self, cursor: &mut ChunkCursor<'_>, row: usize) -> Ordering {
+        match self.cmp_row_start(cursor, row) {
+            Some(order) => order,
+            None => self.cmp_term(cursor.bytes_at(row)),
+        }
+    }
 }
 
 impl<F: Fn(&[u8]) -> Ordering> Sought for F {
@@ -44,6 +64,29 @@ impl Sought for PartOrder<'_> {
     #[inline(always)]
     fn cmp_term(&self, term: &[u8]) -> Ordering {
         self.cmp(term)
+    }
+}
+
+impl Sought for TextOrder<'_> {
+    #[inline]
+    fn cmp_term(&self, term: &[u8]) -> Ordering {
+        self.cmp(term)
+    }
+
+    #[inline]
+    fn cmp_row_start(&self, cursor: &mut ChunkCursor<'_>, row: usize) -> Option<Ordering> {
+        self.cmp_start(cursor.start_at(row)?)
+    }
+}
+
+/// For the terms held decoded: a search of a window takes the order inside.
+impl Sought for NeedleOrder<'_> {
+    #[inline(always)]
+    fn cmp_term(&self, term: &[u8]) -> Ordering {
+        match self {
+            NeedleOrder::Text(text) => text.cmp(term),
+            NeedleOrder::Part(part) => part.cmp(term),
+        }
     }
 }
 
@@ -207,9 +250,10 @@ pub(super) fn group_by_window<N: Sought>(
 /// Rows from one search sample of a window to the next. A lookup bisects a
 /// window's samples, then the one run of at most `SAMPLE_STRIDE - 1` inner
 /// terms between two of them: with the samples held, nine decompressions at
-/// most, where a bisection of a 65,536-term window's inner terms takes
-/// sixteen. A cold lookup decompresses the samples it compares, and no more
-/// terms than that bisection.
+/// most, of whole terms or of the starts of long texts, where a bisection
+/// of a 65,536-term window's inner terms takes sixteen. A cold lookup
+/// decompresses the samples it compares, and no more terms than that
+/// bisection.
 pub(super) const SAMPLE_STRIDE: usize = 512;
 
 /// The bytes a window's samples may hold, per sample: a held sample is
@@ -223,8 +267,8 @@ const SAMPLE_OVERHEAD: usize = 16;
 
 /// An FSST window's search samples: its inner terms at every
 /// [`SAMPLE_STRIDE`]-th row, each held decoded once a search has
-/// decompressed it, until the samples' room ([`SAMPLE_ROOM`] bytes a sample)
-/// is spent. A window of 65,536 terms has 127, which take at most about
+/// decompressed it whole, until the samples' room ([`SAMPLE_ROOM`] bytes a
+/// sample) is spent. A window of 65,536 terms has 127, which take at most about
 /// 19 KiB ([`reserve`](Self::reserve)) beside its 256 KiB of code offsets,
 /// and terms of usual length all fit. Searches from several threads share
 /// them: each sample is held, and charged, once.
@@ -261,13 +305,19 @@ impl SearchSamples {
         self.slots.len()
     }
 
-    /// Sample `s` against `needle`: held, or decompressed through `cursor`
-    /// and then held while the room lasts.
+    /// Sample `s` against `needle`: held, or read through `cursor`, by its
+    /// start where that tells, else decompressed whole and then held while
+    /// the room lasts.
+    #[inline(always)]
     fn cmp(&self, s: usize, cursor: &mut ChunkCursor<'_>, needle: &impl Sought) -> Ordering {
         if let Some(term) = self.slots[s].get() {
             return needle.cmp_term(term);
         }
-        let term = cursor.bytes_at(sample_row(s));
+        let row = sample_row(s);
+        if let Some(order) = needle.cmp_row_start(cursor, row) {
+            return order;
+        }
+        let term = cursor.bytes_at(row);
         let cost = term.len() + SAMPLE_OVERHEAD;
         if self
             .room
@@ -321,7 +371,10 @@ enum Run {
 /// The run of `rows` (some of a window's rows, which ascend against
 /// `needle`) that the needle lies in: the samples among them bisected, each
 /// compared held or decompressed through `cursor` ([`SearchSamples::cmp`]),
-/// until one is the needle or none is left between two.
+/// until one is the needle or none is left between two. Each search has it
+/// and that comparison in line, where calls would cost every lookup a
+/// percent or more.
+#[inline(always)]
 fn run_of(
     cursor: &mut ChunkCursor<'_>,
     samples: &SearchSamples,
@@ -365,69 +418,81 @@ pub(super) fn search_inside(
         },
         None => rows,
     };
-    search_by(run, |local| needle.cmp_term(cursor.bytes_at(local)))
+    search_by(run, |local| needle.cmp_row(cursor, local))
 }
 
 /// [`search_inside`] for the exact lookups a window's bounds left, in the
 /// order of their needles: each of `ats` a batch position beside the rows
 /// it is searched in, for `needle(at)`, read once for its probes. Each is
-/// searched only past where the one before landed: galloped out from there
-/// while the needles are close ([`gallops`]), else searched as a lookup
-/// one at a time, an FSST window first bisecting its samples past that
-/// row. `found(at, row)` for each one found; a probe that is the needle
-/// finds it, with no second read.
-pub(super) fn find_many_inside<N: Sought>(
+/// searched only past where the one before landed ([`search_next`]).
+/// `found(at, row)` for each one found.
+pub(super) fn find_many_inside<'n>(
     cursor: &mut ChunkCursor<'_>,
     ats: &[(usize, Range<usize>)],
-    needle: impl Fn(usize) -> N,
+    needle: impl Fn(usize) -> NeedleOrder<'n>,
     mut found: impl FnMut(usize, usize),
 ) {
-    let samples = cursor.samples();
     let mut from = 0;
     for (searched, (at, rows)) in ats.iter().enumerate() {
-        let at = *at;
         // A needle is not below the one before it, so neither is its row.
         let rows = from.max(rows.start)..rows.end;
         if rows.is_empty() {
             continue;
         }
-        let needle = needle(at);
         let left = ats.len() - searched;
-        // A bisection searches a run between two samples, or else what is
-        // left of the rows.
-        let bisected = match samples {
-            Some(_) => SAMPLE_STRIDE,
-            None => rows.len(),
+        let landed = match needle(*at) {
+            NeedleOrder::Text(text) => search_next(cursor, rows, left, text),
+            NeedleOrder::Part(part) => search_next(cursor, rows, left, part),
         };
-        let gallop = gallops(left, rows.len(), bisected);
-        let run = match samples {
-            Some(samples) if !gallop => match run_of(cursor, samples, rows, &needle) {
-                Run::At(row) => {
-                    found(at, row);
-                    from = row;
-                    continue;
-                }
-                Run::Between(run) => run,
-            },
-            _ => rows,
-        };
-        let mut hit = None;
-        let local = lower_bound_from(run, gallop, |local| {
-            match needle.cmp_term(cursor.bytes_at(local)) {
-                Ordering::Less => true,
-                Ordering::Equal => {
-                    hit = Some(local);
-                    false
-                }
-                Ordering::Greater => false,
-            }
-        });
-        // The bound is a probed row unless it is the run's end: a sample,
-        // above the needle, or the end of the rows searched.
-        if hit == Some(local) {
-            found(at, local);
+        let (Ok(row) | Err(row)) = landed;
+        if landed.is_ok() {
+            found(*at, row);
         }
-        from = local;
+        from = row;
+    }
+}
+
+/// [`search_inside`] for the first of `left` needles in order, `rows` those
+/// past where the one before it landed: galloped out from there while the
+/// needles are close ([`gallops`]), else searched as a lookup one at a time,
+/// an FSST window first bisecting its samples among them. A probe that is
+/// the needle finds it, with no second read.
+fn search_next(
+    cursor: &mut ChunkCursor<'_>,
+    rows: Range<usize>,
+    left: usize,
+    needle: impl Sought,
+) -> Result<usize, usize> {
+    let samples = cursor.samples();
+    // A bisection searches a run between two samples, or else what is left
+    // of the rows.
+    let bisected = match samples {
+        Some(_) => SAMPLE_STRIDE,
+        None => rows.len(),
+    };
+    let gallop = gallops(left, rows.len(), bisected);
+    let run = match samples {
+        Some(samples) if !gallop => match run_of(cursor, samples, rows, &needle) {
+            Run::At(row) => return Ok(row),
+            Run::Between(run) => run,
+        },
+        _ => rows,
+    };
+    let mut hit = None;
+    let local = lower_bound_from(run, gallop, |local| match needle.cmp_row(cursor, local) {
+        Ordering::Less => true,
+        Ordering::Equal => {
+            hit = Some(local);
+            false
+        }
+        Ordering::Greater => false,
+    });
+    // The bound is a probed row unless it is the run's end: a sample, above
+    // the needle, or the end of the rows searched.
+    if hit == Some(local) {
+        Ok(local)
+    } else {
+        Err(local)
     }
 }
 
@@ -585,6 +650,65 @@ mod tests {
         assert_eq!(read.get(), order.len());
         let placed: usize = inside.iter().map(|(_, ats)| ats.len()).sum();
         assert_eq!(placed + found.len(), order.len());
+    }
+
+    /// A long text is found by the starts of the texts it is compared with:
+    /// a lookup, alone or in a batch, decompresses no term whole but the one
+    /// it finds. Texts that start alike for longer than that are told apart
+    /// whole, and the terms of another kind are read whole however long.
+    #[test]
+    fn a_long_text_is_found_by_the_starts_of_others() {
+        use crate::observe::{Event, Recorder};
+
+        let mut rec = Recorder::start();
+        let mut read = || {
+            let starts = rec.count(&Event::TermStartDecompressed);
+            (rec.take_count(&Event::TermDecompressed), starts)
+        };
+        let words = "a text of some hundred bytes, as a review has, ".repeat(12);
+        let texts: Vec<String> = (0..2048)
+            .map(|i| format!("\"{i:04} {words}\"@en"))
+            .collect();
+        let dict = one_window(&texts);
+        // Two of the three samples, then the 511 terms between two.
+        let most = 2 + 9;
+        for (i, text) in texts.iter().enumerate() {
+            assert_eq!(dict.encode_exact(text), Some(i as TermCode));
+            let (whole, starts) = read();
+            assert!(whole <= 1 && starts <= most, "{i}: {whole}, {starts}");
+            let past = format!("\"{i:04} b\"@en");
+            assert_eq!(dict.lower_bound(&past), i as TermCode + 1);
+            let (whole, starts) = read();
+            assert!(whole == 0 && starts <= most, "past {i}: {whole}, {starts}");
+        }
+        let batch: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let found: Vec<Option<TermCode>> = (0..2048).map(Some).collect();
+        assert_eq!(dict.encode_many(&batch).unwrap(), found);
+        let (whole, starts) = read();
+        // The window's bounds find its first and its last.
+        assert_eq!(whole, texts.len() - 2);
+        assert!(starts <= 3 * texts.len(), "{starts} starts");
+
+        let alike: Vec<String> = (0..2048).map(|i| format!("\"{words}{i:04}\"@en")).collect();
+        let dict = one_window(&alike);
+        let batch: Vec<&str> = alike.iter().map(String::as_str).collect();
+        assert_eq!(dict.encode_many(&batch).unwrap(), found);
+        read();
+        for (i, text) in alike.iter().enumerate() {
+            assert_eq!(dict.encode_exact(text), Some(i as TermCode));
+        }
+        let (whole, starts) = read();
+        assert!(whole > texts.len() && whole == starts, "{whole}, {starts}");
+
+        let iris: Vec<String> = (0..2048)
+            .map(|i| format!("<http://example.org/{i:04}/{}>", words.replace(' ', "/")))
+            .collect();
+        let dict = one_window(&iris);
+        for (i, iri) in iris.iter().enumerate() {
+            assert_eq!(dict.encode_exact(iri), Some(i as TermCode));
+        }
+        let (whole, starts) = read();
+        assert!(whole > iris.len() && starts == 0, "{whole}, {starts}");
     }
 
     /// A window's samples take no more than their room: in a window of

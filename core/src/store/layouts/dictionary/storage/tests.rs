@@ -300,6 +300,62 @@ fn scratch_keeps_the_decoders_block_path_headroom() {
     }
 }
 
+/// A long term's start is what its first codes decode to: bytes the term
+/// begins with and goes on past, wherever a byte the symbol table lacks
+/// stands among them, which takes two codes. A term short enough to decode
+/// whole has no start to read, and neither has a plaintext one.
+#[test]
+fn a_long_terms_start_is_what_it_begins_with() {
+    use vortex_fsst::{fsst_compress, fsst_train_compressor};
+
+    let mut ctx = VORTEX_SESSION.create_execution_ctx();
+    let column = |terms: &[String]| {
+        VarBinViewArray::from_iter_str(terms.iter().map(String::as_str)).into_array()
+    };
+    // A table of digits, and terms of some digits and then letters.
+    let digits: String = (0..200u32)
+        .map(|i| char::from(b'0' + (i * i % 13 % 10) as u8))
+        .collect();
+    let sample: Vec<String> = (0..100).map(|at| digits[at..at + 100].to_owned()).collect();
+    let table = fsst_train_compressor(&column(&sample), &mut ctx).unwrap();
+    let terms: Vec<String> = (0..200)
+        .flat_map(|known| [0, 3, 40].map(|lacked| (known, lacked)))
+        .map(|(known, lacked)| format!("{}{}", &digits[..known], "x".repeat(lacked)))
+        .collect();
+    let compressed = fsst_compress(&column(&terms), &table, &mut ctx).unwrap();
+    let chunk = TermChunk::Fsst(FsstTerms::new(compressed).unwrap());
+    let TermChunk::Fsst(fsst) = &chunk else {
+        unreachable!("made one");
+    };
+    let mut cursor = chunk.cursor();
+    let (mut short, mut long, mut cut_in_two) = (0, 0, 0);
+    for (i, term) in terms.iter().enumerate() {
+        let (from, to) = (fsst.offsets[i] as usize, fsst.offsets[i + 1] as usize);
+        let codes = &fsst.array.codes_bytes()[from..to];
+        let Some(start) = cursor.start_at(i) else {
+            assert!(codes.len() < 2 * START_CODES, "{term:?} has no start");
+            short += 1;
+            continue;
+        };
+        assert!(codes.len() >= 2 * START_CODES, "{term:?} has a start");
+        assert!(term.as_bytes().starts_with(start), "{term:?}: {start:?}");
+        assert!(start.len() < term.len(), "{term:?} is read whole");
+        // A byte for every two codes at least.
+        assert!(start.len() >= START_CODES / 2 - 1, "{term:?}: {start:?}");
+        long += 1;
+        // The code after an escape is the byte it escapes.
+        let lacks = codes[..START_CODES].iter().filter(|&&code| code == 255);
+        cut_in_two += usize::from(codes[START_CODES - 1] == 255 && lacks.count() > 1);
+    }
+    assert!(
+        short > 50 && long > 100 && cut_in_two > 5,
+        "{short} short, {long} long, {cut_in_two} cut in two"
+    );
+    let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+    let plain = TermChunk::Canonical(plain);
+    assert!((0..terms.len()).all(|i| plain.cursor().start_at(i).is_none()));
+}
+
 /// Multi-window compression is invisible to lookups: a dictionary
 /// compressed in many small windows holds independent FSST chunks and
 /// answers exactly like the single-window form — every term, both
