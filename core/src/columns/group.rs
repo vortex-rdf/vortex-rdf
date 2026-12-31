@@ -61,10 +61,11 @@ fn split_groups(ids: &[u64], groups: usize, column: &[TermCode]) -> (Vec<u64>, V
     let hi = max_code(column).unwrap_or(0);
     let keys = ids.iter().copied().zip(column.iter().copied());
     // A slot for every pair of a group and a code of the column's span, when
-    // the count of them fits a `u64` and a table over it fits the column.
+    // the count of them fits a `u64` and a table over their span, one less than
+    // the count, fits the column. No slot means no row, and no group either way.
     let table = (hi - lo).checked_add(1).and_then(|width| {
         let slots = (groups as u64).checked_mul(width)?;
-        dense_table_fits(slots, column.len()).then_some((width, slots))
+        dense_table_fits(slots.saturating_sub(1), column.len()).then_some((width, slots))
     });
     match table {
         // Every slot is below `slots`, which fits a `usize` here.

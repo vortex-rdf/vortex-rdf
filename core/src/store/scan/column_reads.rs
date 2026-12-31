@@ -110,7 +110,7 @@ impl Yields {
 
     /// Counts `rows` more rows decoded.
     pub(crate) fn count(&mut self, rows: u64) {
-        self.decoded += rows;
+        self.decoded = self.decoded.saturating_add(rows);
     }
 
     /// Before more rows are decoded: one yield to the runtime once the
