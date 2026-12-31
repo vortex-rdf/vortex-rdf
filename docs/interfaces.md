@@ -358,6 +358,22 @@ the reads of values under its own names
 ([§1](#1-rows-as-columns-without-arrow)); JS has no `filter_codes`, so a JS
 engine decodes the codes a predicate leaves undecided and tests them itself.
 
+Two kernels of `vortex_rdf_core::columns` turn the values of such a read into
+the partials of a grouped aggregate. `group_ids(columns)` numbers the rows of one
+or more key columns of codes by group, in first-seen order, and gives each
+group's first row, where the key columns hold its key.
+`fold_by_group(values, validity, group_ids, groups)` answers, a row a group,
+the count of values and of nulls, the rows of the least and the greatest
+value (the first of equal ones, `u64::MAX` for a group with no value) and the
+sum. A row is null where its validity is false or its value is NaN, and
+counts in the nulls alone. `f32` and `f64` sums start at `+0` and add in row
+order in their own type, rounding at each addition; `i64` and `i128` sums
+wrap, and `overflowed` says where the exact sum does not fit; booleans, `i16`
+and `i32` have no sum. A least or a greatest value's term is that of the code
+its row holds. These are partials: numeric promotion between a group's
+datatypes, the division of an `AVG`, what an unbound or ill-typed operand
+does to its group, and `DISTINCT` are the engine's.
+
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the ranges a
 predicate's `filter_ranges` passes or the codes its `filter_codes` does, a
