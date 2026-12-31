@@ -99,7 +99,7 @@ store.countMany(List.of(names, Probe.of(alice, null, null, null)));  // long[], 
 ```
 
 - `offset(rows)` and `limit(rows)` cut the match after its keeps: the rows of one probe come in the same order on every call, so windows page through it.
-- `keep(position, codes...)` keeps the rows whose code at that position is one of the codes, and `keepRange(position, start, end)` those whose code is from `start` to `end`, exclusive: a term kind (`TermDictionary.ranges()`) is one such range. Keeps need a store with a term dictionary. They run subject first, then predicate, object and graph, whatever order they were added in (two at one position in the order added), and one the store's bounds already settle runs not at all: a keep of codes no row can hold answers an empty match before any row is read.
+- `keep(position, codes...)` keeps the rows whose code at that position is one of the codes, and `keepRange(position, start, end)` those whose code is from `start` to `end`, exclusive: a term kind (`TermDictionary.ranges()`) is one such range. `keepRanges(position, ranges)` keeps the rows whose code is in one of several `TermDictionary.CodeRange`s, given in any order: what a condition passes ([below](#testing-term-conditions-over-codes)); no ranges keep no row. Keeps need a store with a term dictionary. They run subject first, then predicate, object and graph, whatever order they were added in (two at one position in the order added), and one the store's bounds already settle runs not at all: a keep of codes no row can hold answers an empty match before any row is read.
 - `countMany` counts several probes in one call, each as a task of its own on the library's threads, so a file store overlaps their reads. Every probe is checked before any is counted. At most a lookahead of them run at a time, twice the processors and at least 64 by default; `countMany(probes, lookahead, cancel)` sets a smaller one for heavy scan probes.
 
 ## View statistics
@@ -182,6 +182,23 @@ if (names.undecided().length == 0) {  // else the engine tests those codes' term
 - The candidates are sorted, unique codes inside the dictionary. The answer is two ascending subsets of them, `passed()` and `undecided()`; a candidate in neither fails.
 - A verdict is made natively only where it is certain: a candidate an engine may read differently is undecided, for the engine to test itself. An engine keeps the passed codes, tests the undecided ones and drops the rest.
 - `TermPredicate.of(kind, arg)` builds a predicate; `flags` sets `regex`'s flags, and `caseMap` and `asStr` the string kinds' options; `TermPredicate`'s documentation lists the kinds. An unknown kind, an argument the kind cannot read or an option it does not take raises `IllegalArgumentException` when a dictionary tests the predicate.
+
+`filterRanges` and `filterRangesAll` decide the same predicates for the whole dictionary, with no candidate list, from the order of its codes: `passed()` and `undecided()` are ascending lists of half-open `CodeRange`s, and a code in neither fails. A numeric or date `FILTER` so becomes a keep with no term decoded:
+
+```java
+TermDictionary.FilteredRanges below = dict.filterRanges(TermPredicate.of("num_lt", "42"));
+long n = store.count(byName.keepRanges(Position.OBJECT, below.passed()));       // the rows that pass, no object decoded
+Probe open = byName.keepRanges(Position.OBJECT, below.undecided());             // the rows left to test
+
+TypeSections sections = dict.sections();                                        // which codes are of which type
+for (TypeSection section : sections.list()) {
+    System.out.println(section.termClass() + " " + section.label() + " " + section.codes());  // NUMERIC http://...#integer [14, 20)
+}
+sections.find(TermClass.NUMERIC, "http://www.w3.org/2001/XMLSchema#integer");   // Optional<TypeSection>
+```
+
+- An undecided code is one whose term or value has to be read, or that a full SPARQL engine must judge, such as a number past the stored range. The engine tests it: it runs `filterCodes` over the undecided codes its rows hold, and its own evaluator over those `filterCodes` leaves undecided.
+- `sections()` answers the dictionary's `TypeSections`: a `TypeSection` per term class and language tag or datatype, in code order, each with its `index()`, `termClass()`, `label()` (the tag or the datatype IRI), `codes()`, the `valued()` part of them in value order and the `tail()` of terms without a value, the value `column()` and `columns()` they fill, and `hasLongFractions()`. `sectionOfCode`, `find`, `sectionsOfClass` and `langRange` (whose answer is `passed()` and `undecided()`, as `langMatches` decides) look sections up. The store holds them in memory, so no lookup reads the file; `list()` still answers after the store is closed, and a lookup raises `IllegalStateException`.
 
 ## Streaming a match
 

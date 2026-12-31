@@ -4,6 +4,8 @@
 //! are for the calls that attach no [`Env`] ([`call_without_env`](crate::exceptions::call_without_env)), so they go
 //! through the JVM's own functions.
 
+use std::ops::Range;
+
 use jni::objects::{
     JByteArray, JByteBuffer, JIntArray, JLongArray, JObject, JObjectArray, JString,
 };
@@ -58,6 +60,24 @@ pub(crate) fn java_longs<'local>(
     let array = JLongArray::new(env, values.len())?;
     array.set_region(env, 0, values)?;
     Ok(array)
+}
+
+/// `{long[] passed, long[] undecided}`, each range's start then its end.
+pub(crate) fn java_ranges<'local>(
+    env: &mut Env<'local>,
+    passed: &[Range<u64>],
+    undecided: &[Range<u64>],
+) -> Result<JObjectArray<'local, JObject<'local>>, Failure> {
+    let answer = JObjectArray::<JObject>::new(env, 2, JObject::null())?;
+    for (slot, ranges) in [(0, passed), (1, undecided)] {
+        let ends: Vec<i64> = ranges
+            .iter()
+            .flat_map(|range| [range.start as i64, range.end as i64])
+            .collect();
+        let ends = java_longs(env, &ends)?;
+        answer.set_element(env, slot, &ends)?;
+    }
+    Ok(answer)
 }
 
 /// `count` codes of the `long[]` `codes` from `from`, each a term code; a negative one is no code, read as

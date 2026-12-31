@@ -27,13 +27,14 @@ mod handles;
 pub mod payload;
 mod predicates;
 mod probes;
+mod sections;
 pub mod streams;
 
 use std::sync::atomic::Ordering;
 
 use convert::{
-    bytes, code, direct_rows, java_bytes, java_codes, java_longs, java_payload, java_strings,
-    limits, size,
+    bytes, code, direct_rows, java_bytes, java_codes, java_longs, java_payload, java_ranges,
+    java_strings, limits, size,
 };
 use engine::Store;
 use exceptions::{call, call_without_env};
@@ -502,7 +503,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_filterCodes<'local>(
     codes: JLongArray<'local>,
 ) -> JObjectArray<'local, JObject<'local>> {
     call(&mut env, |env| {
-        let predicate = predicates::java_predicate(env, &texts, &as_str)?;
+        let predicate = predicates::java_predicate(env, &texts, &as_str, "filterCodesAll")?;
         let codes = predicates::java_candidates(env, &codes)?;
         let (passed, undecided) = store(h).filter_codes(&predicate, &codes)?;
         let answer = JObjectArray::<JObject>::new(env, 2, JObject::null())?;
@@ -513,6 +514,99 @@ pub extern "system" fn Java_org_vortexrdf_Native_filterCodes<'local>(
             answer.set_element(env, slot, &codes)?;
         }
         Ok(answer)
+    })
+}
+
+/// The code ranges a term predicate passes and those it leaves undecided ([`engine::Store::filter_ranges`]), as
+/// [`java_ranges`] gives them: the predicate of the members `texts` and `asStr` spell ([`predicates`]), over every code
+/// of the dictionary.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_filterRanges<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+    texts: JObjectArray<'local, JString<'local>>,
+    as_str: jni::objects::JBooleanArray<'local>,
+) -> JObjectArray<'local, JObject<'local>> {
+    call(&mut env, |env| {
+        let predicate = predicates::java_predicate(env, &texts, &as_str, "filterRangesAll")?;
+        let ranges = store(h).filter_ranges(&predicate)?;
+        java_ranges(env, &ranges.passed, &ranges.undecided)
+    })
+}
+
+/// The dictionary's type sections, in code order, as [`sections::java_sections`] lays them out.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_sections<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+) -> JObjectArray<'local, JObject<'local>> {
+    call(&mut env, |env| {
+        sections::java_sections(env, store(h).sections()?)
+    })
+}
+
+/// The position of the section holding a code; `-1` for a negative code or one outside the dictionary.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_sectionOfCode<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+    c: jlong,
+) -> jint {
+    call(&mut env, |_| {
+        let map = store(h).sections()?;
+        Ok(sections::position(
+            code(c).and_then(|c| map.section_of_code(c)),
+        ))
+    })
+}
+
+/// The position of the section of the class `termClass` names labelled `label`, a language tag or a datatype IRI as
+/// spelled, `""` in a class of one section; `-1` for none.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_findSection<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+    term_class: JString<'local>,
+    label: JString<'local>,
+) -> jint {
+    call(&mut env, |env| {
+        let class = sections::class(&term_class.try_to_string(env)?)?;
+        let label = label.try_to_string(env)?;
+        Ok(sections::position(store(h).sections()?.find(class, &label)))
+    })
+}
+
+/// `{first, end}`: the positions of the sections of the class `termClass` names, `end` exclusive, equal for none.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_sectionsOfClass<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+    term_class: JString<'local>,
+) -> JLongArray<'local> {
+    call(&mut env, |env| {
+        let term_class = term_class.try_to_string(env)?;
+        sections::java_class(env, store(h).sections()?, &term_class)
+    })
+}
+
+/// The positions of the sections whose language tag SPARQL's `langMatches` matches against `range` and of those it
+/// leaves undecided, as [`java_ranges`] gives ranges.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_langRange<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+    range: JString<'local>,
+) -> JObjectArray<'local, JObject<'local>> {
+    call(&mut env, |env| {
+        let range = range.try_to_string(env)?;
+        let matched = store(h).sections()?.lang_range(&range);
+        sections::java_lang_range(env, matched)
     })
 }
 

@@ -12,8 +12,8 @@ use std::sync::Arc;
 use vortex_buffer::Buffer;
 use vortex_rdf_core::blocking::{Batch, Token, pull, runtime};
 use vortex_rdf_core::{
-    DictReader, DictSnapshot, KindRanges, Probe, QuadColumn, Result, TermPredicate, VortexRdfError,
-    VortexRdfStore,
+    DictReader, DictSnapshot, FilterRanges, KindRanges, Probe, QuadColumn, Result, TermPredicate,
+    TypeSectionMap, VortexRdfError, VortexRdfStore,
 };
 
 use crate::payload::{Limits, Payload, ROW_BYTES, encode_lookup, write_rows};
@@ -258,6 +258,21 @@ impl Store {
         match &self.resident {
             Some(dict) => dict.filter_codes(predicate, codes),
             None => runtime().block_on(self.dict()?.filter_codes(predicate, codes)),
+        }
+    }
+
+    /// The type sections of the dictionary, in code order, and the lookups over them, held in memory under either
+    /// residency.
+    pub fn sections(&self) -> Result<&TypeSectionMap> {
+        Ok(self.dict()?.sections())
+    }
+
+    /// `predicate` over every code of the dictionary ([`DictSnapshot::filter_ranges`]): the code ranges it passes and
+    /// those it leaves undecided, each ascending; a code in neither fails it.
+    pub fn filter_ranges(&self, predicate: &TermPredicate) -> Result<FilterRanges> {
+        match &self.resident {
+            Some(dict) => dict.filter_ranges(predicate),
+            None => runtime().block_on(self.dict()?.filter_ranges(predicate)),
         }
     }
 

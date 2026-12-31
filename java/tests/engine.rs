@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 
 use common::{
     Built, JAVA_LIMITS, Quad, as_refs, builds, filter_cases, filter_stores, in_base_order,
-    patterns, probe, quads as make_quads, reference_filter, reference_quads, scan, term, write,
+    patterns, probe, quads as make_quads, reference_filter, reference_quads, reference_ranges,
+    reference_sections, scan, term, typed_terms, write,
 };
 use vortex_rdf_core::{
     CodePattern, IndexType, LayoutStrategy, Probe, TermPredicate, VortexRdfError,
@@ -323,6 +324,46 @@ fn filter_codes_answer_as_the_dictionary_does() {
     }
 }
 
+/// `Store::sections` and `Store::filter_ranges` answer as core's dictionary does on the same file, from the file and
+/// from memory: the same section map and, for every filter case, the same passed and undecided code ranges, or the same
+/// refusal. The typed terms' numbers below 10 are of two runs of codes.
+#[test]
+fn sections_and_filter_ranges_answer_as_the_dictionary_does() {
+    let dir = tempfile::tempdir().unwrap();
+    for (built, quads) in filter_stores().into_iter().chain([typed_terms()]) {
+        let path = write(dir.path(), &built, &quads);
+        for in_memory in [false, true] {
+            let tag = format!("{} (in memory: {in_memory})", built.name);
+            let store = Store::open(&path, in_memory).unwrap();
+            assert_eq!(
+                store.sections().unwrap(),
+                &reference_sections(&path, in_memory),
+                "{tag}"
+            );
+            let (mut passing, mut refused) = (0, 0);
+            for case in filter_cases() {
+                let got = case
+                    .predicate()
+                    .and_then(|predicate| store.filter_ranges(&predicate))
+                    .map_err(|e| e.to_string());
+                let want = reference_ranges(&path, in_memory, &case);
+                assert_eq!(got, want, "{tag} {case:?}");
+                passing += usize::from(got.as_ref().is_ok_and(|ranges| !ranges.passed.is_empty()));
+                refused += usize::from(got.is_err());
+            }
+            assert!(
+                passing >= 5 && refused >= 50,
+                "{tag}: {passing} cases pass a range, {refused} are refused"
+            );
+            if built.name == "typed-terms" {
+                let below_ten = TermPredicate::parse("num_lt", "10").unwrap();
+                let ranges = store.filter_ranges(&below_ten).unwrap();
+                assert_eq!(ranges.passed, [8..10, 13..16], "{tag}");
+            }
+        }
+    }
+}
+
 /// A missing file is an I/O error (the Java side raises `UncheckedIOException` for one); the default graph is
 /// `""`, a free graph is `None`.
 #[test]
@@ -504,6 +545,8 @@ fn a_store_without_a_dictionary_refuses_code_calls_only() {
             .map(|_| ()),
         store.decode_payload(&[0], JAVA_LIMITS).map(|_| ()),
         store.filter_codes(&TermPredicate::IsIri, &[0]).map(|_| ()),
+        store.sections().map(|_| ()),
+        store.filter_ranges(&TermPredicate::IsIri).map(|_| ()),
     ] {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("no term dictionary"), "{error}");

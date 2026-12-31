@@ -48,7 +48,8 @@ final class Native {
 	/**
 	 * One probe's count. A probe a read takes alone crosses as its four terms, as {@link #countMany} takes them (no
 	 * array when it binds none), its four codes ({@code s}, {@code p}, {@code o}, {@code g}; negative where it binds
-	 * none) and its narrowing ({@link Probe#narrowing}: offset, limit and keeps; no array when it narrows nothing).
+	 * none) and its narrowing ({@link Probe#narrowing}: offset, limit and keeps, each a set of codes, a range or
+	 * several ranges; no array when it narrows nothing).
 	 */
 	static native long count(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
 			long token);
@@ -130,6 +131,36 @@ final class Native {
 	 * and its asStr; one member is tested bare, several as their conjunction.
 	 */
 	static native Object[] filterCodes(long handle, String[] texts, boolean[] asStr, long[] codes);
+
+	/**
+	 * {passed, undecided}: the code ranges a term predicate passes and those it leaves undecided, over the whole
+	 * dictionary, a long[] each of every range's start then its end. The predicate crosses as {@link #filterCodes} takes
+	 * it.
+	 */
+	static native Object[] filterRanges(long handle, String[] texts, boolean[] asStr);
+
+	/**
+	 * The dictionary's type sections, in code order, which {@link TypeSections#read} reads: {class and label per section
+	 * (String[]), the names of the columns they fill, section after section (String[]), and five longs per section, its
+	 * first code, the end of its valued codes, its end, whether it has long fractions (0 or 1) and its number of columns
+	 * (long[])}.
+	 */
+	static native Object[] sections(long handle);
+
+	/** The index of the section holding a code; -1 for none. */
+	static native int sectionOfCode(long handle, long code);
+
+	/** The index of the section of a class ({@link TermClass#spelling}) with a label; -1 for none. */
+	static native int findSection(long handle, String termClass, String label);
+
+	/** {first, end}: the indexes of a class's sections, the end exclusive; equal for none. */
+	static native long[] sectionsOfClass(long handle, String termClass);
+
+	/**
+	 * {passed, undecided}: the indexes of the sections whose tag a language range matches and of those it leaves
+	 * undecided, a long[] each of every run's start then its end.
+	 */
+	static native Object[] langRange(long handle, String range);
 
 	/**
 	 * Writes the first {@code maxRows} rows one probe keeps, at most, as {@code (s, p, o, g)} codes in native byte order,

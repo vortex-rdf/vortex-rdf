@@ -1,6 +1,6 @@
-//! The predicate and candidates of `TermDictionary.filterCodes` and `filterCodesAll`, decoded into a core
-//! [`TermPredicate`] and term codes. A predicate crosses as its members (`TermPredicate.java`), each as four strings
-//! and a boolean:
+//! The predicate of `TermDictionary.filterCodes`, `filterCodesAll`, `filterRanges` and `filterRangesAll`, decoded into
+//! a core [`TermPredicate`], and the candidates of the first two, into term codes. A predicate crosses as its members
+//! (`TermPredicate.java`), each as four strings and a boolean:
 //!
 //! - its strings: the kind, its argument, the `regex` flags (`""` for none) and the case (`null` for none, `"lower"`
 //!   or `"upper"`);
@@ -22,16 +22,18 @@ use crate::probes::java_terms;
 /// The refusal of a spec `TermDictionary.java` never sends.
 const MALFORMED: &str = "a malformed term predicate spec";
 
-/// The predicate of a call's member strings and `asStr` booleans.
+/// The predicate of a call's member strings and `asStr` booleans; `call` is the Java method that takes several
+/// members, which a refusal of none names.
 pub(crate) fn java_predicate(
     env: &mut Env<'_>,
     texts: &JObjectArray<'_, JString<'_>>,
     as_str: &JBooleanArray<'_>,
+    call: &str,
 ) -> Result<TermPredicate, Failure> {
     let texts = java_terms(env, texts)?;
     let mut as_strs = vec![false; as_str.len(env)?];
     as_str.get_region(env, 0, &mut as_strs)?;
-    predicate(&texts, &as_strs)
+    predicate(&texts, &as_strs, call)
 }
 
 /// The term codes of a call's candidate `long`s.
@@ -45,8 +47,12 @@ pub(crate) fn java_candidates(
 }
 
 /// The predicate of its members' strings, four each, and their `asStr` booleans: one member bare, several as their
-/// conjunction, none refused as Python's `filter_codes_all` refuses it.
-fn predicate(texts: &[Option<String>], as_str: &[bool]) -> Result<TermPredicate, Failure> {
+/// conjunction, none refused naming `call`, as Python's `filter_codes_all` and `filter_ranges_all` refuse it.
+fn predicate(
+    texts: &[Option<String>],
+    as_str: &[bool],
+    call: &str,
+) -> Result<TermPredicate, Failure> {
     let (members, []) = texts.as_chunks::<4>() else {
         return Err(MALFORMED.into());
     };
@@ -54,8 +60,8 @@ fn predicate(texts: &[Option<String>], as_str: &[bool]) -> Result<TermPredicate,
         return Err(MALFORMED.into());
     }
     if members.is_empty() {
-        let refusal = "filterCodesAll needs at least one predicate";
-        return Err(VortexRdfError::InvalidInput(refusal.into()).into());
+        let refusal = format!("{call} needs at least one predicate");
+        return Err(VortexRdfError::InvalidInput(refusal).into());
     }
     let mut members = members
         .iter()
@@ -103,6 +109,9 @@ fn candidates(codes: &[i64]) -> Result<Vec<TermCode>, Failure> {
 mod tests {
     use super::*;
 
+    /// The Java method the tests' members come from.
+    const CALL: &str = "filterCodesAll";
+
     /// A member's four strings, as `TermDictionary` sends them.
     fn texts(kind: &str, arg: &str, flags: &str, case: Option<&str>) -> Vec<Option<String>> {
         vec![
@@ -133,7 +142,7 @@ mod tests {
         };
         let want = TermPredicate::parse_with("contains", "\"b\"", &lower_str).unwrap();
         let member = texts("contains", "\"b\"", "", Some("lower"));
-        assert_eq!(predicate(&member, &[true]).unwrap(), want);
+        assert_eq!(predicate(&member, &[true], CALL).unwrap(), want);
         let upper_flagged = TextOptions {
             flags: "i".to_string(),
             case: Some(CaseMap::Upper),
@@ -141,7 +150,7 @@ mod tests {
         };
         let want = TermPredicate::parse_with("regex", "^a", &upper_flagged).unwrap();
         let member = texts("regex", "^a", "i", Some("upper"));
-        assert_eq!(predicate(&member, &[false]).unwrap(), want);
+        assert_eq!(predicate(&member, &[false], CALL).unwrap(), want);
     }
 
     #[test]
@@ -149,10 +158,13 @@ mod tests {
         let gt = TermPredicate::parse("num_gt", "5").unwrap();
         let lt = TermPredicate::parse("num_lt", "10").unwrap();
         let mut both = texts("num_gt", "5", "", None);
-        assert_eq!(predicate(&both, &[false]).unwrap(), gt);
+        assert_eq!(predicate(&both, &[false], CALL).unwrap(), gt);
         both.extend(texts("num_lt", "10", "", None));
         let conjunction = TermPredicate::All(vec![gt, lt]);
-        assert_eq!(predicate(&both, &[false, false]).unwrap(), conjunction);
+        assert_eq!(
+            predicate(&both, &[false, false], CALL).unwrap(),
+            conjunction
+        );
     }
 
     /// What core refuses is the caller's input, with core's message: an unknown kind, a malformed argument, an
@@ -167,7 +179,7 @@ mod tests {
             (texts("lang", "en", "", Some("lower")), false),
             (texts("num_lt", "5", "", None), true),
         ] {
-            let failure = predicate(&member, &[as_str]).unwrap_err();
+            let failure = predicate(&member, &[as_str], CALL).unwrap_err();
             let options = TextOptions {
                 flags: member[2].clone().unwrap(),
                 case: member[3].as_ref().map(|_| CaseMap::Lower),
@@ -198,31 +210,41 @@ mod tests {
     fn a_spec_the_java_side_never_sends_is_malformed() {
         let gt = texts("num_gt", "5", "", None);
         assert!(
-            malformed(predicate(&[], &[false])),
+            malformed(predicate(&[], &[false], CALL)),
             "an asStr without its member"
         );
-        assert!(malformed(predicate(&gt, &[])), "no asStr");
+        assert!(malformed(predicate(&gt, &[], CALL)), "no asStr");
         assert!(
-            malformed(predicate(&gt, &[false, false])),
+            malformed(predicate(&gt, &[false, false], CALL)),
             "an asStr too many"
         );
-        assert!(malformed(predicate(&gt[..3], &[false])), "a string too few");
+        assert!(
+            malformed(predicate(&gt[..3], &[false], CALL)),
+            "a string too few"
+        );
         for i in 0..3 {
             let mut nulled = gt.clone();
             nulled[i] = None;
-            assert!(malformed(predicate(&nulled, &[false])), "string {i} null");
+            assert!(
+                malformed(predicate(&nulled, &[false], CALL)),
+                "string {i} null"
+            );
         }
         let titled = texts("contains", "\"a\"", "", Some("title"));
-        assert!(malformed(predicate(&titled, &[false])), "another case");
+        assert!(
+            malformed(predicate(&titled, &[false], CALL)),
+            "another case"
+        );
     }
 
-    /// A conjunction of no members is the caller's input, which Python's `filter_codes_all` refuses too.
+    /// A conjunction of no members is the caller's input, named by the call it is given, which Python's
+    /// `filter_codes_all` and `filter_ranges_all` refuse too.
     #[test]
     fn a_conjunction_of_no_members_is_the_callers_input() {
-        let failure = predicate(&[], &[]).unwrap_err();
-        assert_eq!(
-            invalid_input(&failure),
-            Some("filterCodesAll needs at least one predicate")
-        );
+        for call in ["filterCodesAll", "filterRangesAll"] {
+            let failure = predicate(&[], &[], call).unwrap_err();
+            let refusal = format!("{call} needs at least one predicate");
+            assert_eq!(invalid_input(&failure), Some(refusal.as_str()));
+        }
     }
 }

@@ -197,17 +197,17 @@ names. Term classes and value columns cross
 by core's names (`TermClass::name`, `ValueColumn::name`), and every lookup
 answers sections, each of which has its `index`.
 
-| Rust | Python |
-|---|---|
-| `DictReader::sections` | `TermDict.sections()` → `TypeSections` (sized, iterable) |
-| `TypeSectionMap::section_of_code` | `TypeSections.section_of_code(code)` |
-| `TypeSectionMap::find` | `TypeSections.find(term_class, label)` |
-| `TypeSectionMap::sections_of_class` | `TypeSections.sections_of_class(term_class)` |
-| `TypeSectionMap::lang_range` | `TypeSections.lang_range(range)` |
-| `DictReader::filter_ranges` | `TermDict.filter_ranges(kind, arg, …)`, `TermDict.filter_ranges_all(predicates)` |
-| `DictReader::values_of_codes` | `TermDict.values_of_codes(column, codes)` → `CodeValues` (a buffer, `validity`, `to_list()`) |
-| `DictReader::values_of_range` | `TermDict.values_of_range(column, codes)` → `CodeValues` |
-| `Keep::ranges` | a list of ranges in `keep` |
+| Rust | Python | Java |
+|---|---|---|
+| `DictReader::sections` | `TermDict.sections()` → `TypeSections` (sized, iterable) | `TermDictionary.sections()` → `TypeSections` (`list()`) |
+| `TypeSectionMap::section_of_code` | `TypeSections.section_of_code(code)` | `TypeSections.sectionOfCode(code)` |
+| `TypeSectionMap::find` | `TypeSections.find(term_class, label)` | `TypeSections.find(termClass, label)` |
+| `TypeSectionMap::sections_of_class` | `TypeSections.sections_of_class(term_class)` | `TypeSections.sectionsOfClass(termClass)` |
+| `TypeSectionMap::lang_range` | `TypeSections.lang_range(range)` | `TypeSections.langRange(range)` |
+| `DictReader::filter_ranges` | `TermDict.filter_ranges(kind, arg, …)`, `TermDict.filter_ranges_all(predicates)` | `TermDictionary.filterRanges(predicate)`, `TermDictionary.filterRangesAll(predicates)` |
+| `DictReader::values_of_codes` | `TermDict.values_of_codes(column, codes)` → `CodeValues` (a buffer, `validity`, `to_list()`) | — |
+| `DictReader::values_of_range` | `TermDict.values_of_range(column, codes)` → `CodeValues` | — |
+| `Keep::ranges` | a list of ranges in `keep` | `Probe.keepRanges(position, ranges)` |
 
 ## 2. Which runtime a read needs
 

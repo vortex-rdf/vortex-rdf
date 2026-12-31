@@ -8,7 +8,8 @@ use std::collections::{BTreeSet, HashMap};
 use futures::stream;
 use vortex_rdf_core::io::quads_stream_to_vortex_file;
 use vortex_rdf_core::{
-    CaseMap, IndexType, LayoutStrategy, Probe, RawQuad, TermPredicate, TextOptions, VortexRdfStore,
+    CaseMap, FilterRanges, IndexType, LayoutStrategy, Probe, RawQuad, TermPredicate, TextOptions,
+    TypeSectionMap, VortexRdfStore,
 };
 use vortex_rdf_jni::engine::Store;
 use vortex_rdf_jni::payload::{Limits, Payload};
@@ -492,6 +493,26 @@ pub fn filter_stores() -> [(Built, Vec<Quad>); 3] {
     ]
 }
 
+/// The Dictionary store of core's typed terms (`typed-terms`) and its quads: 26 of `<http://ex.org/v>` in the default
+/// graph, whose objects fill 15 type sections, some with a tail.
+pub fn typed_terms() -> (Built, Vec<Quad>) {
+    let quads = include_str!("../../../core/src/tests/fixtures/typed-terms.nt")
+        .lines()
+        .map(|line| {
+            let triple = line.strip_suffix(" .").expect("a triple's end");
+            let mut terms = triple.splitn(3, ' ').map(str::to_string);
+            let mut term = || terms.next().expect("three terms");
+            [term(), term(), term(), String::new()]
+        })
+        .collect();
+    let built = Built {
+        name: "typed-terms",
+        layout: LayoutStrategy::Dictionary,
+        indexes: vec![],
+    };
+    (built, quads)
+}
+
 /// A predicate of the filter tests as the bindings take it, and as `filters.tsv` spells it: a kind, its argument,
 /// the `regex` flags, a case (`""` for none, `"lower"` or `"upper"`) and whether a string kind reads `STR()`.
 #[derive(Clone, Debug)]
@@ -707,5 +728,30 @@ pub fn reference_filter(
             .block_on(dict.filter_codes(&predicate, codes))
             .map_err(|e| e.to_string())?;
         Ok((passed.to_vec(), undecided.to_vec()))
+    })
+}
+
+/// The type section map of the dictionary of the store at `path`, as core's handle holds it: the tests' reference for
+/// `Store::sections`.
+pub fn reference_sections(path: &str, in_memory: bool) -> TypeSectionMap {
+    with_reference(path, in_memory, |_, store| {
+        let dict = store.dict_reader().expect("a Dictionary store");
+        dict.sections().clone()
+    })
+}
+
+/// The code ranges core's dictionary answers for `case` on the store at `path`, or its refusal's message: the tests'
+/// reference for `Store::filter_ranges`.
+pub fn reference_ranges(
+    path: &str,
+    in_memory: bool,
+    case: &FilterCase,
+) -> Result<FilterRanges, String> {
+    with_reference(path, in_memory, |runtime, store| {
+        let predicate = case.predicate().map_err(|e| e.to_string())?;
+        let dict = store.dict_reader().expect("a Dictionary store");
+        runtime
+            .block_on(dict.filter_ranges(&predicate))
+            .map_err(|e| e.to_string())
     })
 }

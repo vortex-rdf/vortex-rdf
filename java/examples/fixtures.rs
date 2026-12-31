@@ -4,7 +4,8 @@
 //! field), sorted by spelling, the row order of the stores without a dictionary; `long.vortex`, 10,000 quads of
 //! one predicate in the default graph, longer than a default batch; and the filter tests' stores
 //! (`numbers.vortex`, `people.vortex`, `texts.vortex`) with `filters.tsv`, what their dictionaries answer for
-//! every filter case over every code ([`common::FilterCase::line`]).
+//! every filter case over every code ([`common::FilterCase::line`]); and `typed-terms.vortex`, core's typed terms
+//! ([`common::typed_terms`]), whose sections and code ranges the Java tests hold written out.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -54,4 +55,6 @@ fn main() {
         }
     }
     std::fs::write(dir.join("filters.tsv"), filters).expect("write the filter answers");
+    let (built, quads) = common::typed_terms();
+    common::write(&dir, &built, &quads);
 }
