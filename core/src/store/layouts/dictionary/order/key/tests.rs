@@ -591,19 +591,37 @@ fn a_term_of_a_keys_part_compares_as_its_key_does() {
 /// A literal of a part in text order compares with a key of the part as its
 /// own key does, by its whole spelling or by the bytes it starts with, which
 /// tell that order or nothing: they tell it as soon as they differ from the
-/// key's spelling with no escape before, a text that ends below one that
-/// goes on. Only the literals of such a part have such an order.
+/// key's spelling, at a byte that is of no escape or where one text ends,
+/// which is below one that goes on. Only the literals of such a part have
+/// such an order.
 #[test]
 fn a_text_compares_by_the_bytes_it_starts_with() {
     use crate::store::layouts::dictionary::order::testing::{
         generated_terms, long_texts, mixed_terms,
     };
 
-    // Texts of up to two of these, so that each meets each: what sorts on
-    // either side of a quote and of a backslash, those two themselves, and
-    // escapes that decode to a byte below and above the others.
+    // Texts of up to two of these, so that each meets each, alone and after
+    // each: what sorts on either side of a quote and of a backslash, those
+    // two themselves, escapes of every width, two of a width spelled apart
+    // by a digit's case alone, and what is an escape only after a backslash
+    // that is not one itself.
     let pieces = [
-        "", "a", "b", " ", "#", "]", "\\t", "\\\"", "\\\\", "\\u0061", "\\u00e9", "\u{e9}",
+        "",
+        "!",
+        "#",
+        "]",
+        "a",
+        "\\t",
+        "\\\"",
+        "\\\\",
+        "\\u0061",
+        "\\u00ea",
+        "\\u00eA",
+        "\\U0001f60a",
+        "\\U0001f60A",
+        "\u{ea}",
+        "u0061",
+        "u00ea",
     ];
     let mut terms = mixed_terms();
     terms.extend(generated_terms(100, 7));
@@ -616,7 +634,6 @@ fn a_text_compares_by_the_bytes_it_starts_with() {
             terms.push(format!("\"{first}{second}\"{suffix}"));
         }
     }
-    let unescaped = |term: &str| term.bytes().take_while(|&b| b != b'\\').count();
     let (mut told, mut untold) = (0, 0);
     for needle in &terms {
         let key = TermKey::of(needle);
@@ -626,6 +643,14 @@ fn a_text_compares_by_the_bytes_it_starts_with() {
         let Some(order) = order else {
             continue;
         };
+        // Where a byte is of an escape that starts before it: what comes
+        // before the byte is no text once closed.
+        let inside: Vec<bool> = (0..needle.len())
+            .map(|at| {
+                let closed = needle.get(..at).map(|before| format!("{before}\""));
+                closed.is_some_and(|closed| !TermKey::of(&closed).valued())
+            })
+            .collect();
         for term in &terms {
             let other = TermKey::of(term);
             if !key.same_part(&other) {
@@ -634,7 +659,10 @@ fn a_text_compares_by_the_bytes_it_starts_with() {
             let want = other.cmp(&key);
             assert_eq!(order.cmp(term.as_bytes()), want, "{term:?}, {needle:?}");
             let differ = term.bytes().zip(needle.bytes()).position(|(a, b)| a != b);
-            let tells = differ.filter(|&at| at < unescaped(term).min(unescaped(needle)));
+            let tells = differ.filter(|&at| {
+                let bytes = [term.as_bytes()[at], needle.as_bytes()[at]];
+                !inside[at] && (bytes.contains(&b'"') || !bytes.contains(&b'\\'))
+            });
             for end in 0..=term.len() {
                 let start = order.cmp_start(&term.as_bytes()[..end]);
                 match start {

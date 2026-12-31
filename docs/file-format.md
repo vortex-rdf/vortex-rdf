@@ -592,19 +592,20 @@ flowchart TD
   cache (below) and is searched in two steps, decompressing one term per step
   (FSST is not order-preserving) and comparing it by its key: first its search
   samples, every 512th term, each held decoded once a search has decompressed
-  it while the window's room of 128 bytes a sample lasts
-  ([`SearchSamples`](../core/src/store/layouts/dictionary/window_search.rs#L275)),
+  it whole while the window's room of 128 bytes a sample lasts
+  ([`SearchSamples`](../core/src/store/layouts/dictionary/window_search.rs#L279)),
   then the run of at most 511 terms between two. With the samples held, a
   lookup decompresses nine terms at most, where a bisection of a whole
   65,536-term window takes sixteen, and a cold one no more than that
   bisection. Strings and language-tagged strings are compared by their
-  spelling, which gives the order of their keys up to the first escape
-  ([`TextOrder`](../core/src/store/layouts/dictionary/order/key.rs#L593)).
+  spelling: the first byte two of them differ at gives the order of their
+  keys, unless it is part of an escape
+  ([`TextOrder`](../core/src/store/layouts/dictionary/order/key.rs#L586)).
   For a long one, a step decompresses only its start (its first 16 codes),
-  and the whole term only where the start does not tell the order. A
-  window's first or last term, and a term falling between windows, read no
-  leaf. A match resolves its bound terms concurrently
-  ([matching.md §3](matching.md#3-stage-a--prepare_pattern)).
+  and the whole term only where the start does not tell the order; a sample
+  compared by its start alone is not held. A window's first or last term, and
+  a term falling between windows, read no leaf. A match resolves its bound
+  terms concurrently ([matching.md §3](matching.md#3-stage-a--prepare_pattern)).
 - **code → term** (`decode`, `decode_many`): the codes are grouped by
   window in one counting pass, not a sort; each touched window comes from the
   window cache, once per batch in any order and with repeats, and only the

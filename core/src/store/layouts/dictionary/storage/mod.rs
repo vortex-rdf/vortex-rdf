@@ -336,7 +336,8 @@ const FSST_SYMBOL_LEN: usize = 8;
 /// byte-at-a-time loop.
 const FSST_DECODE_HEADROOM: usize = 8 * FSST_SYMBOL_LEN;
 
-/// The code FSST puts before a byte no symbol of the table holds.
+/// The code FSST puts before a byte it writes as it is, where no symbol of
+/// the table matches.
 const FSST_ESCAPE: u8 = 255;
 
 /// How many codes a long term's start is ([`FsstTerms::decode_start_into`]):
