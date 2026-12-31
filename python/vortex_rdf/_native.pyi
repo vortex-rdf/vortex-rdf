@@ -32,6 +32,11 @@ _StrPath = Union[str, "os.PathLike[str]"]
 # U64Column exports), or any sequence of ints from 0 to 2**64 - 1. A buffer of
 # other items (a ``cast("I")`` view, a u32 array) raises ``ValueError``.
 _U64s = Union["U64Column", Sequence[int], Buffer]
+# The values of a fold: a CodeValues, or a buffer of signed 2-, 4- or 8-byte
+# integers, 4- or 8-byte floats or booleans (``array``, a NumPy array, a cast
+# ``memoryview``). A buffer of other items, the uncast view of a CodeValues
+# among them, raises ``ValueError``.
+_Values = Union["CodeValues", Buffer]
 # A code range: ``range`` with step 1, or a 2-tuple ``(lo, hi)``, the
 # half-open codes ``lo <= code < hi``.
 _CodeRange = Union[range, Tuple[int, int]]
@@ -584,6 +589,15 @@ class U64Column:
         whose rows of one triple are adjacent. Unequal lengths raise
         ``ValueError``."""
         ...
+    def group_ids(self, *others: _U64s) -> Tuple["U64Column", "U64Column"]:
+        """``(ids, first_rows)``: the group of each row, two rows sharing one
+        where this column and each of `others` (each as long as it) hold the
+        same values, adjacent or not. Groups are numbered from 0 as first
+        seen; `first_rows` is each group's first row, so the columns taken at
+        it with `take` hold each group's key, and its length is the number of
+        groups `fold_by_group` takes. Unequal lengths raise
+        ``ValueError``."""
+        ...
     def join_count(self, other: _U64s) -> int:
         """The number of row pairs `join_indices` makes with `other`, counted
         without building them."""
@@ -651,6 +665,106 @@ class CodeGroups:
         join of more than `max_pairs` pairs raises `JoinTooLarge` before any
         output is built."""
         ...
+
+class ValueSums:
+    """The sums of a fold (`GroupFold.sums`, `SelectionSums.sums`), one a
+    group or a selection, in the type of its values. Supports the buffer
+    protocol: ``memoryview(s).cast(s.format)`` is a zero-copy, read-only view
+    of them, one item a sum and two 64-bit words for a decimal's, a whole
+    number of 10**-`scale` as in `CodeValues`. It holds its own memory, so it
+    outlives the fold and the values."""
+
+    @property
+    def format(self) -> Literal["q", "f", "d"]:
+        """The `struct` format of the buffer's items, for
+        ``memoryview(s).cast(s.format)``."""
+        ...
+    @property
+    def scale(self) -> Optional[int]:
+        """The digits of a decimal sum's fraction: a sum is its unscaled
+        integer times 10**-`scale`. ``None`` for the sums of other values."""
+        ...
+    def to_list(self) -> List[Union[int, float, Decimal]]:
+        """The sums as Python objects: an ``int``, a ``float``, or an exact
+        ``decimal.Decimal``."""
+        ...
+    def __len__(self) -> int:
+        """The number of groups or of selections."""
+        ...
+    def __repr__(self) -> str: ...
+    # Implemented natively, as `U64Column.__buffer__` is.
+    def __buffer__(self, flags: int, /) -> memoryview: ...
+
+class GroupFold:
+    """The partials of each group of a fold (`fold_by_group`): parallel
+    columns, a row a group. A group with no value has a count and a sum of
+    0, and no least and no greatest row."""
+
+    @property
+    def counts(self) -> U64Column:
+        """The rows of each group that hold a value."""
+        ...
+    @property
+    def nulls(self) -> U64Column:
+        """The rows of each group that are null."""
+        ...
+    @property
+    def least(self) -> U64Column:
+        """The row of each group's least value, the first of equal ones;
+        2**64 - 1 for a group with no value."""
+        ...
+    @property
+    def greatest(self) -> U64Column:
+        """The row of each group's greatest value, the first of equal ones;
+        2**64 - 1 for a group with no value."""
+        ...
+    @property
+    def sums(self) -> Optional[ValueSums]:
+        """The sum of each group's values: ``None`` for booleans and for
+        integers of 2 or 4 bytes. A float sum starts at 0 and adds in row
+        order in the values' own type, rounding at each addition."""
+        ...
+    @property
+    def overflowed(self) -> bytes:
+        """One byte a group, 1 where the exact sum does not fit the values'
+        type, so that the integer in `sums` is wrapped; 0 for floats and for
+        values with no sum."""
+        ...
+    def __len__(self) -> int:
+        """The number of groups."""
+        ...
+    def __repr__(self) -> str: ...
+
+class SelectionSums:
+    """The partials of each selection of a column of values
+    (`sum_selections`): parallel columns, a row a selection. A selection with
+    no value has a count and a sum of 0."""
+
+    @property
+    def counts(self) -> U64Column:
+        """The rows of each selection that hold a value."""
+        ...
+    @property
+    def nulls(self) -> U64Column:
+        """The rows of each selection that are null."""
+        ...
+    @property
+    def sums(self) -> Optional[ValueSums]:
+        """The sum of each selection's values: ``None`` for booleans and for
+        integers of 2 or 4 bytes. A float sum starts at 0 and adds in the
+        order the rows are listed, or in row order over every row but a list,
+        in the values' own type, rounding at each addition."""
+        ...
+    @property
+    def overflowed(self) -> bytes:
+        """One byte a selection, 1 where the exact sum does not fit the
+        values' type, so that the integer in `sums` is wrapped; 0 for floats
+        and for values with no sum."""
+        ...
+    def __len__(self) -> int:
+        """The number of selections."""
+        ...
+    def __repr__(self) -> str: ...
 
 class ProbeAnswers:
     """The answers of `VortexRdfStore.match_codes_many`, one per probe in
@@ -1058,6 +1172,54 @@ class VortexRdfStore:
         ``batch_rows=0``, no column, an unknown name or a malformed term
         raises ``ValueError``."""
         ...
+
+def fold_by_group(
+    values: _Values,
+    group_ids: _U64s,
+    groups: int,
+    *,
+    validity: Optional[Buffer] = None,
+) -> GroupFold:
+    """Folds `values` by group: each group's count of values and of nulls,
+    the rows of its least and its greatest value, and its sum. `group_ids`
+    holds each row's group, below `groups`, as `U64Column.group_ids` numbers
+    them. The call releases the GIL.
+
+    A row is null where its validity is 0 or its value is NaN; it counts as a
+    null and nowhere else. A `CodeValues` has its own validity, and a
+    `validity` beside one raises ``ValueError``; for a buffer, `validity` is a
+    buffer of one byte a row, 0 at a null, and without one every row holds a
+    value.
+
+    Lengths that differ, a group id not below `groups`, more groups than
+    memory holds, and a buffer of other items than `values` and `validity`
+    take raise ``ValueError``; an object that is no buffer raises
+    ``TypeError``."""
+    ...
+
+def sum_selections(
+    values: _Values,
+    rows: _U64s,
+    offsets: _U64s,
+    *,
+    all_but: bool = False,
+    validity: Optional[Buffer] = None,
+) -> SelectionSums:
+    """The count of values and of nulls and the sum of `values` over row
+    selections, which may overlap. Selection ``i`` lists
+    ``rows[offsets[i]:offsets[i + 1]]``, so ``n`` selections have ``n + 1``
+    offsets, from 0 to ``len(rows)``. It is those rows, in any order, each
+    added as often as it is listed; or, with `all_but`, every row but those,
+    which then ascend within the list. The call releases the GIL.
+
+    `values`, `validity` and what is null are those of `fold_by_group`.
+    Offsets that do not cut `rows` into lists, a row the values do not have
+    and, with `all_but`, a list that does not ascend raise ``ValueError``.
+
+    A selection costs its listed rows. With `all_but` that holds for the
+    integers after one pass over the values; a float selection costs the rows
+    it keeps."""
+    ...
 
 def engine_counters() -> Dict[str, int]:
     """The work counters, by name, cumulative since the process started.

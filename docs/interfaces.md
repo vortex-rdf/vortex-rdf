@@ -192,10 +192,10 @@ without reading a term, and must not take the order of two codes for the byte
 order of their spellings.
 
 **In the bindings.** The section map, its lookups, a predicate's code ranges,
-a value column's values by code and a keep of several ranges go by these
-names. Term classes and value columns cross by core's names
-(`TermClass::name`, `ValueColumn::name`), and every lookup answers sections,
-each of which has its `index`.
+a value column's values by code, a keep of several ranges and the kernels of a
+grouped aggregate go by these names. Term classes and value columns cross by
+core's names (`TermClass::name`, `ValueColumn::name`), and every lookup answers
+sections, each of which has its `index`.
 
 | Rust | Python | Java | JS |
 |---|---|---|---|
@@ -208,6 +208,9 @@ each of which has its `index`.
 | `DictReader::values_of_codes` | `TermDict.values_of_codes(column, codes)` → `CodeValues` (a buffer, `validity`, `to_list()`) | `TermDictionary.valuesOfCodes(column, codes)` → `CodeValues` (an array by the column's type, `validity()`, `decimal(row)`) | `TermDict.valuesOfCodes(column, codes)` → `CodeValues` (a typed array by the column's type, `validity`) |
 | `DictReader::values_of_range` | `TermDict.values_of_range(column, codes)` → `CodeValues` | `TermDictionary.valuesOfRange(column, range)` → `CodeValues` | `TermDict.valuesOfRange(column, range)` → `CodeValues` |
 | `Keep::ranges` | a list of ranges in `keep` | `Probe.keepRanges(position, ranges)` | an array of ranges in `keep` |
+| `columns::group_ids` | `U64Column.group_ids(*others)` → `(ids, first_rows)` | not exposed | not exposed |
+| `columns::fold_by_group` | `fold_by_group(values, group_ids, groups, *, validity=None)` → `GroupFold` (`sums` a `ValueSums`, or `None`) | not exposed | not exposed |
+| `columns::sum_selections` | `sum_selections(values, rows, offsets, *, all_but=False, validity=None)` → `SelectionSums` | not exposed | not exposed |
 
 ## 2. Which runtime a read needs
 

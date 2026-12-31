@@ -1,7 +1,7 @@
 //! The zero-copy u64 column ([`U64Column`]) and its kernels: distinct
-//! values, value counts, gathers and the equi-join, whose right side can be
-//! built once and reused ([`CodeGroups`]). Each runs the core `columns`
-//! function it wraps, GIL-released.
+//! values, value counts, group ids, gathers and the equi-join, whose right
+//! side can be built once and reused ([`CodeGroups`]). Each runs the core
+//! `columns` function it wraps, GIL-released.
 
 use std::os::raw::{c_int, c_void};
 
@@ -24,10 +24,11 @@ use crate::u64s::extract_u64s;
 ///
 /// The column kernels ([`distinct`](Self::distinct),
 /// [`value_counts`](Self::value_counts), [`take`](Self::take),
+/// [`group_ids`](Self::group_ids), [`run_starts`](Self::run_starts),
 /// [`join_count`](Self::join_count), [`join_indices`](Self::join_indices),
 /// [`groups`](Self::groups)) run GIL-released and preserve the orders a
-/// query layer observes: first-seen order for distinct values, nested-loop
-/// order for a join's pairs.
+/// query layer observes: first-seen order for distinct values and groups,
+/// nested-loop order for a join's pairs.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct U64Column {
     pub(crate) codes: Buffer<u64>,
@@ -152,16 +153,33 @@ impl U64Column {
     /// `columns::run_starts`). Columns of unequal lengths raise `ValueError`.
     #[pyo3(signature = (*others))]
     fn run_starts(&self, py: Python<'_>, others: &Bound<'_, PyTuple>) -> PyResult<U64Column> {
-        let others = others
-            .iter()
-            .map(|other| extract_u64s(&other))
-            .collect::<PyResult<Vec<_>>>()?;
-        let mut columns = vec![self.codes.as_slice()];
-        columns.extend(others.iter().map(|other| other.as_slice()));
+        let others = extract_columns(others)?;
         let starts = py
-            .detach(|| columns::run_starts(&columns))
+            .detach(|| columns::run_starts(&self.beside(&others)))
             .ok_or_else(|| PyValueError::new_err("run_starts columns differ in length"))?;
         Ok(U64Column::from(starts))
+    }
+
+    /// `(ids, first_rows)`: the group of each row, two rows sharing one
+    /// where this column and each of `others` (a `U64Column`, u64 buffer or
+    /// int sequence of this column's length) hold the same values, adjacent
+    /// or not, numbered from 0 as first seen; and each group's first row,
+    /// where the columns gathered with [`take`](Self::take) hold its key.
+    /// Columns of unequal lengths raise `ValueError`.
+    #[pyo3(signature = (*others))]
+    fn group_ids(
+        &self,
+        py: Python<'_>,
+        others: &Bound<'_, PyTuple>,
+    ) -> PyResult<(U64Column, U64Column)> {
+        let others = extract_columns(others)?;
+        let groups = py
+            .detach(|| columns::group_ids(&self.beside(&others)))
+            .ok_or_else(|| PyValueError::new_err("group_ids columns differ in length"))?;
+        Ok((
+            U64Column::from(groups.ids),
+            U64Column::from(groups.first_rows),
+        ))
     }
 
     /// This column's rows grouped by value: the right side of
@@ -183,6 +201,21 @@ impl U64Column {
         // the codes, which it neither moves nor frees before it is dropped.
         unsafe { fill_view(slf.as_any(), slf.get().codes.as_slice(), view, flags) }
     }
+}
+
+impl U64Column {
+    /// This column's values, then those of each of `others`.
+    fn beside<'a>(&'a self, others: &'a [Buffer<u64>]) -> Vec<&'a [u64]> {
+        std::iter::once(&self.codes)
+            .chain(others)
+            .map(Buffer::as_slice)
+            .collect()
+    }
+}
+
+/// The values of each of `columns`, as [`extract_u64s`] reads them.
+fn extract_columns(columns: &Bound<'_, PyTuple>) -> PyResult<Vec<Buffer<u64>>> {
+    columns.iter().map(|column| extract_u64s(&column)).collect()
 }
 
 /// Fills `view` with the read-only bytes of `data`, which `owner` holds: the
