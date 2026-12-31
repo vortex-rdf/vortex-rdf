@@ -8,7 +8,7 @@
 //! file, through [`PendingStore`](crate::io::pending::PendingStore), the one
 //! way a store reaches a path on disk.
 
-use crate::error::{Result, VortexRdfError};
+use crate::error::{Result, VortexRdfError, write_error};
 
 use crate::io::container::gate::{ROOT_CHUNKS_AHEAD, gate};
 use crate::io::container::{self, child_strategy};
@@ -35,6 +35,10 @@ pub(crate) async fn built_stream_to_vortex_writer<W>(
 where
     W: VortexWrite + Unpin + Send,
 {
+    // Declared first, so dropped after all that reads the runs, however the
+    // write ends.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _runs = built.runs;
     let concurrency = built.write_concurrency;
     let mut components = (built.components.into_iter())
         .map(|child| child.into_write(concurrency))
@@ -63,7 +67,8 @@ where
         built.quads_sorted,
         components,
     )
-    .await?;
+    .await
+    .map_err(write_error)?;
 
     // A shutdown failure is writer I/O, not an encoding problem.
     writer.shutdown().await.map_err(VortexRdfError::Io)

@@ -12,8 +12,9 @@ pub enum VortexRdfError {
     #[error("Vortex error: {0}")]
     Vortex(#[source] VortexError),
 
-    /// A filesystem or writer I/O failure (creating, renaming, or flushing a
-    /// store file, spilling sort runs).
+    /// An I/O failure of a file, a reader or a writer (reading an RDF
+    /// document, creating, writing, flushing or renaming a store file,
+    /// spilling sort runs).
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -43,10 +44,11 @@ pub enum VortexRdfError {
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 
-    /// A read its cancel token stopped before it completed (the `blocking`
-    /// feature's `Token`, which the Python and Java bindings race their
-    /// reads with): the work it had in flight is dropped. Also a read whose
-    /// task the runtime aborted before it completed.
+    /// A read or a build its cancel token stopped before it completed (the
+    /// `blocking` feature's `Token`, which the Python and Java bindings race
+    /// their reads with, and Java its builds): the work it had in flight is
+    /// dropped. Also a read whose task the runtime aborted before it
+    /// completed.
     #[error("cancelled")]
     Cancelled,
 }
@@ -57,7 +59,7 @@ impl VortexRdfError {
     fn copied(&self) -> Self {
         match self {
             Self::Vortex(e) => Self::Vortex(e.clone()),
-            Self::Io(e) => Self::Io(std::io::Error::new(e.kind(), e.to_string())),
+            Self::Io(e) => Self::Io(copied_io(e)),
             Self::Serialization(m) => Self::Serialization(m.clone()),
             Self::Deserialization(m) => Self::Deserialization(m.clone()),
             Self::InvalidOperation(m) => Self::InvalidOperation(m.clone()),
@@ -93,6 +95,25 @@ impl From<VortexError> for VortexRdfError {
             None => VortexRdfError::Vortex(e),
         }
     }
+}
+
+/// A failed store write's error as this crate's: the writer's own I/O error,
+/// which Vortex wraps, is an [`Io`](VortexRdfError::Io) error of its kind and
+/// message, context Vortex added on the way or not; any other is converted as
+/// every vortex error is. Not for reads: Vortex reports a store that was cut
+/// short as an I/O error too, and there the store is at fault.
+pub(crate) fn write_error(e: VortexError) -> VortexRdfError {
+    let source = std::error::Error::source(&e);
+    match source.and_then(|source| source.downcast_ref()) {
+        Some(io) => VortexRdfError::Io(copied_io(io)),
+        None => e.into(),
+    }
+}
+
+/// A copy of an I/O error: its kind and message, not its OS code or inner
+/// error.
+fn copied_io(e: &std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), e.to_string())
 }
 
 /// The crate error `e` carries, context Vortex added on the way or not.
@@ -199,6 +220,31 @@ mod tests {
         );
         let own = VortexRdfError::from(vortex_error::vortex_err!("a foreign layout"));
         assert!(matches!(own, VortexRdfError::Vortex(_)), "{own:?}");
+    }
+
+    /// A failed write reports its writer's I/O error, context Vortex added or
+    /// not, by kind and message; a crate error comes back as itself and any
+    /// other stays Vortex's.
+    #[test]
+    fn a_failed_write_reports_its_writers_io_error() {
+        let full = || VortexError::from(Error::new(ErrorKind::StorageFull, "no room"));
+        let shared = full();
+        for vortex in [
+            full(),
+            full().with_context("writing a segment"),
+            shared.clone().with_context("writing a segment"),
+        ] {
+            let error = write_error(vortex);
+            assert!(
+                matches!(&error, VortexRdfError::Io(e)
+                    if e.kind() == ErrorKind::StorageFull && e.to_string() == "no room"),
+                "{error:?}"
+            );
+        }
+        let own = write_error(VortexRdfError::InvalidInput("bad term".to_owned()).into());
+        assert!(matches!(own, VortexRdfError::InvalidInput(_)), "{own:?}");
+        let foreign = write_error(vortex_error::vortex_err!("a foreign layout"));
+        assert!(matches!(foreign, VortexRdfError::Vortex(_)), "{foreign:?}");
     }
 
     /// The errors the operating system gives for those two cases map to

@@ -31,6 +31,22 @@ async fn test_a_character_device_is_written_through_not_replaced() {
     assert!(file_type(device).is_char_device(), "/dev/null was replaced");
 }
 
+/// A device with no room fails the write with its own I/O error, which names
+/// the device.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_a_full_device_fails_the_write_with_its_io_error() {
+    let error = write_to(Path::new("/dev/full"))
+        .await
+        .expect_err("/dev/full takes nothing");
+    assert!(
+        matches!(&error, VortexRdfError::Io(e)
+            if e.kind() == std::io::ErrorKind::StorageFull
+                && e.to_string().starts_with("write \"/dev/full\": ")),
+        "{error}"
+    );
+}
+
 /// A pipe is written into while a reader drains it: the reader gets a
 /// whole store, and the pipe is still a pipe.
 #[tokio::test]

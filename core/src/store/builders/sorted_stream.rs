@@ -35,7 +35,7 @@ use super::budget::MemoryPlan;
 use super::interner::{TermInterner, TermOrder};
 use super::predicate_tally::ChunkTally;
 use super::runs::{QuadRuns, QuadSpiller, Rank, RankWidth};
-use super::spill::TempRunsGuard;
+use super::spill::{RunsRemoval, TempRunsGuard};
 use super::stream_indexes::{merge_feeding_indexes, one_a_rank};
 use super::{
     BuildSizes, BuiltArray, BuiltCounts, BuiltDict, BuiltStream, ChunkStream, VortexArrayBuilder,
@@ -102,6 +102,7 @@ pub(crate) async fn build_array(
         components: children,
         dict,
         predicate_counts,
+        runs: _runs,
         ..
     } = build_chunk_stream(quad_stream, layout, indexes, sizes, None).await?;
     let rows = vortex_array::stream::ArrayStreamExt::read_all(
@@ -320,13 +321,13 @@ fn term_of_rank(terms: &[Box<str>], rank: Rank) -> Result<String> {
 /// runs carry) and the chunks come lazily off a second. Either way the
 /// build's working memory stays within its budget ([`MemoryPlan`]): its
 /// terms close in batches once they fill the budget's term share. The run
-/// files are removed when the stream is dropped.
+/// files are removed when the stream's [`runs`](BuiltStream::runs) are dropped.
 ///
 /// `spill` is the output file's name and the directory to spill beside: a
 /// build that writes a file passes its temp file's directory, beside the file
 /// it writes or replaces, so the runs share the output's volume, in a run
 /// directory named after the output. `None` takes
-/// [`TempRunsGuard::create`]'s default.
+/// [`TempRunsGuard::new`]'s default.
 pub(crate) async fn build_chunk_stream(
     mut quads_in: Box<dyn Stream<Item = Result<RawQuad>> + Unpin + Send + 'static>,
     layout: LayoutStrategy,
@@ -345,7 +346,7 @@ pub(crate) async fn build_chunk_stream(
         plan.term_share(0)
     );
     let (output, base) = spill.unzip();
-    let guard = Arc::new(TempRunsGuard::create(output, base)?);
+    let guard = Arc::new(TempRunsGuard::new(output, base));
 
     // The build's terms are ranked, and its rows sorted, in the order its
     // layout's readers search.
@@ -406,6 +407,7 @@ pub(crate) async fn build_chunk_stream(
         }
     };
 
+    let removal = RunsRemoval::of(&guard);
     let merger = runs.merger()?;
     let dict = encoding.dict();
     let strategy = encoding.strategy();
@@ -440,6 +442,7 @@ pub(crate) async fn build_chunk_stream(
         dict,
         predicate_counts: tally.map(BuiltCounts::Tallied),
         write_concurrency: Some(plan.write_concurrency()),
+        runs: Some(removal),
     })
 }
 

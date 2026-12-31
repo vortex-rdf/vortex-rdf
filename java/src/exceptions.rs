@@ -14,11 +14,10 @@ use crate::Failure;
 
 /// Raises a failure or a panic as a Java exception typed by its cause and returns the default value: the caller's
 /// argument (an `InvalidInput`, a malformed term among them) as an `IllegalArgumentException`; a file that cannot
-/// be opened or read (`Io`) as an `UncheckedIOException` whose cause is an `IOException` of the same message; a read
-/// its cancel token stopped ([`VortexRdfError::Cancelled`]) as a `java.util.concurrent.CancellationException`;
-/// anything else as an
-/// `org.vortexrdf.VortexException`. An exception the JVM raised itself (a failed allocation, say) is left pending
-/// instead.
+/// be opened, read or written (`Io`) as an `UncheckedIOException` whose cause is an `IOException` of the same
+/// message; a call its cancel token stopped ([`VortexRdfError::Cancelled`]) as a
+/// `java.util.concurrent.CancellationException`; anything else as an `org.vortexrdf.VortexException`. An exception the
+/// JVM raised itself (a failed allocation, say) is left pending instead.
 pub(crate) struct ThrowJavaException;
 
 /// What a native call's failure is, as [`ThrowJavaException`] types it.

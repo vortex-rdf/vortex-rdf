@@ -55,18 +55,19 @@ A builder creates these structures in two ways:
 ## 2. Entry points
 
 For a large input, **write a file** and open it for queries. On native
-targets `from_quads` can sort using disk, but the resulting store must
-still fit in memory.
+targets `from_quads`, and Python's `from_rdf` and Java's `fromRdf` with it,
+can sort using disk, but the resulting store must still fit in memory.
 
 | Start with | API | Result |
 |---|---|---|
-| RDF file | CLI [serialize command](../cli/src/main.rs#L33 "SerializeArgs") or Python [`serialize_rdf`](../python/src/serialize.rs#L33) | `.vortex` file |
+| RDF file | CLI [serialize command](../cli/src/main.rs#L33 "SerializeArgs"), Python [`serialize_rdf`](../python/src/serialize.rs#L41) or Java `serializeRdf` ([`serialize_rdf`](../java/src/serialize.rs#L32)) | `.vortex` file |
+| RDF text in memory | Python [`from_rdf`](../python/src/serialize.rs#L105) or Java `fromRdf` ([`from_rdf`](../java/src/serialize.rs#L72)) | Resident store |
 | Rust quad stream | [`quads_stream_to_vortex_file`](../core/src/io/write/file.rs#L70) or [`quads_stream_to_vortex_writer`](../core/src/io/write/file.rs#L34) | File or bytes sent to a `VortexWrite` sink |
 | Rust quads | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L64) | Resident store |
 | JavaScript quads or text | `VortexRdfStore.fromQuads` or [`fromString`](../js/src/store.rs#L255-L256) | Resident store |
 | JavaScript RDF text | [`serializeRdf`](../js/src/lib.rs#L44-L45) | Store bytes |
 | Existing file | Rust [`from_file_in_memory`](../core/src/store/persist/open/file.rs#L84) or Python `VortexRdfStore(path, in_memory=True)` | Resident store |
-| Existing store | Rust [`to_bytes`](../core/src/store/persist/serialize.rs#L120), Python `to_bytes` or JavaScript `toBytes` | Store bytes |
+| Existing store | Rust [`to_bytes`](../core/src/store/persist/serialize.rs#L122), Python `to_bytes` or JavaScript `toBytes` | Store bytes |
 | Store bytes | `from_bytes` or `fromBytes` | Resident store |
 | Store bytes in JavaScript | [`deserializeRdf`](../js/src/lib.rs#L58-L59) | RDF text |
 
@@ -75,10 +76,10 @@ To select the Rust builder yourself, call
 or [`SortedInMemoryBuilder::build_vortex_array`](../core/src/store/builders/sorted_in_memory.rs#L33),
 then [`VortexRdfStore::from_built`](../core/src/store/construct.rs#L110).
 
-The CLI, Python and [JavaScript](../js/src/options.rs#L21 "LayoutStrategy::Dictionary")
-default to `dictionary`. All three use the same names for layouts and
-indexes, such as `typed-object` and `secondary-by-copy`. The Java binding
-reads existing stores.
+The CLI, Python, Java's short `serializeRdf` and `fromRdf`, and
+[JavaScript](../js/src/options.rs#L21 "LayoutStrategy::Dictionary")
+default to `dictionary`. All four use the same names for layouts and
+indexes, such as `typed-object` and `secondary-by-copy`.
 
 ---
 
@@ -102,7 +103,7 @@ through `oxrdf`'s `Display`, which escapes them.
 
 RDF streams may come as:
 
-- **RDF text** in Rust — [`parse_quads_from_reader`](../core/src/common/terms.rs#L355)
+- **RDF text** in Rust — [`parse_quads_from_reader`](../core/src/common/terms.rs#L359)
   drives an `oxrdfio` parser and converts each parsed quad on the spot, so no
   second copy of the terms outlives the conversion. Formats: N-Triples,
   N-Quads, Turtle, TriG, N3, RDF/XML, JSON-LD — named through
@@ -129,6 +130,28 @@ input such as a literal subject. Builders compare the strings they receive
 without parsing them again. Different spellings in a hand-built `RawQuad`
 can therefore defeat deduplication.
 
+### 3.1 What a document must be
+
+The parsers ask the same of an RDF document whichever surface it comes
+through:
+
+- **Trusted.** They bound neither how deep a JSON-LD document nests its
+  objects, each level more of the stack, nor how far RDF/XML entities nested
+  in one another expand, all of it in memory: a few kilobytes of either, made
+  for it, can end the process.
+- **UTF-8.** RDF/XML that declares another encoding is refused, even as text
+  its caller has decoded. A byte order mark is accepted at the start of
+  RDF/XML and JSON-LD, and is a parse error in the other formats.
+- **Of absolute IRIs, or with a base of its own** (`@base`, `xml:base`): no
+  surface gives the parser one, such as the address the document came from.
+  Any other relative IRI is a parse error, but in JSON-LD, which leaves out
+  the statement it is in, as its specification has it.
+- **Complete.** A JSON-LD `@context` given by its address is not fetched: the
+  document is refused. An empty document has no quads, but in JSON-LD, where
+  it does not parse; `[]` does.
+- **Of terms up to 16 MiB** as it spells them, 8 MiB in JSON-LD. RDF/XML sets
+  no limit.
+
 ---
 
 ## 4. Choosing a sort pipeline
@@ -138,7 +161,7 @@ by target. Native Rust callers can also choose a builder explicitly.
 
 | Target | Builder | Holds |
 |---|---|---|
-| Native (Rust, CLI, Python) | [`SortedStreamBuilder`](#6-pipeline-b--sorted-out-of-core) | One batch of terms and working buffers. Spills sorted runs to disk as needed. |
+| Native (Rust, CLI, Python, Java) | [`SortedStreamBuilder`](#6-pipeline-b--sorted-out-of-core) | One batch of terms and working buffers. Spills sorted runs to disk as needed. |
 | `wasm32-unknown-unknown` (JavaScript) | [`SortedInMemoryBuilder`](#5-pipeline-a--sorted-in-memory) | The whole dataset. No filesystem required. |
 
 Both pipelines sort by `(s, p, o, g)` and compare terms in the order that
@@ -171,7 +194,7 @@ flowchart TD
 
 **String layouts.** The stream is drained into a `Vec<RawQuad>`, sorted, stripped
 of its adjacent repeats, and built into one struct of primary columns through
-[`build_struct_array`](../core/src/store/builders/mod.rs#L341); the requested
+[`build_struct_array`](../core/src/store/builders/mod.rs#L346); the requested
 index families are sorted over that same vector ([§8](#8-secondary-indexes-at-build-time)).
 
 **Dictionary layout.** [`InterningQuadBuilder`](../core/src/store/layouts/dictionary/ingest.rs#L199)
@@ -225,7 +248,7 @@ flowchart TD
 gives each distinct term a temporary `u32` id within its batch. A quad
 needs four ids, or 16 bytes. The buffer holds up to
 [`DEFAULT_RUN_ROWS`](../core/src/store/builders/mod.rs#L60) (1,048,576)
-quads. Before it overflows, [`QuadSpiller`](../core/src/store/builders/runs/quads.rs#L48)
+quads. Before it overflows, [`QuadSpiller`](../core/src/store/builders/runs/quads.rs#L49)
 sorts the buffer in the build's term order, drops duplicates and writes a run.
 
 - If there are at most half as many distinct terms as quads, the builder
@@ -253,7 +276,11 @@ id limit.
 [`Batches::close`](../core/src/store/builders/batches/mod.rs#L171) flushes
 even a partially filled run, writes the terms in the build's term order and
 saves each id's position in that order. The next batch starts assigning ids
-from zero. No run mixes ids from different batches.
+from zero. No run mixes ids from different batches. The interner
+[keeps its allocations](../core/src/store/builders/interner.rs#L250 "clear"),
+shrunk to the terms the batch held: the growth that takes a batch past the
+term budget can leave allocations that cost the budget by themselves, which
+would close a batch at every quad after it.
 
 A term larger than the budget can fill a batch on its own. A spilled
 term longer than `u32::MAX` bytes causes a `Serialization` error.
@@ -262,7 +289,7 @@ term longer than `u32::MAX` bytes causes a `Serialization` error.
 [`finish`](../core/src/store/builders/interner.rs#L200) sorts terms in the
 build's term order and maps each id to its rank. Ranks preserve term order, so spilled
 runs need no further sorting. If nothing spilled,
-[`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L234)
+[`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L239)
 replaces ids with ranks and sorts the single run in memory.
 
 In the Dictionary layout each rank is a term code.
@@ -328,10 +355,10 @@ and each index family. A merged index run stores full row ids rather
 than `u32` offsets because it can span several input runs.
 
 **Phase 3 — write chunks.** Without indexes,
-[`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L330)
+[`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L331)
 pulls up to 100,000 rows at a time from the merge. Each chunk contains
 [dictionary codes](../core/src/store/layouts/dictionary/codec/mod.rs#L125 "build_code_chunk")
-or [term strings](../core/src/store/builders/mod.rs#L341 "build_struct_array").
+or [term strings](../core/src/store/builders/mod.rs#L346 "build_struct_array").
 
 With indexes, the builder needs the final row ids before it can sort
 index entries. A [first merge](../core/src/store/builders/stream_indexes.rs#L165 "merge_feeding_indexes")
@@ -404,7 +431,13 @@ tables produce a `Deserialization` error.
 
 ### Finding spill files
 
-[`TempRunsGuard::create`](../core/src/store/builders/spill.rs#L115)
+A build makes its run directory with its first quad run
+([`make_run_dir`](../core/src/store/builders/spill.rs#L152)), which every other
+file it spills follows. One whose quads fit a run and whose terms fit a batch
+leaves the disk alone, and needs no writable place; one that has none fails
+only once it spills.
+
+[`TempRunsGuard::new`](../core/src/store/builders/spill.rs#L117)
 chooses the first applicable location:
 
 1. `VORTEX_RDF_SPILL_DIR`, when set.
@@ -415,18 +448,23 @@ chooses the first applicable location:
 
 For `out.vortex`, the directory is `.out.vortex.spill-<uuid>`. The
 fallback name `.vortex-rdf.spill-<uuid>` applies when there is no
-output path or the name would exceed 255 bytes. Dropping the stream
-removes the directory. An interrupted process may leave it behind.
+output path or the name would exceed 255 bytes. The directory goes when
+the build ends, however it ends ([`RunsRemoval`](../core/src/store/builders/spill.rs#L165)):
+Vortex's file writer reads the runs on a task of its own, which a write that
+fails or is dropped can leave running for a moment, and the removal does not
+wait for it. An interrupted process may leave the directory behind.
 
 If a spill write fails, check permissions, free space and quotas in
-the reported directory. For an [open-file limit error](../core/src/store/builders/spill.rs#L57 "spill_open_error"),
+the reported directory. For an [open-file limit error](../core/src/store/builders/spill.rs#L58 "spill_open_error"),
 check `ulimit -n`: a merge can open up to 128 input runs at once.
 
 ### 6.1 The memory budget
 
 The budget controls working buffers for an external sort. **It is not
 a limit on process memory.** It also does not cover the completed store
-if you choose to keep the result in memory.
+if you choose to keep the result in memory. Under the string layouts that
+store takes many times the memory of the same store loaded from its file
+([§10](#10-adopting-a-build-in-memory)).
 
 Set `VORTEX_RDF_BUILD_MEMORY`
 ([`BUILD_MEMORY_VAR`](../core/src/store/builders/budget.rs#L23)) to a whole
@@ -493,6 +531,11 @@ Additional memory use depends on the input:
 - **Distinct predicates.** A Dictionary build holds 32 bytes of counts
   per predicate plus hash table space. During growth the table can use
   about 110 bytes per predicate.
+- **A JSON-LD document that is one object.** Its `@context` may come last, so
+  the parser holds all of it before it gives the first quad: a build of
+  500,000 BSBM quads, an 82 MB document, peaks at 440 MiB, where the same
+  quads as N-Triples take 150. A document that is an array of nodes, as
+  `vortex-rdf-cli deserialize` writes it, is parsed a node at a time.
 - **Process memory.** The build budget does not cap resident memory.
   It excludes the runtime and memory the allocator retains for reuse.
   Set `MIMALLOC_PURGE_DELAY=0` to ask the CLI's allocator to release
@@ -601,7 +644,7 @@ Opening a file whose index children record row ids of another width is
 refused with a deserialization error that says to rebuild the store
 ([file-format.md §6](file-format.md#6-the-index-children)).
 
-**In memory** ([`build_components`](../core/src/store/builders/mod.rs#L368)) each
+**In memory** ([`build_components`](../core/src/store/builders/mod.rs#L373)) each
 family is a permutation of the complete sorted dataset: sort the row ids by the
 family's comparator ([`CopyFamily::cmp_quads`](../core/src/store/indexes/copy.rs#L145),
 or the code tuple under Dictionary), then gather the columns through that
@@ -678,7 +721,7 @@ Both produce the same container format.
 
 ### Replacing a file
 
-For regular files, [`PendingStore`](../core/src/io/pending.rs#L63) writes
+For regular files, [`PendingStore`](../core/src/io/pending.rs#L65) writes
 beside the destination and renames the result into place. It never
 truncates the file another reader might have mapped.
 
@@ -704,9 +747,14 @@ flowchart TD
   ACLs and extended attributes are not copied to the new file.
 - **Open readers:** Unix readers keep their original mapping. On Windows,
   close all mappings before replacing the file.
+- **Failed and dropped writes:** the rename happens in the poll that
+  completes the write, so a write dropped before that, a cancelled build's
+  say, leaves the old file as it was. An I/O error on the way, a full
+  volume's say, names the path.
 - **Failure limits:** rename is atomic, but the writer does not call
   `fsync`. A power loss can leave an incomplete file. A killed process
-  can leave `<store>.write-<uuid>.tmp` behind.
+  can leave `<store>.write-<uuid>.tmp` behind, and its
+  [spill directory](#finding-spill-files) if it had one.
 - **Devices and pipes:** the writer sends bytes directly to character
   devices and pipes, without atomic replacement. It rejects other
   non-regular destinations.
@@ -736,6 +784,13 @@ Each map also provides [whole-column bounds](../core/src/zone_stats/zone_map.rs#
 Queries use these statistics for [residual comparisons](matching.md#63-residual-column-filtering)
 and [graph checks inside indexes](matching.md#62-secondary-index-routing).
 
+The string layouts' term columns stay as the build cut them, uncompressed,
+where a store loaded from its file or its bytes keeps the file's encodings.
+That is memory spent on speed: a Default store built of 1M quads, a 96 MiB
+N-Triples document, holds 154 MiB and looks a subject up 25 times as fast as
+the same store loaded from its bytes, which holds 9 MiB. `from_bytes` of a
+built store's `to_bytes` gives the smaller one.
+
 Loading an existing file differs from building. `from_file_in_memory`
 uses [`from_parts`](../core/src/store/construct.rs#L93) to keep supported
 integer encodings and decode columns without a suitable probe. It
@@ -756,7 +811,7 @@ For an unchanged mapped store, `to_bytes` copies the original file
 bytes, including unknown optional children. It does not decode or
 recompress the rows. Other stores are written from their parts.
 
-[`to_serializable_parts`](../core/src/store/persist/serialize.rs#L86) decides what a view's
+[`to_serializable_parts`](../core/src/store/persist/serialize.rs#L88) decides what a view's
 parts are:
 
 | The view is… | Rows | Components | Dictionary | Predicate counts |
@@ -787,8 +842,8 @@ in the same column. Other formats decode `oxrdf` terms and use the
 
 | Setting | Where | Default | Effect |
 |---|---|---|---|
-| `--layout` / `layout` | CLI, Python, JavaScript | `dictionary` | [Column layout](#7-columns-per-layout) |
-| `--indexes` / `indexes` | CLI, Python, JavaScript | none | [Index families to build](#8-secondary-indexes-at-build-time) |
+| `--layout` / `layout` | CLI, Python, Java, JavaScript | `dictionary` | [Column layout](#7-columns-per-layout) |
+| `--indexes` / `indexes` | CLI, Python, Java, JavaScript | none | [Index families to build](#8-secondary-indexes-at-build-time) |
 | `VORTEX_RDF_SPILL_DIR` | environment | unset (caller base, else OS temp) | where spill runs live |
 | `VORTEX_RDF_BUILD_MEMORY` | environment | `1G` | an out-of-core build's memory budget, read once as it starts ([§6.1](#61-the-memory-budget)): bytes, or `K`, `M`, `G`, `T`; never changes the file |
 
@@ -815,4 +870,4 @@ the segment target) are constants, tabulated in [file-format.md §11](file-forma
 | In-memory adoption, compressed-resident form | [`core/src/store/construct.rs`](../core/src/store/construct.rs), [`resident.rs`](../core/src/store/resident.rs), [`probes.rs`](../core/src/store/probes.rs) |
 | Serialization of a store's parts | [`core/src/store/persist/serialize.rs`](../core/src/store/persist/serialize.rs) |
 | Export to RDF text | [`core/src/store/persist/export.rs`](../core/src/store/persist/export.rs) |
-| Bindings | [`cli/src/main.rs`](../cli/src/main.rs), [`python/src/serialize.rs`](../python/src/serialize.rs), [`js/src/store.rs`](../js/src/store.rs), [`js/src/ingest.rs`](../js/src/ingest.rs), [`js/src/options.rs`](../js/src/options.rs) |
+| Bindings | [`cli/src/main.rs`](../cli/src/main.rs), [`python/src/serialize.rs`](../python/src/serialize.rs), [`java/src/serialize.rs`](../java/src/serialize.rs), [`js/src/store.rs`](../js/src/store.rs), [`js/src/ingest.rs`](../js/src/ingest.rs), [`js/src/options.rs`](../js/src/options.rs) |
