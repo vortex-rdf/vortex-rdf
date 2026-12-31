@@ -311,11 +311,15 @@ These are the conditions:
 | `lang` | a language tag, such as `"en"` |
 | `lang_matches` | a language: `"en"` also matches `en-gb`, and `"*"` matches any |
 | `num_lt`, `num_le`, `num_gt`, `num_ge`, `num_eq`, `num_ne` | a number, such as `"30"` |
+| `date_lt`, `date_le`, `date_gt`, `date_ge`, `date_eq`, `date_ne` | an `xsd:date`, such as `"2024-05-01"`, or the whole literal |
+| `datetime_lt`, `datetime_le`, `datetime_gt`, `datetime_ge`, `datetime_eq`, `datetime_ne` | an `xsd:dateTime`, such as `"2024-05-01T12:00:00Z"`, or the whole literal |
 | `contains`, `strstarts`, `strends` | a literal in quotes, such as `"\"li\""` |
 | `str_prefix` | plain text, such as `"Al"` |
 | `regex` | a pattern. Add `.flags("i")` to ignore case. |
 
 The text conditions (the last three rows) have two more options. `.caseMap(TermPredicate.CaseMap.LOWER)`, or `UPPER`, changes the text to that case first. `.asStr(true)` reads any term as text, like SPARQL's `STR()`.
+
+Two dates, or two dateTimes, that both have a timezone compare as instants, a date by its first moment. Two that both have none compare in local time. Where only one has a timezone, the term is undecided.
 
 `filterCodesAll` tests several conditions together, such as both ends of a range, and reads each term only once:
 
