@@ -3,7 +3,19 @@
 import os
 import sys
 from decimal import Decimal
-from typing import Any, ClassVar, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import (
+    Any,
+    ClassVar,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
@@ -494,7 +506,7 @@ class CodeValues:
         """The name of the column the values are read from."""
         ...
     @property
-    def format(self) -> str:
+    def format(self) -> Literal["?", "h", "i", "q", "f", "d"]:
         """The `struct` format of the buffer's items, for
         ``memoryview(v).cast(v.format)``."""
         ...

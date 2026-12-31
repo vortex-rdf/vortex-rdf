@@ -187,3 +187,37 @@ def test_stub_signatures_match_text_signature(func):
         if runtime_default is Ellipsis:
             continue
         assert stub_default == runtime_default, name
+
+
+def test_stub_names_the_formats_of_the_value_columns(typed_store):
+    """The stub types `CodeValues.format` as the literal formats the value
+    columns have, as `memoryview.cast` takes only literal ones."""
+    [values] = [
+        node
+        for node in _stub_tree().body
+        if isinstance(node, ast.ClassDef) and node.name == "CodeValues"
+    ]
+    [prop] = [
+        item
+        for item in values.body
+        if isinstance(item, ast.FunctionDef) and item.name == "format"
+    ]
+    declared = prop.returns
+    assert isinstance(declared, ast.Subscript), ast.unparse(declared)
+    assert ast.unparse(declared.value) == "Literal"
+    formats = ast.literal_eval(declared.slice)
+
+    d = typed_store.term_dict()
+    columns = [
+        "boolean",
+        "int",
+        "decimal",
+        "float",
+        "double",
+        "number",
+        "datetime",
+        "date",
+        "tz_offset",
+    ]
+    answered = {d.values_of_range(column, (0, 0)).format for column in columns}
+    assert set(formats) == answered == {"?", "h", "i", "q", "f", "d"}
