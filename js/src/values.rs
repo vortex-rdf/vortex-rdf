@@ -101,12 +101,12 @@ pub(crate) fn values_object(column: ValueColumn, read: &CodeValues) -> Result<Js
 }
 
 /// A JS-owned `Uint8Array` of 1 for each `true` and 0 for each `false`.
-fn byte_array(bits: impl Iterator<Item = bool>) -> Uint8Array {
+pub(crate) fn byte_array(bits: impl Iterator<Item = bool>) -> Uint8Array {
     Uint8Array::from(bits.map(u8::from).collect::<Vec<u8>>().as_slice())
 }
 
 /// Each value's two 64-bit words, the low one first.
-fn words(values: &[i128]) -> Vec<i64> {
+pub(crate) fn words(values: &[i128]) -> Vec<i64> {
     values
         .iter()
         .flat_map(|&value| [value as i64, (value >> 64) as i64])

@@ -90,16 +90,16 @@ export type CodeKeep = {
 
 /**
  * How every read of a pattern (`match`, `getQuads`, `countQuads`,
- * `matchCodes`, `matchCodeChunks`) narrows its match: `keep` first, then a
- * window of the kept rows. A window that cuts rows takes them in the
- * match's order: a `secondary-by-copy` index's for a pattern it serves, else
- * base row order, as for a set of subjects kept of such a pattern that the
- * store locates in its base. A `limit` that cannot cut a row (no `offset`,
- * and at least the match's row count, or a bound on it, known without
- * reading) leaves the match as it is, read in the order the read without a
- * limit reads it. A
- * value of the wrong type or an unknown key throws a `TypeError`, a number
- * outside its range a `RangeError`.
+ * `matchCodes`, `matchCodeChunks`, `matchCodeBounds`, `matchValueCounts`)
+ * narrows its match: `keep` first, then a window of the kept rows. A window
+ * that cuts rows takes them in the match's order: a `secondary-by-copy`
+ * index's for a pattern it serves, else base row order, as for a set of
+ * subjects kept of such a pattern that the store locates in its base. A
+ * `limit` that cannot cut a row (no `offset`, and at least the match's row
+ * count, or a bound on it, known without reading) leaves the match as it is,
+ * read in the order the read without a limit reads it. A value of the wrong
+ * type or an unknown key throws a `TypeError`, a number outside its range a
+ * `RangeError`.
  */
 export interface ReadOptions {
     /** The codes to keep per position. */
@@ -376,6 +376,83 @@ export type CodeValues<C extends ValueColumn = ValueColumn> = C extends ValueCol
 } : {}) : never;
 
 /**
+ * The values `foldByGroup` and `sumSelections` take, one a row: what
+ * `valuesOfCodes` or `valuesOfRange` answers, whose own validity applies, or
+ * computed ones in a typed array, read by its class. A `Uint8Array` holds
+ * booleans, any byte but 0 true, and a `BigInt64Array` 64-bit integers. A
+ * decimal is folded only as the `CodeValues` that holds it: its words in a
+ * `BigInt64Array` would be summed as 64-bit integers.
+ */
+export type FoldValues = CodeValues | Uint8Array | Int16Array | Int32Array | BigInt64Array | Float32Array | Float64Array;
+
+/**
+ * The sums of a fold, in the type of its values: a `BigInt64Array` for
+ * 64-bit integers and, two 64-bit words a sum as `ValueArrays.decimal` has
+ * them, for decimals; a `Float32Array` or a `Float64Array` for floats.
+ */
+export type FoldSums = BigInt64Array | Float32Array | Float64Array;
+
+/**
+ * The partials of each group of a fold (`foldByGroup`): parallel columns, a
+ * row a group. A plain object whose arrays are copies, so there is nothing
+ * to free.
+ */
+export interface GroupFold {
+    /** The number of groups. */
+    length: number;
+    /** The rows of each group that hold a value. */
+    counts: Float64Array;
+    /** The rows of each group that are null. */
+    nulls: Float64Array;
+    /** The row of each group's least value, the first of equal ones; -1 for a group with no value. */
+    least: Float64Array;
+    /** The row of each group's greatest value, the first of equal ones; -1 for a group with no value. */
+    greatest: Float64Array;
+    /**
+     * The sum of each group's values, 0 for a group with none; `null` for
+     * booleans and for integers of 16 or 32 bits, dates and timezone offsets
+     * among them. A float sum adds in row order in the values' own type, so
+     * a `Float32Array` sums in 32 bits, rounding at each addition.
+     */
+    sums: FoldSums | null;
+    /**
+     * One byte a group, 1 where its exact sum does not fit the type (128
+     * bits for a decimal), so that the integer in `sums` is wrapped.
+     */
+    overflowed: Uint8Array;
+    /** The digits of a decimal sum's fraction, those of the values: a sum is its unscaled integer times 10^-`scale`. Set for decimals alone. */
+    scale?: number;
+}
+
+/**
+ * The partials of each selection of rows (`sumSelections`): parallel
+ * columns, a row a selection. A plain object whose arrays are copies, so
+ * there is nothing to free.
+ */
+export interface SelectionSums {
+    /** The number of selections. */
+    length: number;
+    /** The rows of each selection that hold a value. */
+    counts: Float64Array;
+    /** The rows of each selection that are null. */
+    nulls: Float64Array;
+    /**
+     * The sum of each selection's values, 0 for one with none, in the types
+     * of `GroupFold.sums` and `null` where that is. A float sum adds in the
+     * values' own type, in the order the rows are listed, or in row order
+     * with `allBut`, rounding at each addition.
+     */
+    sums: FoldSums | null;
+    /**
+     * One byte a selection, 1 where its exact sum does not fit the type (128
+     * bits for a decimal), so that the integer in `sums` is wrapped.
+     */
+    overflowed: Uint8Array;
+    /** The digits of a decimal sum's fraction, those of the values: a sum is its unscaled integer times 10^-`scale`. Set for decimals alone. */
+    scale?: number;
+}
+
+/**
  * A wasm-side store handle. Every method that fails rejects (or, for the
  * synchronous read family, throws): with a `TypeError` for an argument of
  * the wrong kind or shape (a term, quad, option or code of the wrong type,
@@ -384,9 +461,10 @@ export type CodeValues<C extends ValueColumn = ValueColumn> = C extends ValueCol
  * row count), and with an `Error` for what the store cannot do.
  *
  * The read family — `match`, `getQuads`, `countQuads`, `countQuadsMany`,
- * `matchCodes`, `matchCodeChunks`, `matchCodesMany`, `size` and `has` — is
- * synchronous: no read path performs I/O, so there is nothing to await. The
- * builders and serializers return promises. A store never changes once built.
+ * `matchCodes`, `matchCodeChunks`, `matchCodesMany`, `matchCodeBounds`,
+ * `matchValueCounts`, `size` and `has` — is synchronous: no read path
+ * performs I/O, so there is nothing to await. The builders and serializers
+ * return promises. A store never changes once built.
  *
  * A pattern position (`PatternTerm`) is a wildcard when it is
  * `null`/`undefined` or an RDF/JS `Variable` term; a number is the code of the
@@ -398,7 +476,9 @@ export type CodeValues<C extends ValueColumn = ValueColumn> = C extends ValueCol
  * A code needs code-addressable rows (the Dictionary layout): on a store
  * without them a read with one throws, `match`'s stream errors,
  * and the code reads (`matchCodes`, `matchCodeChunks`, `matchCodesMany`)
- * answer `null` as always.
+ * answer `null` as always. `matchCodeBounds` and `matchValueCounts` throw on
+ * such a store whatever the pattern: a `null` bound says that no row
+ * matches.
  *
  * A quad given to `has` or `fromQuads` holds RDF/JS term objects only: a
  * bare string is a NamedNode in a pattern, never in a quad. Both validate a
@@ -536,6 +616,35 @@ export class VortexRdfStore {
      * as for `matchCodeChunks`.
      */
     matchCodesMany(probes: Probe[], options?: { signal?: AbortSignal }): Iterable<CodeColumns | null> & Disposable;
+    /**
+     * Low-level. The least and the greatest code `column` holds over the
+     * rows matching a pattern, or `null` where no row matches: those of the
+     * column `matchCodes` answers, `options` narrowing the match alike
+     * (`ReadOptions`). Codes rank the terms by type and then by value, so
+     * within one section's `valued` codes they are the least and the
+     * greatest value. A column the pattern binds holds one code, so the
+     * match is only counted, as far as its first row; a run of rows found by
+     * binary search, with nothing left to check and ascending in the column,
+     * is read at its two ends; any other match, such as a run with a keep or
+     * a check left, takes a pass over the column. Throws a `TypeError` for
+     * an unknown column, and an `Error`, never `null`, on a store whose rows
+     * are not code-addressable (any layout but Dictionary).
+     */
+    matchCodeBounds(column: 's' | 'p' | 'o' | 'g', subject?: PatternTerm, predicate?: PatternTerm, object?: PatternTerm, graph?: PatternTerm, options?: ReadOptions): { least: number; greatest: number } | null;
+    /**
+     * Low-level. The distinct codes `column` holds over the rows matching a
+     * pattern, ascending, each beside the number of rows holding it, `length`
+     * of them: none where no row matches. The rows are quads, so a triple in
+     * two graphs counts twice unless the pattern binds the graph, and an
+     * integer or decimal sum over the column is each code's value times its
+     * count, added up. A column the pattern binds holds one code, so the
+     * match is only counted; a sorted run with nothing left to check that
+     * ascends in the column and holds many rows a code is read at the
+     * boundaries between its codes, a search a code; any other match takes a
+     * pass over the column, in memory that follows the distinct codes. Takes
+     * and refuses what `matchCodeBounds` does.
+     */
+    matchValueCounts(column: 's' | 'p' | 'o' | 'g', subject?: PatternTerm, predicate?: PatternTerm, object?: PatternTerm, graph?: PatternTerm, options?: ReadOptions): { codes: Float64Array; counts: Float64Array; length: number };
     /**
      * Low-level. An immutable handle on this store's term dictionary — the one
      * door to code↔term translation. `undefined` unless the store's rows are
@@ -690,3 +799,58 @@ export function serializeRdf(input: string, format: RdfFormatName, options?: Bui
  * (`VortexRdfStore.fromBytes(...).toRdf(format)` without holding a store).
  */
 export function deserializeRdf(bytes: Uint8Array, format: RdfFormatName): Promise<string>;
+
+/**
+ * Number the rows of equally long key columns of codes by group: two rows
+ * share a group where their codes are equal in every column, adjacent or
+ * not. Groups are numbered from 0 as first seen: `ids` holds each row's
+ * group, and `firstRows` each group's first row, where the key columns hold
+ * its key. No column has no group. Throws a `TypeError` for columns that
+ * differ in length or are no lists of codes, and a `RangeError` for a number
+ * that is no code.
+ */
+export function groupIds(columns: (Float64Array | number[])[]): { ids: Float64Array; firstRows: Float64Array };
+/**
+ * Fold `values` by group: each group's count of values and of nulls, the
+ * rows of its least and its greatest value, and its sum. `groupIds` holds
+ * each row's group, below `groups`, as the function `groupIds` numbers them;
+ * every group has a row in the answer, those no row is in too. An integer
+ * sum wraps where it does not fit its type, which `overflowed` tells. The
+ * answers are partials: promoting one datatype to another, dividing an
+ * average, and what an unbound operand does to its group stay with the
+ * caller.
+ *
+ * A row is null where its validity is 0 or its value is NaN; it counts as a
+ * null and nowhere else. `validity` is one byte a row, 0 at a null, and
+ * without one every row of a typed array holds a value; a `CodeValues` has
+ * its own.
+ *
+ * Throws a `RangeError` for a group id not below `groups`, for more groups
+ * than the memory to fold them in can be reserved for, and for a group id or
+ * a `groups` that is no integer from 0 to `Number.MAX_SAFE_INTEGER`; and a
+ * `TypeError` for a validity or group ids that are not one a value, a
+ * `validity` beside a `CodeValues`, and an argument of the wrong type.
+ */
+export function foldByGroup(values: FoldValues, groupIds: Float64Array | number[], groups: number, validity?: Uint8Array): GroupFold;
+/**
+ * The count of values and of nulls and the sum of `values` over selections
+ * of rows, which may overlap. Selection `i` lists the rows
+ * `rows[offsets[i]]` to `rows[offsets[i + 1]]`, exclusive, so `n` selections
+ * have `n + 1` offsets, from 0 to the number of listed rows. It is those
+ * rows, in any order, each added as often as it is listed; or, with
+ * `allBut`, every row but those, which then strictly ascend within the list
+ * (each is above the one before it, so none is listed twice). What is null
+ * and what a `validity` is, is as in `foldByGroup`.
+ *
+ * A selection costs its listed rows. With `allBut` that holds for all values
+ * but floats after one pass over them; a float selection costs the rows it
+ * keeps.
+ *
+ * Throws a `RangeError` for a listed row the values do not have and for a
+ * row or an offset that is no integer from 0 to `Number.MAX_SAFE_INTEGER`;
+ * and a `TypeError` for offsets that do not cut `rows` into lists, a list
+ * that does not strictly ascend with `allBut`, a validity that is not one a
+ * value, a `validity` beside a `CodeValues`, an unknown option and an
+ * argument of the wrong type.
+ */
+export function sumSelections(values: FoldValues, rows: Float64Array | number[], offsets: Float64Array | number[], options?: { allBut?: boolean; validity?: Uint8Array }): SelectionSums;

@@ -23,10 +23,13 @@ use crate::chunks::{
 };
 use crate::codes::{ABSENT, code_from_js, code_to_js};
 use crate::error::{core_err, core_err_ctx, js_err, js_range_err, js_type_err};
+use crate::folds::{bounds_object, value_counts_object};
 use crate::ingest::{js_array_to_dictionary_array, js_array_to_raw_quads, rdfjs_stream_to_quads};
 use crate::options::{BuildConfig, parse_build_options};
 use crate::predicates::{filter_ranges_object, parse_predicate};
-use crate::probes::{batch_signal, chunk_probe, parse_probes, read_probe, string_arg, type_of};
+use crate::probes::{
+    batch_signal, chunk_probe, parse_probes, quad_column, read_probe, string_arg, type_of,
+};
 use crate::resolve_now;
 use crate::sections::{lang_sections, parse_class, section_array, section_object};
 use crate::terms::{pattern_probe, quad_arg};
@@ -456,6 +459,46 @@ impl VortexRdfStore {
         let store = self.dict_snapshot().map(|_| self.inner.clone());
         let answers = ProbeAnswers::new(store, probes);
         Ok(handle_iterable(answers, &signal.value))
+    }
+
+    /// Core refuses a store whose rows have no codes, so `null` says only
+    /// that no row is there.
+    #[wasm_bindgen(js_name = matchCodeBounds)]
+    pub fn match_code_bounds(
+        &self,
+        column: JsValue,
+        subject: JsValue,
+        predicate: JsValue,
+        object: JsValue,
+        graph: JsValue,
+        options: Option<Object>,
+    ) -> Result<JsValue, JsValue> {
+        let column = quad_column(&column)?;
+        let probe = read_probe(
+            pattern_probe(subject, predicate, object, graph)?,
+            options.as_deref(),
+        )?;
+        bounds_object(resolve_now(self.inner.probe_code_bounds(&probe, column))?)
+    }
+
+    /// Refused by core as [`match_code_bounds`](Self::match_code_bounds) is.
+    #[wasm_bindgen(js_name = matchValueCounts)]
+    pub fn match_value_counts(
+        &self,
+        column: JsValue,
+        subject: JsValue,
+        predicate: JsValue,
+        object: JsValue,
+        graph: JsValue,
+        options: Option<Object>,
+    ) -> Result<JsValue, JsValue> {
+        let column = quad_column(&column)?;
+        let probe = read_probe(
+            pattern_probe(subject, predicate, object, graph)?,
+            options.as_deref(),
+        )?;
+        let (codes, counts) = resolve_now(self.inner.probe_value_counts(&probe, column))?;
+        value_counts_object(&codes, &counts)
     }
 
     /// A [`TermDict`] over `dict_snapshot`, the gate of every code read.

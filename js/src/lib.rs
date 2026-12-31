@@ -10,6 +10,7 @@ use wasm_bindgen::prelude::*;
 mod chunks;
 mod codes;
 mod error;
+mod folds;
 mod ingest;
 mod options;
 mod predicates;
@@ -20,6 +21,7 @@ mod terms;
 mod values;
 
 pub use chunks::{CodeChunks, ProbeAnswers, QuadChunks};
+pub use folds::{fold_by_group, group_ids, sum_selections};
 pub use store::{TermDict, VortexRdfStore};
 
 /// The hand-written TypeScript surface of this crate (the Rust items carry

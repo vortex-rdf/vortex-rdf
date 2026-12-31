@@ -14,4 +14,7 @@ export {
     VortexRdfStore,
     serializeRdf,
     deserializeRdf,
+    groupIds,
+    foldByGroup,
+    sumSelections,
 } from '../pkg/web/vortex_rdf.js';

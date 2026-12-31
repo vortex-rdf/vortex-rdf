@@ -122,7 +122,7 @@ if (dict) {
 
 `decode`/`encode` speak N-Triples term strings — `<iri>`, `_:blank`, `"lit"@lang`, `"lit"^^<dt>`, and `''` for the default graph. `encode` also takes the variant spellings of those — an IRI without angle brackets, an `xsd:string`-typed literal, an upper-case language tag, `default` or `[]` for the default graph — and returns the stored form's code; a malformed term throws. The handle keeps decoding correctly after the store is freed, because it retains the dictionary its codes address. It is a wasm-side handle — call `free()` when done (also wired to `Symbol.dispose`, so `using` disposes it automatically).
 
-A pattern position takes a code as a plain number, so code-space joins can probe the store without decoding: `store.countQuads(subjectCode, null, null, null)`. A code past the dictionary, or one no quad holds at that position, matches nothing, and a number that is no code (negative, fractional, past 2^53 − 1) throws a `RangeError`. For a term the dictionary lacks, `encode` answers `VortexRdfStore.ABSENT` (`Number.MAX_SAFE_INTEGER`), a code past every dictionary, so its answer can be bound as it is: an absent term matches no quad. A code needs code-addressable rows: without them `getQuads` and `countQuads` throw for a code, `match`'s stream errors, and the code reads below answer `null`.
+A pattern position takes a code as a plain number, so code-space joins can probe the store without decoding: `store.countQuads(subjectCode, null, null, null)`. A code past the dictionary, or one no quad holds at that position, matches nothing, and a number that is no code (negative, fractional, past 2^53 − 1) throws a `RangeError`. For a term the dictionary lacks, `encode` answers `VortexRdfStore.ABSENT` (`Number.MAX_SAFE_INTEGER`), a code past every dictionary, so its answer can be bound as it is: an absent term matches no quad. A code needs code-addressable rows: without them `getQuads` and `countQuads` throw for a code, `match`'s stream errors, and `matchCodes` and its chunked and batched forms answer `null`.
 
 `matchCodes` is its pattern-matching counterpart: it resolves a pattern to the matched rows' raw term codes — four columnar `Float64Array`s `{ s, p, o, g }` of exact integer codes plus a `length` — without materializing any term strings, and returns `null` under the same conditions `termDict()` returns `undefined`:
 
@@ -135,7 +135,7 @@ if (cols) {
 
 `match`/`getQuads` are the supported way to read quads; `matchCodes` is the low-level path for callers that join, count and de-duplicate in code space and decode each distinct term once.
 
-Every read (`match`, `getQuads`, `countQuads`, `matchCodes` and `matchCodeChunks`) takes an optional fifth argument that narrows the match inside the store, before any row is gathered. `keep` keeps, per position, the rows whose code is in a code set — a `Float64Array` (a column `matchCodes` returned, say) or an array of codes — or in a code range, an object `{ start, end }` holding the codes `start <= code < end`, or in one of an array of such ranges, given in any order (what [`filterRanges`](#filters-over-code-ranges) answers); an empty array keeps nothing. `offset` and `limit` then window the kept rows: a window that cuts rows takes them in the match's order (a `secondary-by-copy` index's for a pattern it serves, else base row order, as for a set of subjects kept of such a pattern that the store locates in its base), while a `limit` that cannot cut a row (no `offset`, and at least the match's row count, or a bound on it, known without reading) returns the match as it is, in the order the call without a limit returns. `countQuads(…, { limit: 1 })` is an existence test. A keep needs code-addressable rows: without them the code reads answer `null` as always, `getQuads` and `countQuads` throw for a keep, and `match`'s stream errors. A window works on every layout:
+Every read of a pattern (`match`, `getQuads`, `countQuads`, `matchCodes`, `matchCodeChunks`, and the [two reads of one column](#aggregates)) takes an optional last argument that narrows the match inside the store, before any row is gathered. `keep` keeps, per position, the rows whose code is in a code set — a `Float64Array` (a column `matchCodes` returned, say) or an array of codes — or in a code range, an object `{ start, end }` holding the codes `start <= code < end`, or in one of an array of such ranges, given in any order (what [`filterRanges`](#filters-over-code-ranges) answers); an empty array keeps nothing. `offset` and `limit` then window the kept rows: a window that cuts rows takes them in the match's order (a `secondary-by-copy` index's for a pattern it serves, else base row order, as for a set of subjects kept of such a pattern that the store locates in its base), while a `limit` that cannot cut a row (no `offset`, and at least the match's row count, or a bound on it, known without reading) returns the match as it is, in the order the call without a limit returns. `countQuads(…, { limit: 1 })` is an existence test. A keep needs code-addressable rows: without them `matchCodes` and `matchCodeChunks` answer `null` as always, `getQuads` and `countQuads` throw for a keep, and `match`'s stream errors. A window works on every layout:
 
 ```javascript
 const people = store.matchCodes(null, rdfType, foafPerson, null);
@@ -188,14 +188,13 @@ if (integers) {
 
 ```javascript
 const ages = store.matchCodes(null, foafAge, null, null);
-const { length, values, validity } = dict.valuesOfCodes('int', ages.o);  // values is a BigInt64Array
-let sum = 0n, count = 0;
-for (let row = 0; row < length; row++) {
-  if (validity[row]) {  // 0 where the code has no value in the column
-    sum += values[row];
-    count++;
-  }
-}
+const numbers = dict.valuesOfCodes('int', ages.o);
+numbers.values;    // a BigInt64Array, a row a code
+numbers.validity;  // a byte a row, 0 where the code has no value in the column
+
+// Their count and sum, every row in one group (see Aggregates below).
+const { counts, sums } = foldByGroup(numbers, new Float64Array(numbers.length), 1);
+console.log(counts[0], sums[0]);
 
 // A whole section's values, in value order.
 for (const section of dict.sectionsOfClass('numeric')) {
@@ -204,6 +203,51 @@ for (const section of dict.sectionsOfClass('numeric')) {
 ```
 
 The answer is a plain object that JS owns, with nothing to free. `values` is the typed array of the column's type, 0 at a null row: BigInts for `int` and for `datetime` (microseconds from 1970), so that no value rounds. A `decimal` is a 128-bit whole number of 10^-`scale`, as two BigInts a row, the low word first: row `i`'s is `(values[2 * i + 1] << 64n) | BigInt.asUintN(64, values[2 * i])`. The `ValueArrays` type documents each column's array and unit. An unknown column, a code outside the dictionary or a reversed range throws a `TypeError`.
+
+### Aggregates
+
+`groupIds` and `foldByGroup` compute the partials of a grouped aggregate over whole columns, with no loop over the rows: `groupIds(columns)` numbers the rows of one or more key columns by group, as first seen, and `foldByGroup(values, groupIds, groups, validity?)` folds a value a row into each group's partials. This is `SELECT ?s (SUM(?o) AS ?sum) (MIN(?o) AS ?min) ... GROUP BY ?s` over integers:
+
+```javascript
+import { foldByGroup, groupIds, sumSelections } from '@vortex-rdf/vortex-rdf-store';
+
+const rows = store.matchCodes(null, foafAge, null, null);
+const { ids, firstRows } = groupIds([rows.s]);       // groupIds([rows.s, rows.g]) groups by both
+const values = dict.valuesOfCodes('int', rows.o);    // a value a row, null where it is no integer
+const fold = foldByGroup(values, ids, firstRows.length);
+for (let group = 0; group < fold.length; group++) {
+  if (fold.counts[group] > 0) {                      // else no row of it holds a value
+    const subject = rows.s[firstRows[group]];        // the group's key
+    const min = rows.o[fold.least[group]];           // the code of its least value
+    console.log(dict.decode(subject), fold.sums[group], dict.decode(min));
+  }
+}
+
+// Sums over lists of rows, which may overlap, or over every row but each list:
+// here all but row 0, then all but rows 1 and 2.
+const others = sumSelections(values, [0, 1, 2], [0, 1, 3], { allBut: true });
+```
+
+- The values are what `valuesOfCodes` or `valuesOfRange` answers, whose own validity applies, or computed ones in a `Uint8Array` (booleans), an `Int16Array`, an `Int32Array`, a `BigInt64Array`, a `Float32Array` or a `Float64Array`, with a `validity` of one byte a row, 0 at a null, if some rows hold no value. A decimal is folded only as the `CodeValues` that holds it: its words in a `BigInt64Array` would be summed as 64-bit integers.
+- A row is null where its validity is 0 or its value is NaN, and counts in `nulls` alone. `least` and `greatest` are rows, the first of equal values, `-1` for a group with no value.
+- `sums` is a typed array of the values' type, or `null` for booleans and for integers of 16 or 32 bits (dates and timezone offsets). A decimal's sums are two words each, as its values are, beside their `scale`. A float sum adds in row order in the values' own type, so a `Float32Array` sums in 32 bits. An integer sum wraps, and `overflowed` is 1 where the exact sum does not fit, so sum that group again in BigInts.
+- `sumSelections(values, rows, offsets, { allBut, validity })` answers the counts, nulls and sums, by the same rules, of selections of rows: selection `i` is the rows `rows[offsets[i]]` to `rows[offsets[i + 1]]`, exclusive, a float sum adding them in the order listed; or with `allBut` every row but those, which then strictly ascend (each listed row is above the one before it).
+- They are partials: promoting one datatype to another, dividing an `AVG` and what an unbound operand does to its group stay with the caller.
+- A group id not below `groups`, a row the values do not have and a number that is no integer from 0 to 2^53 − 1 throw a `RangeError`; lengths that differ and an argument of the wrong type throw a `TypeError`.
+
+Two reads aggregate one column of a match with no row handed out. They take the column first, then the pattern and the options of the other reads:
+
+```javascript
+const bounds = store.matchCodeBounds('o', null, foafAge, null, null);  // { least, greatest }, or null for no row
+const { codes, counts, length } = store.matchValueCounts('o', null, foafAge, null, null);
+
+// An exact sum: each distinct integer times its rows.
+const ages = dict.valuesOfCodes('int', codes);
+let sum = 0n;
+for (let i = 0; i < length; i++) sum += ages.values[i] * BigInt(counts[i]);
+```
+
+`matchCodeBounds` answers the least and the greatest code, which within one section's `valued` codes are the least and the greatest value: `keep` the match to a section's `valued` range to ask for its `MIN` and `MAX`. `matchValueCounts` answers the distinct codes, ascending, each beside the number of rows holding it; the rows are quads, so a triple in two graphs counts twice unless the pattern binds the graph. A column the pattern binds holds one code, so the match is only counted; a run of rows found by binary search, with nothing left to check and ascending in the column, has its bounds read at its two ends; any other bounds take a pass over that column alone. Without code-addressable rows both throw an `Error`, never answering `null`.
 
 ## Build options
 
