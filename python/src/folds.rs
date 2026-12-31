@@ -29,15 +29,16 @@ pub struct ValueSums {
 }
 
 impl ValueSums {
-    /// Core's `sums`, not copied, of values whose decimals have `scale`;
-    /// `None` for a type of values with no sum.
-    fn new(sums: Sums, scale: Option<u8>) -> Option<Self> {
+    /// Core's `sums`, not copied; `None` for a type of values with no sum.
+    /// Sums of 128 bits are those of decimals of `scale`, which no other sums
+    /// have.
+    fn new(sums: Sums, scale: u8) -> Option<Self> {
         let rows = match sums {
             Sums::None => return None,
             Sums::I64(sums) => Rows::I64(sums.into()),
             Sums::I128(sums) => Rows::Decimal {
                 values: sums.into(),
-                scale: scale.unwrap_or_else(|| unreachable!("only a decimal has 128-bit sums")),
+                scale,
             },
             Sums::F32(sums) => Rows::F32(sums.into()),
             Sums::F64(sums) => Rows::F64(sums.into()),
@@ -217,7 +218,7 @@ fn u64_column(py: Python<'_>, column: Buffer<u64>) -> PyResult<Py<U64Column>> {
 }
 
 /// Core's sums as a Python object, as [`ValueSums::new`] takes them.
-fn value_sums(py: Python<'_>, sums: Sums, scale: Option<u8>) -> PyResult<Option<Py<ValueSums>>> {
+fn value_sums(py: Python<'_>, sums: Sums, scale: u8) -> PyResult<Option<Py<ValueSums>>> {
     ValueSums::new(sums, scale)
         .map(|sums| Py::new(py, sums))
         .transpose()
@@ -275,13 +276,13 @@ impl<'a> ValueArgument<'a> {
     }
 
     /// `kernel` over the values and their validity, with the GIL released:
-    /// its answer, beside the values' scale where they are decimals. Its
-    /// refusal is a `ValueError` of core's own text.
+    /// its answer, beside the values' scale, 0 for values that are no
+    /// decimals. Its refusal is a `ValueError` of core's own text.
     fn fold<T: Send>(
         self,
         py: Python<'_>,
         kernel: impl FnOnce(FoldValues<'_>, Option<&[bool]>) -> Result<T, FoldError> + Send,
-    ) -> PyResult<(T, Option<u8>)> {
+    ) -> PyResult<(T, u8)> {
         py.detach(|| {
             let validity = self.validity.as_deref().map(truths);
             let copied;
@@ -294,7 +295,7 @@ impl<'a> ValueArgument<'a> {
             };
             Ok((
                 kernel(rows.fold_values(), validity.as_deref())?,
-                rows.scale(),
+                rows.scale().unwrap_or(0),
             ))
         })
         .map_err(|e: FoldError| PyValueError::new_err(e.to_string()))
