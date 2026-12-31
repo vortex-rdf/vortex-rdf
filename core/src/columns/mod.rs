@@ -12,17 +12,22 @@
 //! (`dense_table_fits`), else a hash map under the fast hasher of the
 //! code-keyed maps (the join's too). The fold ([`fold_by_group`]) takes a
 //! column of values in its native type and the group id of each row, and
-//! answers each group's counts, least and greatest rows and sum.
+//! answers each group's counts, least and greatest rows and sum;
+//! [`sum_selections`] answers the counts and the sum of each of several row
+//! selections, which may overlap.
 //!
 //! The kernels over one column, and the table rule they share with the others,
 //! are here; the group ids are in `group.rs`, the fold in `fold.rs`, the
-//! equi-join and its build side in `join.rs`.
+//! sums over selections in `fold/selections.rs`, the equi-join and its build
+//! side in `join.rs`.
 
 mod fold;
 mod group;
 mod join;
 
-pub use fold::{FoldError, FoldValues, GroupFold, Sums, fold_by_group};
+pub use fold::{
+    FoldError, FoldValues, GroupFold, SelectionSums, Sums, fold_by_group, sum_selections,
+};
 pub use group::{GroupIds, group_ids};
 pub use join::{CodeGroups, equi_join_indices, join_count};
 

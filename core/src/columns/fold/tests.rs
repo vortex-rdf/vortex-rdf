@@ -17,8 +17,9 @@ fn fold_f64(values: &[f64]) -> (GroupFold, f64) {
     (fold, sum)
 }
 
-/// A generator of numbers below 2^31, the same on every run.
-fn seeded() -> impl FnMut() -> u64 {
+/// A generator of numbers below 2^31, the same on every run. The tests of
+/// the selections use it too.
+pub(super) fn seeded() -> impl FnMut() -> u64 {
     let mut state = 0x2545_f491_4f6c_dd1d_u64;
     move || {
         state = state
@@ -28,7 +29,8 @@ fn seeded() -> impl FnMut() -> u64 {
     }
 }
 
-const ROWS: usize = 1000;
+/// The rows of a seeded column.
+pub(super) const ROWS: usize = 1000;
 const GROUPS: usize = 19;
 
 /// Folds `values`, read as `typed`, into 19 groups of which 5 and 18 have no

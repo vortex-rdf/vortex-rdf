@@ -4,7 +4,12 @@
 //! in its native type, on which the fold dispatches once, and [`Sums`] the
 //! sums in theirs. A row is null where its validity is false or its value is
 //! NaN; it counts as a null and nowhere else. `Totals` holds the rule of a
-//! count, a null count and a sum, whatever the rows are grouped by.
+//! count, a null count and a sum, whatever the rows are grouped by; the sums
+//! over row selections ([`sum_selections`]), in `selections.rs`, keep it too.
+
+mod selections;
+
+pub use selections::{SelectionSums, sum_selections};
 
 use thiserror::Error;
 use vortex_buffer::Buffer;
@@ -31,7 +36,7 @@ pub enum FoldValues<'a> {
     F64(&'a [f64]),
 }
 
-/// The sums of a fold, one a group, in the type of its values.
+/// The sums of a fold, one a group or a selection, in the type of its values.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sums {
     /// The values' type has no sum: booleans, 16-bit and 32-bit integers.
@@ -70,7 +75,7 @@ pub struct GroupFold {
     pub overflowed: Vec<bool>,
 }
 
-/// Why a fold refuses its arguments.
+/// Why a fold by group or a sum over selections refuses its arguments.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum FoldError {
@@ -100,11 +105,53 @@ pub enum FoldError {
         /// The number of groups.
         groups: usize,
     },
-    /// The memory for a row a group cannot be had.
+    /// The memory for a row a group, or a selection, cannot be had.
     #[error("cannot hold the partials of {groups} groups")]
     TooManyGroups {
-        /// The number of groups.
+        /// The number of groups, or of selections.
         groups: usize,
+    },
+    /// There is no offset, not even the one that no selection has.
+    #[error("the offsets are empty: n selections have n + 1 offsets")]
+    NoOffsets,
+    /// The first offset is not 0.
+    #[error("the offsets start at {first}, not at 0")]
+    OffsetsStart {
+        /// The first offset.
+        first: u64,
+    },
+    /// An offset is below the one before it.
+    #[error("the offset at position {at} is below the one before it")]
+    OffsetsDescend {
+        /// The position of the first such offset.
+        at: usize,
+    },
+    /// The last offset is not the number of listed rows.
+    #[error("the offsets end at {last}, where {rows} rows are listed")]
+    OffsetsEnd {
+        /// The last offset.
+        last: u64,
+        /// The number of listed rows.
+        rows: usize,
+    },
+    /// A listed row is not below the number of values.
+    #[error("the listed row at position {at} is {row}, where the values have {values} rows")]
+    RowOutOfRange {
+        /// The position of the first such row among the listed rows.
+        at: usize,
+        /// The row.
+        row: u64,
+        /// The number of values.
+        values: usize,
+    },
+    /// A list of the rows to leave out does not ascend.
+    #[error(
+        "the listed row at position {at} is not above the one before it, \
+         as every row but a list needs"
+    )]
+    RowsNotAscending {
+        /// The position of the first such row among the listed rows.
+        at: usize,
     },
 }
 
@@ -213,7 +260,15 @@ trait FoldValue: Copy + Default + PartialOrd {
     fn sums(sums: Vec<Self::Sum>) -> Sums;
 }
 
-/// [`FoldValue`] for a type with no sum.
+/// A type of values whose sums are exact, up to their carry, so a value can
+/// be taken back out of one.
+trait ExactValue: FoldValue {
+    /// `sum` with the value taken out, and what the subtraction carries out
+    /// of the type, as [`FoldValue::add_to`] counts it.
+    fn take_from(self, sum: Self::Sum) -> (Self::Sum, i64);
+}
+
+/// [`FoldValue`] and [`ExactValue`] for a type with no sum.
 macro_rules! unsummed_value {
     ($type:ty) => {
         impl FoldValue for $type {
@@ -227,10 +282,17 @@ macro_rules! unsummed_value {
                 Sums::None
             }
         }
+
+        impl ExactValue for $type {
+            fn take_from(self, (): ()) -> ((), i64) {
+                ((), 0)
+            }
+        }
     };
 }
 
-/// [`FoldValue`] for an integer summed in its own type, wrapping.
+/// [`FoldValue`] and [`ExactValue`] for an integer summed in its own type,
+/// wrapping.
 macro_rules! integer_value {
     ($type:ty, $sums:path) => {
         impl FoldValue for $type {
@@ -248,6 +310,18 @@ macro_rules! integer_value {
 
             fn sums(sums: Vec<$type>) -> Sums {
                 $sums(sums)
+            }
+        }
+
+        impl ExactValue for $type {
+            fn take_from(self, sum: $type) -> ($type, i64) {
+                let (sum, wrapped) = sum.overflowing_sub(self);
+                let carry = match (wrapped, self < 0) {
+                    (false, _) => 0,
+                    (true, true) => 1,
+                    (true, false) => -1,
+                };
+                (sum, carry)
             }
         }
     };
@@ -283,7 +357,7 @@ float_value!(f32, Sums::F32);
 float_value!(f64, Sums::F64);
 
 /// The count, the null count and the sum of the rows added so far.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Totals<V: FoldValue> {
     /// The rows that hold a value.
     count: u64,
@@ -315,6 +389,22 @@ impl<V: FoldValue> Totals<V> {
     /// Whether the exact sum does not fit the type.
     fn overflowed(&self) -> bool {
         self.carry != 0
+    }
+}
+
+impl<V: ExactValue> Totals<V> {
+    /// Takes back a row that [`add`](Self::add) added, of the same value and
+    /// `valid`.
+    #[inline]
+    fn remove(&mut self, value: V, valid: bool) {
+        if !valid || value.is_nan() {
+            self.nulls -= 1;
+            return;
+        }
+        self.count -= 1;
+        let (sum, carry) = value.take_from(self.sum);
+        self.sum = sum;
+        self.carry += carry;
     }
 }
 

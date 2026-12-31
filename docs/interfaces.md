@@ -358,7 +358,7 @@ the reads of values under its own names
 ([§1](#1-rows-as-columns-without-arrow)); JS has no `filter_codes`, so a JS
 engine decodes the codes a predicate leaves undecided and tests them itself.
 
-Two kernels of `vortex_rdf_core::columns` turn the values of such a read into
+Three kernels of `vortex_rdf_core::columns` turn the values of such a read into
 the partials of a grouped aggregate. `group_ids(columns)` numbers the rows of one
 or more key columns of codes by group, in first-seen order, and gives each
 group's first row, where the key columns hold its key.
@@ -370,9 +370,16 @@ counts in the nulls alone. `f32` and `f64` sums start at `+0` and add in row
 order in their own type, rounding at each addition; `i64` and `i128` sums
 wrap, and `overflowed` says where the exact sum does not fit; booleans, `i16`
 and `i32` have no sum. A least or a greatest value's term is that of the code
-its row holds. These are partials: numeric promotion between a group's
-datatypes, the division of an `AVG`, what an unbound or ill-typed operand
-does to its group, and `DISTINCT` are the engine's.
+its row holds. `sum_selections(values, validity, rows, offsets, all_but)`
+answers the counts and the sum, by the same rules, of row selections, which
+may overlap where groups do not. Each is a list of rows, added in the order
+listed, or, with `all_but`, every row but an ascending list, added in row
+order. A list costs its length. With `all_but` that holds after one pass over
+the values, except for `f32` and `f64`, where a selection costs the rows it
+keeps, since a rounded sum cannot be taken back. These are partials: numeric
+promotion between a group's datatypes, the division of an `AVG`, what an
+unbound or ill-typed operand does to its group, and `DISTINCT` are the
+engine's.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the ranges a
