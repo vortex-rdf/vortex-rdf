@@ -12,7 +12,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::codes::range_object;
 use crate::error::{core_err, js_type_err};
-use crate::probes::{Fields, type_of};
+use crate::probes::{Fields, shape_of};
 
 /// The keys of a predicate object.
 const PREDICATE_KEYS: [&str; 5] = ["kind", "arg", "flags", "case", "asStr"];
@@ -51,7 +51,7 @@ fn parse_member(spec: &JsValue) -> Result<TermPredicate, JsValue> {
         options.as_str = as_str.as_bool().ok_or_else(|| {
             js_type_err(format!(
                 "a predicate's asStr is a boolean, got {}",
-                type_of(&as_str)
+                shape_of(&as_str)
             ))
         })?;
     }
@@ -63,7 +63,7 @@ fn string(key: &str, value: &JsValue) -> Result<String, JsValue> {
     value.as_string().ok_or_else(|| {
         js_type_err(format!(
             "a predicate's {key} is a string, got {}",
-            type_of(value)
+            shape_of(value)
         ))
     })
 }
@@ -75,7 +75,7 @@ fn case_map(value: &JsValue) -> Result<CaseMap, JsValue> {
         Some("lower") => Ok(CaseMap::Lower),
         Some("upper") => Ok(CaseMap::Upper),
         _ => {
-            let got = name.map_or_else(|| type_of(value), |name| format!("{name:?}"));
+            let got = name.map_or_else(|| shape_of(value), |name| format!("{name:?}"));
             Err(js_type_err(format!(
                 "a predicate's case is 'lower' or 'upper', got {got}"
             )))

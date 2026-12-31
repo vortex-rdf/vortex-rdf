@@ -269,7 +269,7 @@ pub(crate) fn code_range(spec: &JsValue, what: &str) -> Result<Option<Range<Term
 fn code(value: &JsValue, what: &str) -> Result<TermCode, JsValue> {
     let number = value
         .as_f64()
-        .ok_or_else(|| js_type_err(format!("{what} code is a number, got {}", type_of(value))))?;
+        .ok_or_else(|| js_type_err(format!("{what} code is a number, got {}", shape_of(value))))?;
     code_from_js(number).map_err(js_range_err)
 }
 
@@ -290,7 +290,7 @@ fn range_end(value: &JsValue, what: &str) -> Result<TermCode, JsValue> {
 fn row_count(value: &JsValue, name: &str, least: u64) -> Result<usize, JsValue> {
     let number = value
         .as_f64()
-        .ok_or_else(|| js_type_err(format!("{name} is a number, got {}", type_of(value))))?;
+        .ok_or_else(|| js_type_err(format!("{name} is a number, got {}", shape_of(value))))?;
     let Some(count) = safe_u64(number).filter(|&count| count >= least) else {
         return Err(js_range_err(format!(
             "{name} must be an integer from {least} to 2^53 - 1, got {number}"
@@ -329,7 +329,7 @@ pub(crate) fn quad_column(name: &JsValue) -> Result<QuadColumn, JsValue> {
     let Some(name) = name.as_string() else {
         return Err(js_type_err(format!(
             "a column name is a string, got {}",
-            type_of(name)
+            shape_of(name)
         )));
     };
     QuadColumn::from_name(&name).ok_or_else(|| {
@@ -360,7 +360,7 @@ fn signal<const N: usize>(options: &mut Fields<N>) -> Result<Signal, JsValue> {
 }
 
 /// The `typeof` of `value`, for an error message.
-pub(crate) fn type_of(value: &JsValue) -> String {
+fn type_of(value: &JsValue) -> String {
     value.js_typeof().as_string().unwrap_or_default()
 }
 
