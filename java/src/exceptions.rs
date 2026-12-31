@@ -1,6 +1,7 @@
 //! How a native call's failure or panic reaches Java: [`call`] runs a native method's body under
 //! [`ThrowJavaException`], which raises it as a Java exception typed by its cause and never lets it unwind
-//! into the JVM. [`call_without_env`] does the same for a body that needs no [`Env`].
+//! into the JVM. [`call_without_env`] does the same for a body that needs no [`Env`], and [`bind_exceptions`] binds
+//! the classes a failed allocation is raised through, as the library loads.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
@@ -91,7 +92,8 @@ impl ThrowJavaException {
                 Cause::Store(VortexRdfError::Io(_)) => throw_unchecked_io(env, class, message),
                 _ => env.throw_new(class, message),
             };
-            // Any other `Err` reports the exception now pending, which is the point.
+            // Out of memory, and nothing raised. Any other `Err` is left alone: it reports the exception now pending,
+            // or a class that could not be loaded, in which case the call answers its default value and raises nothing.
             if let Err(Error::JniCall(JniError::NoMemory)) = raised {
                 let _ = throw_out_of_memory(env);
             }
@@ -155,10 +157,11 @@ impl<T: Default> ErrorPolicy<T, Failure> for ThrowJavaException {
 }
 
 /// Binds the exception classes the `jni` crate matches a caught exception against, and `Throwable`, which raising one
-/// looks up. The crate binds a class at its first use, which allocates: with the heap full that throws again, inside the
-/// match, and the crate recurses until the stack overflows and the JVM dies. Bound while the heap has room, they let the
-/// first failed allocation be raised. Best effort: a class that cannot be bound is left to its first use, with no
-/// exception pending and no panic.
+/// looks up. The crate binds a class at its first use, which allocates: with the heap full that throws again, inside
+/// the match, and the crate recurses until the stack overflows and the JVM dies. Bound while the heap has room, they
+/// let the first failed allocation be raised. Best effort: a class that cannot be bound is left to its first use, with
+/// no exception pending and no panic. The binding itself allocates, so it does not help a library loaded with the heap
+/// already full.
 pub(crate) fn bind_exceptions(env: &mut EnvUnowned<'_>) {
     fn bind<T: Reference>(env: &mut Env<'_>) -> jni::errors::Result<()> {
         T::lookup_class(env, &LoaderContext::None).map(drop)
