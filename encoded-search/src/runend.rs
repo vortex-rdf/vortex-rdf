@@ -24,6 +24,16 @@ const ZEROED_RUNS_MIN: usize = 64;
 /// The most runs a batched read buffers: 512 KiB of `u64` ends.
 const BUFFERED_RUNS_MAX: usize = 65_536;
 
+/// The runs a window's walk reads one by one before it reads blocks of them
+/// ([`RunEndNode::each_run_in`]): so few cost less than a block does.
+const WALKED_RUNS: usize = 2;
+
+/// The runs in the first block that a window's walk reads and in its
+/// largest: up to that, each block holds twice the runs of the one before it
+/// ([`RunEndNode::each_run_from`]).
+const FIRST_BLOCK: usize = 8;
+const LARGEST_BLOCK: usize = 64;
+
 /// Whether a batched read of `indices` rows spanning `span_runs` runs walks
 /// their ends, read at once, rather than gallop from each row's run to the
 /// next ([`RunEndNode::read_indices_into`]): where the ends append as they
@@ -94,19 +104,17 @@ impl<'a> RunEndNode<'a> {
     }
 
     /// The values at `start..start + out.len()`: the first run found once,
-    /// the rest walked ([`Self::runs_in`]).
+    /// the rest walked ([`Self::each_run_in`]).
     pub(crate) fn read_into(&self, start: usize, out: &mut [u64]) {
-        for (run, value) in self.runs_in(start, out.len()) {
-            out[run].fill(value);
-        }
+        self.each_run_in(start, out.len(), |run, value| out[run].fill(value));
     }
 
     /// The values at `start..start + len`, appended to `out` a run at a
     /// time: the runs [`Self::read_into`] fills, in their order.
     pub(crate) fn extend_into(&self, start: usize, len: usize, out: &mut Vec<u64>) {
-        for (run, value) in self.runs_in(start, len) {
+        self.each_run_in(start, len, |run, value| {
             out.resize(out.len() + run.len(), value);
-        }
+        });
     }
 
     /// The values at ascending `indices`, each shifted by `base_offset`, into
@@ -231,11 +239,11 @@ impl<'a> RunEndNode<'a> {
         base: usize,
         sink: &mut S,
     ) {
-        for (run, value) in self.runs_in(start, len) {
+        self.each_run_in(start, len, |run, value| {
             if value == needle {
                 sink.run(base + run.start..base + run.end);
             }
-        }
+        });
     }
 
     /// First index whose value is `>= needle`: one search of the window's
@@ -320,40 +328,113 @@ impl<'a> RunEndNode<'a> {
         self.values.collect_kinds(out);
     }
 
-    /// The runs that the window `start..start + len` reaches, in order, each
-    /// as its offsets in the window and its value: the first run found once,
-    /// the rest walked. A run whose end does not pass the window's position
-    /// (ends out of order, which only a corrupt file holds) adds no rows, so
-    /// no window runs backwards, and ends that no run carries to the window's
-    /// end fail the walk.
+    /// Hands `each` the runs that the window `start..start + len` reaches, in
+    /// order, each as its offsets in the window and its value: the first run
+    /// found by one search, the rest walked, the first [`WALKED_RUNS`] one by
+    /// one and those past them in blocks ([`Self::each_run_from`]). A run whose
+    /// end does not pass the walk's position (ends out of order, which only a
+    /// corrupt file holds) adds no rows, so no walk runs backwards, and ends
+    /// that no run carries to the window's end fail it.
     ///
     /// # Panics
     /// Panics when the runs end before the window does.
-    fn runs_in(&self, start: usize, len: usize) -> impl Iterator<Item = (Range<usize>, u64)> + '_ {
-        let (ends, values) = (&*self.ends, &*self.values);
-        let (first, last) = (
-            (start + self.offset) as u64,
-            (start + self.offset + len) as u64,
-        );
-        let mut run = run_from(ends, 0, first);
+    fn each_run_in(&self, start: usize, len: usize, mut each: impl FnMut(Range<usize>, u64)) {
+        if len == 0 {
+            return;
+        }
+        let first = (start + self.offset) as u64;
+        let last = first + len as u64;
         let mut at = first;
-        std::iter::from_fn(move || {
-            (at < last).then(|| {
-                // Ends that stop short of the window's end (a corrupt file's)
-                // would leave `at` short of `last` past the last run.
-                assert!(
-                    run < ends.len(),
-                    "corrupt run ends: no run reaches the window's end"
-                );
-                let end = ends.value_at(run).clamp(at, last);
-                // Run positions below `last` fit the window's `usize`.
-                let window = (at - first) as usize..(end - first) as usize;
-                let item = (window, values.value_at(run));
-                at = end;
-                run += 1;
-                item
-            })
-        })
+        // Hands on the run that ends at `end` and returns the rows the window
+        // has left past it. Run positions below `last` fit its `usize`.
+        let mut reach = move |end: u64, value: u64| {
+            let end = end.clamp(at, last);
+            each((at - first) as usize..(end - first) as usize, value);
+            at = end;
+            (last - at) as usize
+        };
+        let run = run_from(&self.ends, 0, first);
+        let mut left = len;
+        for run in run..run + WALKED_RUNS {
+            self.assert_run(run);
+            left = reach(self.ends.value_at(run), self.values.value_at(run));
+            if left == 0 {
+                return;
+            }
+        }
+        self.each_run_from(run + WALKED_RUNS, last, left, reach);
+    }
+
+    /// The rest of a walk ([`Self::each_run_in`]) from run `run` on, for a
+    /// window that ends at position `last` and has `left` rows left: blocks of
+    /// runs ([`Self::read_block`]) that double from [`FIRST_BLOCK`] runs to
+    /// [`LARGEST_BLOCK`], so that a window of few runs reads few ends past its
+    /// own. Out of line, so a window of few runs stays small enough to inline
+    /// into its callers.
+    #[inline(never)]
+    fn each_run_from(
+        &self,
+        run: usize,
+        last: u64,
+        left: usize,
+        mut reach: impl FnMut(u64, u64) -> usize,
+    ) {
+        // Buffers of its own for the first block: clearing the larger ones
+        // costs as much as reading a few runs.
+        let (mut ends, mut values) = ([0; FIRST_BLOCK], [0; FIRST_BLOCK]);
+        let (mut run, mut left) =
+            self.read_block(run, last, left, &mut ends, &mut values, &mut reach);
+        if left == 0 {
+            return;
+        }
+        let (mut ends, mut values) = ([0; LARGEST_BLOCK], [0; LARGEST_BLOCK]);
+        let mut size = 2 * FIRST_BLOCK;
+        while left > 0 {
+            let (ends, values) = (&mut ends[..size], &mut values[..size]);
+            (run, left) = self.read_block(run, last, left, ends, values, &mut reach);
+            size = (2 * size).min(LARGEST_BLOCK);
+        }
+    }
+
+    /// Reads one block of a walk ([`Self::each_run_from`]): the ends of as many
+    /// runs from `run` on as the buffers hold, but no more than the window has
+    /// rows left, as a run holds a row at least, then the values of those that
+    /// the window reaches. Hands these to `reach`, which returns the rows left
+    /// past a run, and returns the run after them and the rows left. Always
+    /// inlined: left to the compiler, a window of many runs costs up to 9%
+    /// more.
+    #[inline(always)]
+    fn read_block(
+        &self,
+        run: usize,
+        last: u64,
+        mut left: usize,
+        ends: &mut [u64],
+        values: &mut [u64],
+        reach: &mut impl FnMut(u64, u64) -> usize,
+    ) -> (usize, usize) {
+        self.assert_run(run);
+        let size = ends.len().min(left).min(self.ends.len() - run);
+        let ends = &mut ends[..size];
+        self.ends.read_into(run, ends);
+        // Up to the first run to end where the window does or past it.
+        let runs = (ends.partition_point(|&end| end < last) + 1).min(size);
+        let values = &mut values[..runs];
+        self.values.read_into(run, values);
+        for (&end, &value) in ends.iter().zip(&*values) {
+            left = reach(end, value);
+        }
+        (run + runs, left)
+    }
+
+    /// Requires that the node holds run `run`, which a walk needs to go on:
+    /// ends that stop short of the window's end (a corrupt file's) would
+    /// leave it no run to read.
+    fn assert_run(&self, run: usize) {
+        assert!(
+            run < self.ends.len(),
+            "corrupt run ends: no run reaches the window's end"
+        );
     }
 
     /// The runs overlapping the window `[offset, offset + len)`, as
