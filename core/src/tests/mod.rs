@@ -639,14 +639,23 @@ fn reached(rec: &Recorder) -> Vec<(usize, usize)> {
     })
 }
 
-/// The directory the last out-of-core build `rec` saw spill its runs under.
-fn last_spill_dir(rec: &Recorder) -> std::path::PathBuf {
+/// The directories the out-of-core builds `rec` saw spilled their runs under.
+fn spill_dirs(rec: &Recorder) -> Vec<std::path::PathBuf> {
     rec.picked(|e| match e {
         Event::Spilled(dir) => Some(dir.clone()),
         _ => None,
     })
-    .pop()
-    .expect("the build made a run directory")
+}
+
+/// The directory the last out-of-core build `rec` saw spill its runs under.
+fn last_spill_dir(rec: &Recorder) -> std::path::PathBuf {
+    (spill_dirs(rec).pop()).expect("the build made a run directory")
+}
+
+/// While alive, every out-of-core build on this thread spills, however few
+/// its quads: each of them closes a batch of terms.
+fn every_build_spills() -> crate::store::test_hooks::ForcedTermShare {
+    crate::store::test_hooks::ForcedTermShare::set(1)
 }
 
 /// The quad-row column names `layout` builds — what a schema assertion

@@ -495,42 +495,94 @@ async fn test_spilled_string_layouts_decode_terms_verbatim() {
 }
 
 /// A run spills only past its capacity: exactly that many quads stay one
-/// in-memory run and write nothing, one more writes two quad runs; both
-/// builds emit every quad.
+/// in-memory run and leave the disk alone, without even a run directory,
+/// whatever the indexes; one more writes two quad runs. Both builds emit
+/// every quad.
 #[tokio::test]
 async fn test_run_capacity_boundary_spills_only_past_it() {
     for layout in LAYOUTS {
-        for (n, files) in [(4usize, 0usize), (5, 2)] {
+        for (n, indexes, files) in [
+            (4usize, vec![], None),
+            (4, ALL_INDEX_TYPES.to_vec(), None),
+            (5, vec![], Some(2)),
+        ] {
+            let who = format!("{layout:?} / {indexes:?}, {n} quads");
             let quads = modular_quads(n, 3, 4);
             let rec = Recorder::start();
             let built = sorted_stream::build_chunk_stream(
                 Box::new(quad_stream(quads)),
                 layout,
-                vec![],
+                indexes,
                 BuildSizes::uniform(4),
                 None,
             )
             .await
             .unwrap();
-            let dir = last_spill_dir(&rec);
-            let mut names: Vec<String> = std::fs::read_dir(&dir)
-                .unwrap()
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            assert_eq!(names.len(), files, "{layout:?}, {n} quads: {names:?}");
-            assert!(
-                names.iter().all(|name| name.starts_with("quads_run_")),
-                "{layout:?}, {n} quads: {names:?}"
-            );
+            let runs = spill_dirs(&rec).pop().map(|dir| {
+                let names: Vec<String> = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                assert!(
+                    names.iter().all(|name| name.starts_with("quads_run_")),
+                    "{who}: {names:?}"
+                );
+                names.len()
+            });
+            assert_eq!(runs, files, "{who}");
             let chunks: Vec<_> = built.chunks.try_collect().await.unwrap();
-            assert_eq!(
-                chunks.iter().map(|c| c.len()).sum::<usize>(),
-                n,
-                "{layout:?}"
-            );
+            assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), n, "{who}");
         }
     }
+}
+
+/// A build needs a place to spill only once it spills: where no directory can
+/// be made, one that fits a run builds all the same, and one that does not
+/// fails, its error naming the place and the `VORTEX_RDF_SPILL_DIR` way out
+/// and keeping the I/O error's kind.
+#[tokio::test]
+async fn test_a_build_needs_a_place_to_spill_only_to_spill() {
+    // `VORTEX_RDF_SPILL_DIR` outranks the place by design: only assert where
+    // it is absent.
+    if std::env::var_os("VORTEX_RDF_SPILL_DIR").is_some() {
+        eprintln!("skipped: VORTEX_RDF_SPILL_DIR is set");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // No directory goes under a file, whatever the user running the test may do.
+    let place = dir.path().join("file");
+    std::fs::write(&place, b"").unwrap();
+    let build = |n| {
+        sorted_stream::build_chunk_stream(
+            Box::new(quad_stream(modular_quads(n, 3, 4))),
+            LayoutStrategy::Dictionary,
+            ALL_INDEX_TYPES.to_vec(),
+            BuildSizes::uniform(4),
+            Some((std::ffi::OsStr::new("out.vortex"), &place)),
+        )
+    };
+
+    let fits = build(4).await.unwrap();
+    let chunks: Vec<_> = fits.chunks.try_collect().await.unwrap();
+    assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), 4);
+
+    let error = build(5).await.err().expect("nowhere to spill");
+    assert!(
+        matches!(&error, VortexRdfError::Io(e) if e.kind() == std::io::ErrorKind::NotADirectory),
+        "{error}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains(&format!(
+            "spill run directory creation failed in {}: ",
+            place.display()
+        )),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("; set VORTEX_RDF_SPILL_DIR to a writable directory"),
+        "{message}"
+    );
 }
 
 /// An input that fails after runs were spilled fails the build with its

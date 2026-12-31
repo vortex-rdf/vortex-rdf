@@ -242,14 +242,22 @@ impl TermInterner {
             + keyed
     }
 
-    /// Forget every term, keeping the id vector's, the key vector's and the
-    /// table's allocations for the next batch, whose ids start again from 0.
+    /// Forget every term, keeping allocations the size of what was held for
+    /// the next batch, whose ids start again from 0. No larger ones: the
+    /// growth that takes a batch past its share leaves allocations that can
+    /// cost the share by themselves, and every quad after it would close a
+    /// batch.
     pub(crate) fn clear(&mut self) {
+        let held = self.terms.len();
         self.terms.clear();
+        self.terms.shrink_to(held);
         if let Some(keys) = &mut self.keys {
             keys.clear();
+            keys.shrink_to(held);
         }
         self.index.clear();
+        self.index
+            .shrink_to(held, |_| unreachable!("a cleared table rehashes no id"));
         self.blocks = 0;
     }
 
@@ -504,10 +512,11 @@ mod tests {
     }
 
     /// A cleared interner holds no term and hands out ids from 0 again, but
-    /// keeps its vector's and table's allocations, which its cost goes on
-    /// counting: refilled with the same terms, it costs what it did.
+    /// keeps allocations the size of what it held, which its cost goes on
+    /// counting: refilled with the same terms it grows none of them, and
+    /// costs no more than it did.
     #[test]
-    fn a_cleared_interner_numbers_from_zero_and_keeps_its_capacity() {
+    fn a_cleared_interner_numbers_from_zero_and_keeps_room_for_its_terms() {
         let words: Vec<String> = (0..100).map(|i| format!("<http://e.org/{i}>")).collect();
         let mut terms = TermInterner::new(TermOrder::Bytes);
         for word in &words {
@@ -521,10 +530,13 @@ mod tests {
             terms.cost() > TermInterner::new(TermOrder::Bytes).cost(),
             "the allocations are kept"
         );
+        let (slots, table) = (terms.terms.capacity(), terms.index.allocation_size());
         for (id, word) in words.iter().enumerate() {
             assert_eq!(terms.intern(word.clone()), id as u32, "{word}");
         }
-        assert_eq!(terms.cost(), full, "refilled within its allocations");
+        assert_eq!(terms.terms.capacity(), slots, "refilled within its vector");
+        assert_eq!(terms.index.allocation_size(), table, "and its table");
+        assert!(terms.cost() <= full, "{} past {full}", terms.cost());
     }
 
     /// `sorted_ids` lists every id once, in its term's byte order, and

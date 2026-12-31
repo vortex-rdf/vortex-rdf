@@ -9,17 +9,15 @@ Run `scripts/refresh.sh --only java,render` to rebuild it.
 scripts/refresh.sh --only java              # build what the suite needs, then the full run
 python3 java/bench/run.py                   # the full run, once the builds below are done
 BENCH_DIM=16 python3 java/bench/run.py      # quick pilot
-mvn -f java/bench/pom.xml test -Dvortexrdf.library=$PWD/target/release/libvortex_rdf_jni.so \
-    -Dvortexrdf.cli=$PWD/target/release/vortex-rdf-cli   # every adapter against the committed fixture
+mvn -f java/bench/pom.xml test -Dvortexrdf.library=$PWD/target/release/libvortex_rdf_jni.so   # every adapter against the committed fixture
 ```
 
 Requirements:
 - JDK 25 or newer, with `javac`. RDF4J 6 needs it, and the same JDK runs every worker.
 - Linux with glibc: the Store figure reads glibc's allocator statistics.
 - Maven.
-- `scripts/refresh.sh` checks both before its first stage. A run of `run.py` alone needs three builds first:
-  - `cargo build --release -p vortex-rdf-java`;
-  - `cargo build --release -p vortex-rdf-cli`, a separate invocation, so the CLI's allocator feature stays out of the JNI library, whose native memory the Store figure reads through glibc;
+- `scripts/refresh.sh` checks both before its first stage. A run of `run.py` alone needs two builds first:
+  - `cargo build --release -p vortex-rdf-java`, without `-p vortex-rdf-cli` beside it, whose allocator feature would reach the JNI library: the Store figure reads the library's native memory through glibc;
   - `mvn -f java/bench/pom.xml package -DskipTests`.
 
 Harness design:
@@ -27,7 +25,7 @@ Harness design:
 - **Isolation.** Each adapter runs in its own JVM, on its library's own classpath (`target/<module>.jar` and `target/lib/`): the counterpart of the Python suite's one virtualenv per library.
 - **The worker.** `harness/.../Worker.java` holds the phases, including a JIT warm-up before any pattern is timed. It writes its result to a file, never to stdout, which some libraries log to.
 - **Memory and size.**
-  - Each query worker's peak memory comes from `wait4`, so the Vortex CLI that a build runs counts too. That peak still drives the dashboard's memory-pressure warning.
+  - Each query worker's peak memory comes from `wait4`, its build's included. That peak drives the dashboard's memory-pressure warning.
   - The memory runs measure the store alone, in `BENCH_MEMORY_RUNS` more JVMs per adapter (see [Memory runs](#memory-runs)). Store comes from `Footprint` right after the open and after the dispose, on a store of its own that no read has touched, on a thread of its own. The two peaks come from a 2 ms sampler during the reads, on a second open, above a baseline read before the first open. Each run first checks that both of `Footprint`'s counters see a block held.
   - Sizes on disk are allocated blocks.
 - **The fixture and the adapters.** Every adapter must pass `AdapterContract` on the committed 512-row fixture, which `run.py --fixture` regenerates. Each library's setup is in its module's adapter.

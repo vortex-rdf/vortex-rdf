@@ -12,8 +12,8 @@
 
   <!-- vortex-rdf's Java bindings, compiled from this tree's java/src/main/java
        rather than taken from a released jar, so the bench always measures the
-       working tree. The native library and the CLI they need are this tree's
-       release builds, passed in as -Dvortexrdf.library and -Dvortexrdf.cli. -->
+       working tree. The native library they need is this tree's release build,
+       passed in as -Dvortexrdf.library. -->
   <artifactId>vortex</artifactId>
 
   <dependencies>

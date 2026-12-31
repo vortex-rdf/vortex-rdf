@@ -559,6 +559,45 @@ class VortexRdfStore:
         file: stored terms are taken as UTF-8 and their offsets as written,
         unchecked, so open only bytes a trusted writer produced."""
         ...
+    @staticmethod
+    def from_rdf(
+        data: Union[str, bytes, bytearray],
+        format: str,
+        *,
+        layout: str = "dictionary",
+        indexes: Sequence[str] = ...,
+    ) -> "VortexRdfStore":
+        """Build a store in memory from an RDF document already there, with
+        no file in between: the store answers as ``VortexRdfStore(path,
+        in_memory=True)`` does over the file ``serialize_rdf`` writes of the
+        same document, but for the labels of blank nodes the document leaves
+        unnamed, which every parse draws anew.
+
+        `data` is the document, a ``str``, or its UTF-8 as ``bytes`` or a
+        ``bytearray``. `format`, `layout` and `indexes` take the names
+        ``serialize_rdf`` takes, but `format` is required: there is no file
+        extension to go by. Build only from documents you trust: a few
+        kilobytes of JSON-LD or RDF/XML made for it can end the process. An
+        IRI must be absolute, or relative to a base the document names itself:
+        any other is a parse error, but in JSON-LD, which leaves its statement
+        out.
+
+        The build runs with the GIL released, within the memory budget
+        ``serialize_rdf`` has. A document of up to a million quads or so
+        leaves the disk alone, unless its terms outgrow the budget; what does
+        not fit is sorted on disk, in the directory ``VORTEX_RDF_SPILL_DIR``
+        names or else the system's temporary one, and gone when the call
+        returns. The budget does not bound the finished store: under the
+        ``"default"`` and ``"typed-object"`` layouts it holds its terms
+        uncompressed, which reads faster and takes many times the memory of
+        the same store loaded from its file or its ``to_bytes()``.
+
+        An unknown format, layout or index name raises ``ValueError``, as do a
+        budget that is no size or below the build's least and a ``str`` with a
+        lone surrogate, which UTF-8 cannot spell; a document that does not
+        parse ``VortexRdfError``; a failed write of what is sorted on disk
+        ``OSError``."""
+        ...
     def to_bytes(self) -> bytes: ...
     def layout(self) -> str: ...
     def indexes(self) -> List[str]:
@@ -831,9 +870,17 @@ def serialize_rdf(
 
     The options after the two paths are keyword-only. `format` is detected
     from the input file extension when omitted; `layout` defaults to
-    `"dictionary"`, the default shared by the JS bindings and the CLI. An
-    unknown format, layout or index name raises ``ValueError``, a failed read
-    or write ``OSError``, and an input that does not parse
-    ``VortexRdfError``.
+    `"dictionary"`, the default shared by the JS bindings and the CLI.
+
+    The build keeps its memory within a budget of 1 GiB, or of what the
+    environment variable ``VORTEX_RDF_BUILD_MEMORY`` sets (``512M``, say), and
+    sorts on disk what does not fit: beside the output, or in the directory
+    ``VORTEX_RDF_SPILL_DIR`` names. A JSON-LD document that is one object,
+    rather than an array of nodes, comes on top of the budget: the parser
+    holds all of it before it gives the first quad.
+
+    An unknown format, layout or index name raises ``ValueError``, as does a
+    budget that is no size or below the build's least; a failed read or write
+    raises ``OSError``, and an input that does not parse ``VortexRdfError``.
     """
     ...

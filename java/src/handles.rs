@@ -10,8 +10,8 @@ use crate::Failure;
 use crate::engine::Store;
 use crate::streams::{CodeStream, TermStream};
 
-/// The token a read races, cloned from the handle the Java side passes (`0` for none). A token cancelled already
-/// refuses the read before it starts ([`Token::check`]).
+/// The token a call races, cloned from the handle the Java side passes (`0` for none). A token cancelled already
+/// refuses the call before it starts ([`Token::check`]).
 pub(crate) fn token_of(h: jlong) -> Result<Option<Token>, Failure> {
     if h == 0 {
         return Ok(None);
