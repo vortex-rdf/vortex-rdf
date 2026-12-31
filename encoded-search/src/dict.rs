@@ -218,9 +218,9 @@ impl EqSink for CodeOf {
 
 /// Resolve dictionary codes stored in place in `out` through `values`:
 /// primitive values are read where they are, without the node's dispatch on
-/// every code, a frame of reference adds its reference to its child's
-/// values, and compressed values are decoded over the range of codes `out`
-/// holds ([`resolve_compressed_values`]).
+/// every code, a sequence's are computed from the codes, a frame of reference
+/// adds its reference to its child's values, and compressed values are decoded
+/// over the range of codes `out` holds ([`resolve_compressed_values`]).
 fn resolve_values(values: &Node<'_>, out: &mut [u64]) {
     match values {
         Node::Primitive(w) => {
@@ -229,6 +229,14 @@ fn resolve_values(values: &Node<'_>, out: &mut [u64]) {
             }
         }
         Node::Constant { value, .. } => out.fill(*value),
+        // The sum [`Node::read_into`] takes for each position.
+        Node::Sequence {
+            base, multiplier, ..
+        } => {
+            for o in out.iter_mut() {
+                *o = base.wrapping_add(o.wrapping_mul(*multiplier));
+            }
+        }
         Node::FoR { reference, child } => {
             resolve_values(child, out);
             for o in out.iter_mut() {

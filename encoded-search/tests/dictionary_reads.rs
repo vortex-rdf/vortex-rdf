@@ -3,7 +3,8 @@
 //! sorted index column's dictionary is: every shape of codes a read meets
 //! (a narrow range in any order, ascending codes over a wider range, with
 //! and without gaps, and out-of-order codes over a wide range) reads as the
-//! plain column does, and a read whose codes ascend allocates nothing.
+//! plain column does, and a read whose codes ascend, bit-packed or stored as
+//! runs, allocates nothing.
 
 mod common;
 
@@ -13,6 +14,7 @@ use std::cell::Cell;
 use common::{BITPACKING, assert_bulk_reads, compress_with, session};
 use vortex_array::arrays::{DictArray, PrimitiveArray};
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
+use vortex_btrblocks::schemes::integer;
 use vortex_rdf_encoded_search::{NodeKind, SortedProbe};
 
 /// The system allocator, counting the allocations each thread makes, so a
@@ -80,8 +82,8 @@ fn sorted_values(distinct: usize) -> Vec<u32> {
 }
 
 /// A dictionary column over `values`, bit-packed at the width their
-/// regular part needs (the outliers patched), with `codes` bit-packed.
-fn dictionary(values: &[u32], codes: &[u16]) -> ArrayRef {
+/// regular part needs (the outliers patched), with `codes` as they are.
+fn dictionary(values: &[u32], codes: ArrayRef) -> ArrayRef {
     let regular = values[values.len() - 4];
     let width = u8::try_from(u32::BITS - regular.leading_zeros()).expect("a bit width");
     let values = vortex_fastlanes::bitpack_compress::bitpack_encode(
@@ -92,7 +94,7 @@ fn dictionary(values: &[u32], codes: &[u16]) -> ArrayRef {
     )
     .expect("bit-packs")
     .into_array();
-    DictArray::try_new(compress_with(&[&BITPACKING], codes), values)
+    DictArray::try_new(codes, values)
         .expect("a dictionary")
         .into_array()
 }
@@ -133,11 +135,12 @@ fn scattered_codes(distinct: usize) -> Vec<u16> {
         .collect()
 }
 
-/// The probe of a dictionary column over `distinct` values and the plain
-/// column it encodes.
+/// A dictionary column over `distinct` values, its codes bit-packed, and the
+/// plain column it encodes.
 fn probe_of(distinct: usize, codes: &[u16]) -> (ArrayRef, Vec<u32>) {
     let values = sorted_values(distinct);
     let plain = codes.iter().map(|&c| values[usize::from(c)]).collect();
+    let codes = compress_with(&[&BITPACKING], codes);
     (dictionary(&values, codes), plain)
 }
 
@@ -203,5 +206,27 @@ fn ascending_dictionary_reads_allocate_nothing() {
             let want: Vec<u64> = positions.iter().map(|&i| u64::from(plain[i])).collect();
             assert_eq!(out, want, "{distinct} values, read_at of {width} rows");
         }
+    }
+}
+
+/// A window whose ascending codes are stored as runs allocates nothing either,
+/// however many runs it reaches.
+#[test]
+fn windows_of_ascending_codes_stored_as_runs_allocate_nothing() {
+    let (values, codes) = (sorted_values(3_000), ascending_codes(3_000));
+    let runs = compress_with(&[&integer::RunEndScheme, &BITPACKING], &codes);
+    let array = dictionary(&values, runs);
+    let probe = SortedProbe::resolve(&array).expect("a dictionary resolves");
+    let kinds = probe.node_kinds();
+    assert_eq!(kinds[..2], [NodeKind::Dict, NodeKind::RunEnd], "{kinds:?}");
+    for width in [16, 80, 300, 4_096, 9_000] {
+        let mut out = vec![0; width];
+        let made = allocations_during(|| probe.read_into(5_000, &mut out));
+        assert_eq!(made, 0, "read_into of {width} rows");
+        let want: Vec<u64> = codes[5_000..5_000 + width]
+            .iter()
+            .map(|&code| u64::from(values[usize::from(code)]))
+            .collect();
+        assert_eq!(out, want, "read_into of {width} rows");
     }
 }

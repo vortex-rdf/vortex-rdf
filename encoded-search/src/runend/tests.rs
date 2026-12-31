@@ -1,4 +1,5 @@
 use super::*;
+use crate::node::FL_CHUNK;
 use crate::words::Words;
 
 fn run_end<'a>(ends: Node<'a>, values: Node<'a>, offset: usize, len: usize) -> Node<'a> {
@@ -403,5 +404,212 @@ fn sparse_run_end_reads_find_each_rows_run() {
                 .collect();
             assert_eq!(out, want, "{shape}, base offset {base_offset}");
         }
+    }
+}
+
+/// `count` runs of 1 to 4 rows, one in 50 of 300 more, as their ends and
+/// values: a value every two runs, so that adjacent runs repeat one.
+fn mixed_runs(count: usize) -> (Vec<u32>, Vec<u64>) {
+    let mut end = 0;
+    let ends = (0..count as u32).map(|run| {
+        let long = if run % 50 == 49 { 300 } else { 0 };
+        end += 1 + (run.wrapping_mul(2_654_435_761) >> 16) % 4 + long;
+        end
+    });
+    (
+        ends.collect(),
+        (0..count as u64).map(|run| run / 2).collect(),
+    )
+}
+
+/// How many runs a window's walk has read as each of its steps ends: every
+/// run read one by one, then every block.
+fn steps() -> impl Iterator<Item = usize> {
+    let blocks = std::iter::successors(Some(FIRST_BLOCK), |size| {
+        Some((2 * size).min(LARGEST_BLOCK))
+    });
+    (1..=WALKED_RUNS).chain(blocks.scan(WALKED_RUNS, |runs, size| {
+        *runs += size;
+        Some(*runs)
+    }))
+}
+
+/// What a walk of the runs, one by one from the one that the node's search
+/// finds for the window's start, reads in the window's rows: the runs' own
+/// definition, for ends in any order.
+fn walked(ends: &[u32], values: &[u64], window: Range<usize>) -> Vec<u64> {
+    let first = run_from(&Node::Primitive(Words::U32(ends)), 0, window.start as u64);
+    let mut rows = Vec::new();
+    for (&end, &value) in ends[first..].iter().zip(&values[first..]) {
+        let end = (end as usize).clamp(window.start + rows.len(), window.end);
+        rows.resize(end - window.start, value);
+    }
+    assert_eq!(rows.len(), window.len(), "the runs fill the window");
+    rows
+}
+
+/// A window's reads and its equality search give each row its run's value,
+/// whether the window ends with a step of its walk, a run short of it or a run
+/// past it, and wherever its edges cut its first and last runs:
+/// over ends stored plain and bit-packed, at an offset, appended after what
+/// the buffer held.
+#[test]
+fn windows_of_any_run_count_read_each_runs_value() {
+    use crate::bitpacked::packed_16;
+    let (ends, values) = mixed_runs(4 * FL_CHUNK);
+    let rows = ends[ends.len() - 1] as usize;
+    let offset = 7;
+    let mut words = Vec::new();
+    let nodes = [
+        Node::Primitive(Words::U32(&ends)),
+        Node::BitPacked(packed_16(&ends, &mut words)),
+    ]
+    .map(|ends| {
+        run_end(
+            ends,
+            Node::Primitive(Words::U64(&values)),
+            offset,
+            rows - offset,
+        )
+    });
+    // The row, in the node's own positions, that run `run` starts at.
+    let row_of = |run: usize| ends[run - 1] as usize - offset;
+    let mut windows = vec![0..0, 0..1, 0..rows - offset];
+    for first in [10, FL_CHUNK - 5, FL_CHUNK + 950] {
+        for runs in steps()
+            .take(8)
+            .chain([FL_CHUNK, 2 * FL_CHUNK + 9])
+            .flat_map(|runs| [runs - 1, runs, runs + 1])
+        {
+            let (start, end) = (row_of(first), row_of(first + runs));
+            windows.extend([
+                start..end,
+                start + 1..end,
+                start..end + 1,
+                start - 1..end - 1,
+            ]);
+        }
+    }
+    for node in &nodes {
+        for window in windows.iter().filter(|window| window.start <= window.end) {
+            let (start, len) = (window.start, window.len());
+            let want = walked(&ends, &values, start + offset..start + offset + len);
+            let mut read = vec![0; len];
+            node.read_into(start, &mut read);
+            assert_eq!(read, want, "read_into {window:?}");
+            let mut appended = vec![u64::MAX; 3];
+            node.extend_into(start, len, &mut appended);
+            assert_eq!(appended[..3], [u64::MAX; 3], "extend_into {window:?}");
+            assert_eq!(appended[3..], want, "extend_into {window:?}");
+            let needle = want.get(len / 2).copied().unwrap_or(0);
+            let mut hits = crate::search::Count(0);
+            node.eq_into(start, len, needle, 0, &mut hits);
+            let matching = want.iter().filter(|&&value| value == needle).count();
+            assert_eq!(hits.0, matching, "eq_into {window:?}");
+        }
+    }
+}
+
+/// After the search for its first run, a window reads its runs' ends, those
+/// that its last block holds past them, but no more of these than it has rows
+/// left, and the values of its own runs alone.
+#[test]
+fn a_window_reads_its_runs_and_the_ends_of_their_last_block() {
+    use crate::bitpacked::{packed_16, unpacked_by};
+    let runs_held = 1_000;
+    // Runs of one row, which the rows left bound, and of as many rows as the
+    // largest block holds runs, which they do not.
+    for rows in [1, LARGEST_BLOCK] {
+        let ends: Vec<u32> = (1..=runs_held).map(|run| (run * rows) as u32).collect();
+        let values: Vec<u32> = (0..runs_held as u32).collect();
+        let (mut end_words, mut value_words) = (Vec::new(), Vec::new());
+        let node = |ends, values| RunEndNode::new(ends, values, 0, runs_held * rows);
+        let packed_ends = node(
+            Node::BitPacked(packed_16(&ends, &mut end_words)),
+            Node::Primitive(Words::U32(&values)),
+        );
+        let packed_values = node(
+            Node::Primitive(Words::U32(&ends)),
+            Node::BitPacked(packed_16(&values, &mut value_words)),
+        );
+        let first = 5;
+        let read_by = |node: &RunEndNode<'_>, runs: usize| {
+            let (start, len) = (first * rows, runs * rows);
+            let search = unpacked_by(|| {
+                run_from(&node.ends, 0, start as u64);
+            });
+            let mut hits = crate::search::Count(0);
+            unpacked_by(|| node.eq_into(start, len, 0, 0, &mut hits)) - search
+        };
+        for runs in 1..=5 * LARGEST_BLOCK {
+            let step = steps().find(|&step| step >= runs).expect("a step");
+            let ends_read = if rows == 1 { runs } else { step };
+            assert_eq!(
+                (read_by(&packed_ends, runs), read_by(&packed_values, runs)),
+                (ends_read, runs),
+                "ends and values read by a window of {runs} runs of {rows} rows"
+            );
+        }
+    }
+}
+
+/// Ends out of order, which only a corrupt file holds, read in blocks as they
+/// do one by one: a run whose end does not pass the walk's position adds no
+/// rows, and the first to reach the window's end is its last. Every order of
+/// five ends, one to four rows on, after the runs of each step in order or
+/// after one run fewer.
+#[test]
+fn blocks_of_runs_out_of_order_read_as_a_walk_does() {
+    for ordered in steps().take(6).flat_map(|runs| [runs - 1, runs]) {
+        for order in 0..4_u32.pow(5) {
+            let disordered = (0..5).map(|run| 1 + order / 4_u32.pow(run) % 4);
+            let ends: Vec<u32> = (1..=ordered as u32)
+                .chain(disordered.map(|rows| ordered as u32 + rows))
+                .collect();
+            let values: Vec<u64> = (0..ends.len() as u64).collect();
+            let node = run_end(
+                Node::Primitive(Words::U32(&ends)),
+                Node::Primitive(Words::U64(&values)),
+                0,
+                ordered + 4,
+            );
+            // The windows from the first row to each end that a run reaches.
+            let reach = ends.iter().max().copied().unwrap_or(0) as usize;
+            for end in ordered + 1..=reach {
+                let want = walked(&ends, &values, 0..end);
+                let mut read = vec![u64::MAX; end];
+                node.read_into(0, &mut read);
+                assert_eq!(read, want, "read_into 0..{end} of ends {ends:?}");
+                let mut appended = Vec::new();
+                node.extend_into(0, end, &mut appended);
+                assert_eq!(appended, want, "extend_into 0..{end} of ends {ends:?}");
+            }
+        }
+    }
+}
+
+/// Run ends that stop short of the window fail the walk, whether they stop
+/// within a step of it or as one ends.
+#[test]
+fn runs_short_of_the_window_panic() {
+    for count in steps().take(7).flat_map(|runs| [runs, runs + 1]) {
+        let (ends, values) = mixed_runs(count);
+        let rows = ends[ends.len() - 1] as usize;
+        let node = run_end(
+            Node::Primitive(Words::U32(&ends)),
+            Node::Primitive(Words::U64(&values)),
+            0,
+            rows + 1,
+        );
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            node.read_into(0, &mut vec![0; rows + 1]);
+        }));
+        let panic = read.expect_err("no run reaches the last row");
+        let message = panic.downcast_ref::<&str>().copied();
+        assert_eq!(
+            message,
+            Some("corrupt run ends: no run reaches the window's end"),
+            "{count} runs"
+        );
     }
 }
