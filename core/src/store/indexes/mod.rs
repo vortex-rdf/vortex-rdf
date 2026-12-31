@@ -522,9 +522,7 @@ pub(crate) enum ResolvedRowIds {
 /// so no plan serves it: a run whose ids do not ascend then leaves its bound
 /// graph to the residual, as [`resolve::resolve_in_memory`] says.
 ///
-/// `#[inline]`: built in its caller's codegen unit, it hands its resolution
-/// back in place. Called out of line from another unit, a match pays about
-/// 75 instructions more, the call and the copy of the resolution it returns.
+/// Inline so the caller can build the resolution in place.
 #[inline]
 pub(crate) fn resolve_indexes_in_memory(
     indexes: &[IndexType],

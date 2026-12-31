@@ -131,7 +131,9 @@ impl Keep {
         }
     }
 
-    /// Whether `code` is admitted.
+    /// Whether `code` is admitted. A set is binary searched as it is, so
+    /// build it with [`Keep::set`]: unlike a store query, this lookup does
+    /// not sort codes given out of order.
     pub fn admits(&self, code: TermCode) -> bool {
         match self {
             Keep::Set(codes) => codes.as_slice().binary_search(&code).is_ok(),

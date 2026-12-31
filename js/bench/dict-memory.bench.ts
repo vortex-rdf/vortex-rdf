@@ -9,7 +9,7 @@
 //
 // ── Regression check (the default) ───────────────────────────────────────────
 //
-//   npm run bench:dict-memory        # one config, one process, ~1 min
+//   npm run bench:dict-memory        # one config, one process
 //
 // Runs the single config every committed figure was measured at and prints the
 // result against REFERENCE below. Use this after touching anything on the
@@ -77,14 +77,8 @@ const SLUGS = (process.env.DICT_MEM_SLUGS ?? 'vortex_dict').split(',');
  *  for a credible fit. */
 const RATIOS = (process.env.DICT_MEM_RATIOS ?? '1.0').split(',').map(Number);
 
-/** Reference figures for the default config above.
- *
- *  Memory is reproducible for a given wasm build and dataset, so drift here is
- *  a real regression. Timings are not compared: they track the host.
- *
- *  retainedPerStoreMb is a 4-point slope fit and carries ±2-3 MB of
- *  fragmentation noise between runs with identical store content; the
- *  high-water figures are the stable ones. */
+/** Reference memory for the default configuration. Fragmentation can affect
+ *  the fitted per-store estimate. Timings depend on the host and are not compared. */
 const REFERENCE = { retainedPerStoreMb: 15.0, firstStoreMb: 51, lastStoreMb: 97, stores: 4 };
 
 /** Retained MB per store: the slope of linear memory against live store count. */

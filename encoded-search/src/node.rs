@@ -305,8 +305,7 @@ impl Node<'_> {
             Node::Sequence {
                 base, multiplier, ..
             } => {
-                // A running sum, not a product a value: about half the
-                // instructions.
+                // Compute the starting value once, then advance by addition.
                 let mut value = base.wrapping_add((start as u64).wrapping_mul(*multiplier));
                 out.extend((0..len).map(|_| {
                     let at = value;
@@ -346,8 +345,7 @@ impl Node<'_> {
     /// dictionaries over codes that append so. A batched run-end read walks
     /// more of its ends where they append so
     /// ([`RunEndNode::read_indices_into`]). Chunks answer no without asking
-    /// each chunk: no store writes chunked ends, and asking each made this
-    /// check a call of its own, which made that read about 10% slower.
+    /// each chunk, keeping this check independent of the chunk count.
     pub(crate) fn extends_unzeroed(&self) -> bool {
         match self {
             Node::Primitive(_)

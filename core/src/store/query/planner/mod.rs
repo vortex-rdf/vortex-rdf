@@ -274,8 +274,7 @@ impl Question {
 
 /// Answers `question` by its rule, and records for tests what it asked and
 /// picked. Always inlined: each caller asks one kind of question, so its
-/// copy folds to that question's rule, as a direct call to the rule would;
-/// called out of line, the match cost a listed probe about 230 instructions.
+/// copy folds to that question's rule.
 #[inline(always)]
 pub(crate) fn decide(question: Question) -> Pick {
     let lookup = match question {
