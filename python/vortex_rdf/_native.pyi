@@ -26,7 +26,12 @@ _CodeRange = Union[range, Tuple[int, int]]
 # a code range, or a list of code ranges, in any order, which may overlap. A
 # 2-tuple is always a range, never a set: pass ``list(codes)``, not
 # ``tuple(codes)``, for a set. An empty list keeps nothing.
-_KeepSpec = Dict[Union[str, int], Union[_U64s, _CodeRange, List[_CodeRange]]]
+# The lists are spelled one per kind of range because ``List`` is invariant:
+# `TermDict.filter_ranges` answers a ``List[Tuple[int, int]]``.
+_KeepSpec = Dict[
+    Union[str, int],
+    Union[_U64s, _CodeRange, List[Tuple[int, int]], List[range], List[_CodeRange]],
+]
 # A bound pattern position: a term's N-Triples string, or an int, the code
 # of a term in the store's dictionary (as `TermDict.encode` gives it; for a
 # term the dictionary lacks, `VortexRdfStore.ABSENT`, which matches nothing).
