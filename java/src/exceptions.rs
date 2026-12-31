@@ -21,10 +21,10 @@ use crate::Failure;
 
 /// Raises a failure or a panic as a Java exception typed by its cause and returns the default value: the caller's
 /// argument (an `InvalidInput`, a malformed term among them) as an `IllegalArgumentException`; a file that cannot
-/// be opened or read (`Io`) as an `UncheckedIOException` whose cause is an `IOException` of the same message; a read
-/// its cancel token stopped ([`VortexRdfError::Cancelled`]) as a `java.util.concurrent.CancellationException`; the
-/// JVM out of memory as an `OutOfMemoryError`; anything else, any other failure of a JNI call among them, as an
-/// `org.vortexrdf.VortexException`.
+/// be opened, read or written (`Io`) as an `UncheckedIOException` whose cause is an `IOException` of the same
+/// message; a call its cancel token stopped ([`VortexRdfError::Cancelled`]) as a
+/// `java.util.concurrent.CancellationException`; the JVM out of memory as an `OutOfMemoryError`; anything else, any
+/// other failure of a JNI call among them, as an `org.vortexrdf.VortexException`.
 ///
 /// Most calls of the `jni` crate catch what the JVM throws, clear it and return an error of their own, a failed
 /// allocation as [`JniError::NoMemory`]. An exception still pending when the call returns is left as it is, whatever

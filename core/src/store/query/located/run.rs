@@ -487,9 +487,7 @@ impl LocatedRun {
 
     /// The `(s, p, o, g)` code columns of a block's `rows`, each read as
     /// [`column`](Self::column) reads a chunk's but ids past the point-read
-    /// cap, taken at once ([`Column::take`]), written out here: a probe of a
-    /// few rows reads all four, and a call for each cost it 2% more
-    /// instructions.
+    /// cap, taken at once ([`Column::take`]).
     pub(super) async fn columns(&self, rows: &Rows) -> Result<[Buffer<TermCode>; 4]> {
         let mut out: [Buffer<TermCode>; 4] = Default::default();
         for (slot, column) in out.iter_mut().enumerate() {

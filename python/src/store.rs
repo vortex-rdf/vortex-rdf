@@ -16,6 +16,7 @@ use crate::iterators::{
 };
 use crate::kernels::U64Column;
 use crate::probes::{Position, narrowed_probe, parse_probes};
+use crate::serialize::{self, Document};
 use crate::{CancelToken, detached, py_err, raced};
 
 /// A batch call's `lookahead`, or [`default_lookahead`] for `None`; zero
@@ -62,8 +63,9 @@ fn check_batch_rows(batch_rows: usize) -> PyResult<()> {
     Ok(())
 }
 
-/// A read-only Vortex-RDF store opened from a `.vortex` file or from
-/// native-container bytes. A file is memory-mapped: only the footer (and,
+/// A read-only Vortex-RDF store, opened from a `.vortex` file or from
+/// native-container bytes, or built in memory from an RDF document
+/// (`from_rdf`). A file is memory-mapped: only the footer (and,
 /// under the Dictionary layout, the dictionary's window bounds) is read up
 /// front, and each query reads the mapped pages it touches. Replace a store's
 /// file by renaming a new one over it, never by truncating or rewriting it in
@@ -73,20 +75,27 @@ fn check_batch_rows(batch_rows: usize) -> PyResult<()> {
 /// mapping lives as long as the store or any of those. One instance is meant to
 /// be kept and queried repeatedly.
 ///
-/// The Python bindings are read-only: stores are built with `serialize_rdf`
-/// (file to file), then opened and queried. There is no in-memory build, RDF
-/// export or membership test.
+/// An open store is read-only: to change a dataset, build its store anew.
+/// There is no RDF export or membership test.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct VortexRdfStore {
     /// Handed to each read by pointer: a read's future owns what it reads
     /// (it runs as a task of its own when it races a token), and the store's
     /// own clone copies its view, a cost every call would pay.
     store: Arc<CoreStore>,
-    /// `None` for stores opened from bytes.
+    /// `None` for a store that has no file: opened from bytes, or built.
     path: Option<PathBuf>,
 }
 
 impl VortexRdfStore {
+    /// `store`, which has no file.
+    fn in_memory(store: CoreStore) -> Self {
+        Self {
+            store: Arc::new(store),
+            path: None,
+        }
+    }
+
     /// `probe`'s rows, read whole and spelled GIL-released: every position,
     /// in subject-predicate-object-graph order. Backs both
     /// [`Self::get_quads`] and [`Self::match_columns`], so the two read a
@@ -166,10 +175,43 @@ impl VortexRdfStore {
     #[staticmethod]
     fn from_bytes(py: Python<'_>, data: Vec<u8>) -> PyResult<Self> {
         let store = detached(py, || CoreStore::from_bytes_owned(data))?;
-        Ok(Self {
-            store: Arc::new(store),
-            path: None,
-        })
+        Ok(Self::in_memory(store))
+    }
+
+    /// Build a store in memory from an RDF document already there, with no
+    /// file in between: the store answers as `VortexRdfStore(path,
+    /// in_memory=True)` does over the file `serialize_rdf` writes of the same
+    /// document, but for the labels of blank nodes the document leaves
+    /// unnamed, which every parse draws anew.
+    ///
+    /// `data` is the document, a `str`, or its UTF-8 as `bytes` or a
+    /// `bytearray`. `format`, an RDF format name, is required: there is no
+    /// file extension to go by. `layout` and `indexes` are keyword-only and
+    /// take `serialize_rdf`'s names and defaults. Build only from documents
+    /// you trust: a few kilobytes of JSON-LD or RDF/XML made for it can end
+    /// the process. An IRI must be absolute, or relative to a base the
+    /// document names itself: any other is a parse error, but in JSON-LD,
+    /// which leaves its statement out.
+    ///
+    /// The build runs with the GIL released, within `serialize_rdf`'s memory
+    /// budget. A document of up to a million quads or so leaves the disk
+    /// alone, unless its terms outgrow the budget; what does not fit is
+    /// sorted on disk, in the directory `VORTEX_RDF_SPILL_DIR` names or else
+    /// the system's temporary one, and gone when the call returns. The budget
+    /// does not bound the finished store: under the "default" and
+    /// "typed-object" layouts it holds its terms uncompressed, which reads
+    /// faster and takes many times the memory of the same store loaded from
+    /// its file or its `to_bytes()`.
+    #[staticmethod]
+    #[pyo3(signature = (data, format, *, layout="dictionary", indexes=Vec::new()))]
+    fn from_rdf(
+        py: Python<'_>,
+        data: Document,
+        format: &str,
+        layout: &str,
+        indexes: Vec<String>,
+    ) -> PyResult<Self> {
+        serialize::from_rdf(py, data, format, layout, &indexes).map(Self::in_memory)
     }
 
     /// Serialize the store to native-container bytes: the exchange format
@@ -181,7 +223,7 @@ impl VortexRdfStore {
         Ok(PyBytes::new(py, &bytes))
     }
 
-    /// Column layout detected from the file: "default", "typed-object" or
+    /// The store's column layout: "default", "typed-object" or
     /// "dictionary" — core's canonical strategy names.
     fn layout(&self) -> String {
         self.store.layout().to_string()

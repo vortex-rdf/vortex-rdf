@@ -42,8 +42,7 @@ pub(crate) struct DeltaNode<'a> {
     /// (`< 1024`, a sliced array's leading rows).
     offset: usize,
     len: usize,
-    /// Decoded blocks, filled on first touch; an untouched slot costs one
-    /// pointer.
+    /// Decoded blocks, filled on first touch.
     blocks: Vec<OnceLock<Box<[u64; 1024]>>>,
 }
 
@@ -61,8 +60,8 @@ impl<'a> DeltaNode<'a> {
         if offset >= 1024 {
             return None;
         }
-        let blocks = (offset + len).div_ceil(1024);
-        if deltas.len() < blocks * 1024 || bases.len() < blocks * width.lanes() {
+        let blocks = offset.checked_add(len)?.div_ceil(1024);
+        if blocks > deltas.len() / 1024 || blocks > bases.len() / width.lanes() {
             return None;
         }
         Some(Self {
@@ -144,4 +143,20 @@ where
         *w = v.into();
     }
     wide
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declines_overflowing_physical_or_padded_lengths() {
+        let child = || Node::Constant {
+            value: 0,
+            len: usize::MAX,
+        };
+        for offset in [0, 1] {
+            assert!(DeltaNode::new(child(), child(), DeltaWidth::U8, offset, usize::MAX).is_none());
+        }
+    }
 }

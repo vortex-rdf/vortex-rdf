@@ -2,26 +2,14 @@
 
 use std::ops::Range;
 
-/// The fewest rows a run holds for a read of runs ([`RunReads`]) to take it
-/// whole, in one pass. A shorter run is read at its rows beside the short
-/// runs next to it, in one batched read that unpacks each chunk they share
-/// once, where a whole read costs a call a run. Measured over runs of 4 to
-/// 4,000 rows spread through a dictionary-coded column, on file and in
-/// memory: whole reads were slower at 4 and 8 rows a run, about as fast at
-/// 16 and 32, and 1.3 to 3 times as fast from 64.
+/// Minimum length for reading a run in one pass. [`RunReads`] batches
+/// shorter runs to share the cost of unpacking a chunk.
 pub const WHOLE_RUN_MIN_ROWS: usize = 64;
 
-/// Runs of rows planned for reading by their lengths, once for every column
-/// read at them ([`SortedProbe::read_runs`](crate::SortedProbe::read_runs),
-/// and a file column's `ColumnChunks::values_in` with the `layout`
-/// feature): each run of at least [`WHOLE_RUN_MIN_ROWS`] rows read whole, in
-/// one pass, and each stretch of shorter runs between them listed at its
-/// rows, for one batched read
-/// ([`SortedProbe::read_at`](crate::SortedProbe::read_at)) that unpacks a
-/// FastLanes chunk once for every run of the stretch inside it. Listing a
-/// stretch's rows costs about what one column's read at them does, so a read
-/// of several columns at the same runs plans them once. An empty run plans
-/// nothing; the runs need no order.
+/// A reusable plan for reading the same row ranges from several columns.
+/// [`SortedProbe::read_runs`](crate::SortedProbe::read_runs) and, with
+/// `layout`, `ColumnChunks::values_in` read long ranges directly and use
+/// a shared list of row indices for each group of short ranges.
 #[derive(Clone, Debug, Default)]
 pub struct RunReads {
     /// The reads, in the runs' order.
@@ -52,21 +40,28 @@ pub(crate) enum RunRead<'a> {
 }
 
 impl RunReads {
-    /// `runs` planned by their lengths. Reads `runs` twice: first to count
-    /// the rows of the short ones, so their list is sized once rather than
-    /// copied over each time it would double.
+    /// Preserves range order and overlaps, skipping empty ranges. The first
+    /// pass sizes the list of rows in short ranges.
+    ///
+    /// # Panics
+    /// Panics if the total number of rows exceeds `usize::MAX`.
     pub fn new<I>(runs: I) -> Self
     where
         I: IntoIterator<Item = Range<usize>>,
         I::IntoIter: Clone,
     {
         let runs = runs.into_iter();
-        let listed = runs
-            .clone()
-            .map(|run| run.len())
-            .filter(|&rows| rows < WHOLE_RUN_MIN_ROWS)
-            .sum();
+        let mut len = 0usize;
+        let mut listed = 0;
+        for run in runs.clone() {
+            let rows = run.len();
+            len = len.checked_add(rows).expect("too many rows in runs");
+            if rows < WHOLE_RUN_MIN_ROWS {
+                listed += rows;
+            }
+        }
         let mut plan = Self {
+            len,
             rows: Vec::with_capacity(listed),
             ..Self::default()
         };
@@ -74,7 +69,6 @@ impl RunReads {
             if run.is_empty() {
                 continue;
             }
-            plan.len += run.len();
             plan.end = plan.end.max(run.end);
             if run.len() >= WHOLE_RUN_MIN_ROWS {
                 plan.reads.push(Planned::Whole(run));

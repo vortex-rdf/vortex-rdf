@@ -17,7 +17,7 @@ use jni::sys::jlong;
 use jni::{Env, EnvUnowned};
 use vortex_rdf_core::{Keep, Probe, QuadColumn, Slot};
 
-use crate::convert::elements;
+use crate::convert::{elements, nullable};
 use crate::exceptions::{call, call_without_env};
 use crate::{Failure, code};
 
@@ -87,13 +87,11 @@ pub(crate) fn java_terms(
     if terms.is_null() {
         return Ok(Vec::new());
     }
-    let mut spellings = Vec::with_capacity(terms.len(env)?);
-    for i in 0..spellings.capacity() {
+    let len = terms.len(env)?;
+    let mut spellings = Vec::with_capacity(len);
+    for i in 0..len {
         let term = terms.get_element(env, i)?;
-        spellings.push(match term.is_null() {
-            true => None,
-            false => Some(term.try_to_string(env)?),
-        });
+        spellings.push(nullable(env, &term)?);
         env.delete_local_ref(term);
     }
     Ok(spellings)
@@ -126,7 +124,7 @@ pub(crate) fn probes(terms: &[Option<String>], specs: &[jlong]) -> Result<Vec<Pr
     let mut spec = specs.iter().copied();
     let count = unsigned(spec.next())?;
     // A count past what the specs can hold is malformed before anything is allocated for it.
-    if count > specs.len() / LEAST_SPEC || !(terms.is_empty() || terms.len() == 4 * count) {
+    if count > spec.len() / LEAST_SPEC || !(terms.is_empty() || terms.len() == 4 * count) {
         return Err(MALFORMED.into());
     }
     let mut probes = Vec::with_capacity(count);
@@ -161,15 +159,24 @@ fn pattern(terms: &[Option<String>], codes: [jlong; 4]) -> Result<Probe, Failure
 /// `probe` narrowed as `spec` says, read off it: its offset, its limit (negative for none) and its number of keeps,
 /// then each keep's position (0 to 3, `(s, p, o, g)`), kind ([`SET`], [`RANGE`] or [`RANGES`]), number of codes and
 /// codes.
-fn narrow(mut probe: Probe, spec: &mut impl Iterator<Item = jlong>) -> Result<Probe, Failure> {
+fn narrow(
+    mut probe: Probe,
+    spec: &mut impl ExactSizeIterator<Item = jlong>,
+) -> Result<Probe, Failure> {
     let (offset, limit) = (unsigned(spec.next())?, spec.next().ok_or(MALFORMED)?);
     for _ in 0..unsigned(spec.next())? {
         let column = *QuadColumn::ALL
             .get(unsigned(spec.next())?)
             .ok_or(MALFORMED)?;
         let kind = spec.next().ok_or(MALFORMED)?;
-        let codes = (0..unsigned(spec.next())?)
-            .map(|_| spec.next().and_then(code).ok_or(MALFORMED))
+        let len = unsigned(spec.next())?;
+        if len > spec.len() {
+            return Err(MALFORMED.into());
+        }
+        let codes = spec
+            .by_ref()
+            .take(len)
+            .map(|value| code(value).ok_or(MALFORMED))
             .collect::<Result<Vec<_>, _>>()?;
         let keep = match (kind, codes.as_slice()) {
             (SET, _) => Keep::set(codes),
@@ -306,6 +313,7 @@ mod tests {
             vec![0, NONE, 1, 0, RANGE, 3, 1, 2, 3],  // a range of three codes
             vec![0, NONE, 1, 0, RANGES, 3, 1, 2, 3], // ranges of three codes
             vec![0, NONE, 1, 0, SET, 1, -1],         // a negative code kept
+            vec![0, NONE, 1, 0, SET, jlong::MAX, 1], // truncated set
         ] {
             assert!(
                 malformed(probe(&[], [NONE; 4], Some(&narrowing))),

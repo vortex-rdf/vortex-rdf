@@ -1,6 +1,10 @@
 # Python benchmarks
 
-`run.py` measures the bindings against [pyoxigraph](https://pypi.org/project/pyoxigraph/), [pycottas](https://pypi.org/project/pycottas/) and [rdflib](https://pypi.org/project/rdflib/) on a file → store → query workload and writes `target/bench/python.json` at the repository root for [the dashboard's Python tab](https://vortex-rdf.github.io/vortex-rdf/#py); `test_codspeed.py` is the instrumented suite CodSpeed runs. `scripts/refresh.sh` runs every suite and renders the dashboard (`--only python,render` re-measures this one); it needs GNU coreutils (`sha256sum`, `sort -z`).
+`run.py` compares file loading and queries across Vortex-RDF, pyoxigraph,
+pycottas and rdflib. It writes `target/bench/python.json` for the
+[Python dashboard](https://vortex-rdf.github.io/vortex-rdf/#py).
+Run `scripts/refresh.sh --only python,render` with GNU coreutils to rebuild
+it. CodSpeed uses `test_codspeed.py`.
 
 ```bash
 python3 python/bench/run.py                 # full run, from the repository root
@@ -25,6 +29,16 @@ Each adapter's memory role runs in a fresh process of its own, `BENCH_MEMORY_RUN
 - **Store:** the live bytes right after the store is obtained minus those after its dispose, on a store no read has touched, so it leaves out the caches reads fill. The reads then run on a second store, obtained the same way;
 - **two peaks:** `RssAnon` and `RssFile`, the sample with the highest sum out of a 2 ms `/proc/self/status` sampler during the reads, minus a baseline taken before the first open. The reads run on the second store, so a peak can include memory the allocator kept from the first.
 
-The worker runs with `PYTHONMALLOC=malloc` (`run.py` sets it for this role only) and counts glibc's `mallinfo2` (`uordblks + hblkhd`), so Python's own objects are counted too: rdflib then carries glibc's per-allocation overhead rather than pymalloc's, and `keep_freed_heap` (the bindings' `mallopt` tuning, which raises glibc's trim threshold to 64 MiB on import) stays on. pycottas's Store adds what DuckDB's own count of the memory it tracks (`duckdb_memory()`) grew by over the open, because DuckDB allocates through its own allocator, which `mallinfo2` cannot see, and its caches belong to a connection that disposing the store does not free. Before opening anything, the run holds 8 MiB and checks the counter saw it; on a host without glibc's `mallinfo2` it exits non-zero, naming the counter on stderr, and the suite goes on with that adapter's runs empty.
+Only the memory worker runs with `PYTHONMALLOC=malloc`. It uses glibc's
+`mallinfo2` (`uordblks + hblkhd`) to count native and Python allocations,
+including glibc's overhead for rdflib objects. The bindings' glibc tuning
+stays enabled. For pycottas, the worker also counts the increase in
+`duckdb_memory()` during open. DuckDB uses a separate allocator and its
+connection can retain caches after the store closes.
+
+Before opening a store the worker checks that the counter sees an 8 MiB
+allocation. If the check fails or `mallinfo2` is unavailable, the worker
+reports the error on stderr and exits non-zero. The suite continues with
+the next adapter.
 
 The store has no `close()`, so the dispose drops the reference and collects. The Vortex read goes through `iter_quads`, a chunk at a time; pycottas's `search()` collects its whole result, so its read peak includes that list.

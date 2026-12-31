@@ -40,7 +40,8 @@ impl FromPyObject<'_, '_> for Position {
                         *obj
                     )));
                 }
-                Err(_) => {}
+                Err(e) if e.is_instance_of::<PyTypeError>(obj.py()) => {}
+                Err(e) => return Err(e),
             }
         }
         Err(PyTypeError::new_err(format!(

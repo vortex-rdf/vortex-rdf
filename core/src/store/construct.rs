@@ -59,12 +59,8 @@ impl VortexRdfStore {
     /// [`from_built`](Self::from_built). The store is resident;
     /// `io::quads_stream_to_vortex_file` streams a dataset to a file instead.
     ///
-    /// The quads must be canonical: build them with [`RawQuad::from_quad`],
-    /// the parser ([`parse_quads_from_reader`]) or [`RawQuad::canonical`]. The
-    /// builders intern and compare the spelling they are given, so a hand-built
-    /// `RawQuad` in another spelling of the same terms is a different quad.
-    ///
-    /// [`parse_quads_from_reader`]: crate::common::terms::parse_quads_from_reader
+    /// Terms are compared by their spelling, so the quads must be in canonical
+    /// form (see [`RawQuad`]).
     pub async fn from_quads(
         quads: impl Stream<Item = Result<RawQuad>> + Unpin + Send + 'static,
         layout: LayoutStrategy,

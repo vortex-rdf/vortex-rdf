@@ -5,7 +5,7 @@ import java.nio.ByteBuffer;
 
 /**
  * The native methods of {@code libvortex_rdf_jni}, one JNI function each; the public classes check their
- * arguments and hold the handle. A handle is the address of a native store and is never used after close. A read
+ * arguments and hold the handle. A handle is the address of a native store and is never used after close. A call
  * that takes a {@code token} races the {@link CancelToken} whose handle it is, or none for 0, and throws
  * {@link java.util.concurrent.CancellationException} once that is cancelled.
  * <p>
@@ -29,7 +29,21 @@ final class Native {
 
 	private static native void bindExceptions();
 
+	/**
+	 * Writes the RDF file {@code input} as the store file {@code output}, in the layout and with the secondary indexes of
+	 * these names. The input is of the format named, or of the one its extension names for null.
+	 */
+	static native void serializeRdf(String input, String output, String format, String layout, String[] indexes,
+			long token);
+
 	static native long open(String path, boolean inMemory);
+
+	/**
+	 * Builds a store in memory from the RDF document {@code data}, which is of the format named, in the layout and with
+	 * the secondary indexes of these names. The array is read as the build goes, not copied first. Returns the store's
+	 * handle, as {@link #open} does.
+	 */
+	static native long fromRdf(byte[] data, String format, String layout, String[] indexes, long token);
 
 	static native void close(long handle);
 

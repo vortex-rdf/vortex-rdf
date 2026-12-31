@@ -140,9 +140,8 @@ impl StatisticsSource {
 /// or at once when the run is longer than [`gap_rows`] and its zones may
 /// decide every check (each one positional), as whether it answers depends on
 /// what they decide. A shorter run answers whatever they decide, and only
-/// one of at least [`STATISTICS_ROWS`] asks them at all ([`arm`]), as a
-/// shorter one reads its few rows faster than they answer (a join's one-row
-/// probe: 1 against 45 µs). A run answers with no check,
+/// one of at least [`STATISTICS_ROWS`] asks them at all ([`arm`]).
+/// A run answers with no check,
 /// its checks decided by zones, or within [`gap_rows`]; a longer one, still
 /// checked row by row (a check by row id among its checks), declines
 /// (`None`), as without zones.
@@ -414,9 +413,6 @@ pub(super) fn gap_rows() -> u64 {
 /// there.
 pub(super) const GAP_ROWS: u64 = 1 << 23;
 
-/// The fewest rows of a gap run for it to ask its base's statistics before
-/// its rows (a zone's): a shorter run reads its rows faster than a file's
-/// footer and zone maps decide them, about 1 against 45 µs for a one-row
-/// probe. An in-memory base's cost no read, but answer by the same rule, so
-/// a run is read alike on either.
+/// Check statistics only for runs of at least one zone. Shorter runs
+/// read rows directly on both backends to avoid metadata lookups.
 pub(super) const STATISTICS_ROWS: u64 = ZONE_ROWS as u64;

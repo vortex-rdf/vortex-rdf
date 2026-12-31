@@ -69,11 +69,8 @@ impl BaseRead {
     }
 }
 
-/// The codes at `ids` of each of the four code primitives `prims`, in the
-/// order of `ids`: one gather per column. Called column by column rather
-/// than mapped over the columns, so that each gather stays a loop of its
-/// own: mapped, it can be inlined into the array map's iteration, at 9 %
-/// more instructions.
+/// Gather all four columns in `ids` order. Separate calls keep the loop
+/// over row ids independent for each column.
 pub(in crate::store) fn gather_codes(
     prims: &[PrimitiveArray; 4],
     ids: &[RowId],
@@ -93,10 +90,7 @@ pub(in crate::store) fn gather_column(prim: &PrimitiveArray, ids: &[RowId]) -> B
     gather(prim, ids)
 }
 
-/// The codes of `prim` at `ids`, in the order of `ids`. Always inlined,
-/// however the crate's codegen units fall: called out of line, as one build
-/// left it, each four-column gather ([`gather_codes`]) costs 69 more
-/// instructions, 1.2 % of a served in-memory read of small chunks.
+/// Gather one column in `ids` order.
 #[inline(always)]
 fn gather(prim: &PrimitiveArray, ids: &[RowId]) -> Buffer<TermCode> {
     let slice = prim.as_slice::<TermCode>();

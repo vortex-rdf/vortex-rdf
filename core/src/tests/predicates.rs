@@ -107,10 +107,8 @@ fn num_lt_integer_five() {
     check(&typed("true", "boolean"), "num_gt", "5", Definite(false));
 }
 
-/// The examples of issue #141, where SPARQL 1.1 parts from the rdflib rules
-/// this layer used to copy. An `xsd:float` is a single-precision value:
-/// 2^24 + 1 rounds to 2^24, and the float nearest 0.1 (0.100000001490116…)
-/// is no double's 0.1. And a literal without a number orders against none.
+/// An `xsd:float` has single precision: 2^24 + 1 rounds to 2^24, and 0.1
+/// differs from the nearest double. Non-numeric literals fail numeric filters.
 #[test]
 fn xsd_float_is_single_precision_and_non_numbers_do_not_order() {
     let five = typed("5", "integer");
@@ -363,8 +361,7 @@ fn operands_are_promoted_as_xpath_does() {
 /// `8.53362226486206`, either sign, and on either side of the comparison):
 /// there a comparison both roundings settle alike is decided, one they
 /// settle apart is not. An integer from 2^53 on meets a float or a double
-/// undecided, as issue #141 asks: both round it alike, but a Python-based
-/// engine compares an integer with a float exactly instead.
+/// undecided: a Python-based engine can compare them without rounding the integer.
 #[test]
 fn promotion_is_decided_where_engines_round_alike() {
     // The two floats around 8.53362226486206, whose midpoint is the double

@@ -361,9 +361,7 @@ impl VortexRdfStore {
         // A read of every row takes the run only where it lists a set or
         // range, is cut to a subject range's rows, or tests nothing at its
         // rows by row id, neither a keep nor a bound slot, on either
-        // backend: testing every row by id costs more than the pass over the
-        // run's ids (about 1.6 times, measured in memory on a 200,000-row
-        // run), but a cut run's test reads the range's rows alone, where the
+        // backend. A cut run's test reads the range's rows alone, where the
         // pass reads every id of the run, or a served view's pass tests
         // every row of the view. The run leaves one with a keep to test
         // before it sets up the test; one uncut, checking a bound slot by row

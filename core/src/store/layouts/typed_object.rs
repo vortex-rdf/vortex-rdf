@@ -7,7 +7,9 @@
 use oxrdf::{BlankNodeRef, LiteralRef, NamedNodeRef, Quad, Term, TermRef};
 use vortex_array::arrays::struct_::StructArray;
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
+use vortex_array::dtype::{DType, PType};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
+use vortex_mask::Mask;
 
 use crate::common::quad::push_spelling;
 use crate::common::terms::{Trust, graph_name, named_node, subject, term};
@@ -83,57 +85,45 @@ pub(crate) fn decompose_object(term: &Term) -> (u8, String, Option<String>, Opti
     }
 }
 
-/// The term a row's typed sub-column values recompose into, borrowing them;
-/// an unknown `kind` is a `Deserialization` error.
-fn compose_object<'a>(
-    kind: u8,
-    value: &'a str,
-    datatype: Option<&'a str>,
-    lang: Option<&'a str>,
-) -> Result<TermRef<'a>> {
-    // Trusted decode, as for `Trust::Stored` spellings: the sub-columns hold
-    // terms decomposed from validated terms when the store was built, so the
-    // precondition is a store this crate wrote or the caller trusts, and the
-    // checked constructors' re-validation (a full `oxiri::Iri::parse` per
-    // IRI) is skipped.
-    match kind {
-        0 => Ok(NamedNodeRef::new_unchecked(value).into()),
-        1 => Ok(BlankNodeRef::new_unchecked(value).into()),
-        2 => Ok(LiteralRef::new_simple_literal(value).into()),
-        3 => {
-            Ok(LiteralRef::new_language_tagged_literal_unchecked(value, lang.unwrap_or("")).into())
-        }
-        4 => Ok(LiteralRef::new_typed_literal(
-            value,
-            NamedNodeRef::new_unchecked(datatype.unwrap_or(XSD_STRING)),
-        )
-        .into()),
-        _ => Err(VortexRdfError::Deserialization(format!(
-            "Unknown object kind: {}",
-            kind
-        ))),
-    }
-}
-
 /// The four object sub-columns of a chunk, executed to their canonical
 /// arrays.
 pub(crate) struct ObjectColumns {
     kind: PrimitiveArray,
     value: VarBinViewArray,
-    datatype: Option<VarBinViewArray>,
-    lang: Option<VarBinViewArray>,
+    datatype: VarBinViewArray,
+    lang: VarBinViewArray,
+    has_datatype: Mask,
+    has_lang: Mask,
 }
 
 impl ObjectColumns {
-    /// Load the sub-columns of `struct_arr`. `o_kind` and `o_value` are
-    /// required; the nullable `o_datatype`/`o_lang` read as all-null when
-    /// they cannot be read as string columns.
+    /// All four columns are required. Only the metadata cells can be null.
     pub(crate) fn load(struct_arr: &StructArray, ctx: &mut ExecutionCtx) -> Result<Self> {
+        let kind = field_as::<PrimitiveArray>(struct_arr, COL_O_KIND, ctx)?;
+        if kind.ptype() != PType::U8 || kind.dtype().is_nullable() {
+            return Err(VortexRdfError::Deserialization("Expected u8 o_kind".into()));
+        }
+        let mut string = |name: &str| {
+            let column = field_as::<VarBinViewArray>(struct_arr, name, ctx)?;
+            if !matches!(column.dtype(), DType::Utf8(_))
+                || (name == COL_O_VALUE && column.dtype().is_nullable())
+            {
+                return Err(VortexRdfError::Deserialization(format!(
+                    "Expected UTF-8 {name}"
+                )));
+            }
+            Ok(column)
+        };
+        let value = string(COL_O_VALUE)?;
+        let datatype = string(COL_O_DATATYPE)?;
+        let lang = string(COL_O_LANG)?;
         Ok(Self {
-            kind: field_as::<PrimitiveArray>(struct_arr, COL_O_KIND, ctx)?,
-            value: field_as::<VarBinViewArray>(struct_arr, COL_O_VALUE, ctx)?,
-            datatype: field_as::<VarBinViewArray>(struct_arr, COL_O_DATATYPE, ctx).ok(),
-            lang: field_as::<VarBinViewArray>(struct_arr, COL_O_LANG, ctx).ok(),
+            kind,
+            value,
+            has_datatype: datatype.validity()?.execute_mask(datatype.len(), ctx)?,
+            has_lang: lang.validity()?.execute_mask(lang.len(), ctx)?,
+            datatype,
+            lang,
         })
     }
 
@@ -142,8 +132,10 @@ impl ObjectColumns {
         ObjectReader {
             kinds: self.kind.as_slice::<u8>(),
             values: StrColReader::new(&self.value),
-            datatypes: self.datatype.as_ref().map(StrColReader::new),
-            langs: self.lang.as_ref().map(StrColReader::new),
+            datatypes: StrColReader::new(&self.datatype),
+            langs: StrColReader::new(&self.lang),
+            has_datatype: &self.has_datatype,
+            has_lang: &self.has_lang,
         }
     }
 }
@@ -153,19 +145,45 @@ impl ObjectColumns {
 pub(crate) struct ObjectReader<'a> {
     kinds: &'a [u8],
     values: StrColReader<'a>,
-    datatypes: Option<StrColReader<'a>>,
-    langs: Option<StrColReader<'a>>,
+    datatypes: StrColReader<'a>,
+    langs: StrColReader<'a>,
+    has_datatype: &'a Mask,
+    has_lang: &'a Mask,
 }
 
 impl<'a> ObjectReader<'a> {
-    /// Row `i`'s object term, borrowing the columns.
+    /// Borrow only the metadata needed for this kind. Stored IRIs and
+    /// language tags follow the same trust contract as `Trust::Stored`.
     fn term_at(&self, i: usize) -> Result<TermRef<'a>> {
-        compose_object(
-            self.kinds[i],
-            self.values.str_at(i),
-            nullable_str_at(self.datatypes.as_ref(), i),
-            nullable_str_at(self.langs.as_ref(), i),
-        )
+        let value = self.values.str_at(i);
+        let required = |name, present: &Mask, column: &StrColReader<'a>| {
+            present
+                .value(i)
+                .then(|| column.str_at(i))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    VortexRdfError::Deserialization(format!("Missing {name} at row {i}"))
+                })
+        };
+        match self.kinds[i] {
+            0 => Ok(NamedNodeRef::new_unchecked(value).into()),
+            1 => Ok(BlankNodeRef::new_unchecked(value).into()),
+            2 => Ok(LiteralRef::new_simple_literal(value).into()),
+            3 => {
+                let lang = required(COL_O_LANG, self.has_lang, &self.langs)?;
+                Ok(LiteralRef::new_language_tagged_literal_unchecked(value, lang).into())
+            }
+            4 => {
+                let datatype = required(COL_O_DATATYPE, self.has_datatype, &self.datatypes)?;
+                Ok(
+                    LiteralRef::new_typed_literal(value, NamedNodeRef::new_unchecked(datatype))
+                        .into(),
+                )
+            }
+            kind => Err(VortexRdfError::Deserialization(format!(
+                "Unknown object kind: {kind}"
+            ))),
+        }
     }
 
     /// Append row `i`'s object term to `out` in N-Triples form, the spelling
@@ -174,12 +192,6 @@ impl<'a> ObjectReader<'a> {
         push_spelling(out, self.term_at(i)?);
         Ok(())
     }
-}
-
-/// Row `i` of a nullable string column: `None` for a missing column or an
-/// empty value.
-fn nullable_str_at<'a>(col: Option<&StrColReader<'a>>, i: usize) -> Option<&'a str> {
-    col.map(|c| c.str_at(i)).filter(|s| !s.is_empty())
 }
 
 /// The object terms of every row in N-Triples form, recomposed from
@@ -248,11 +260,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compose_object_rejects_unknown_kind() {
-        let err = compose_object(5, "x", None, None).unwrap_err();
-        assert!(
-            matches!(&err, VortexRdfError::Deserialization(msg) if msg.contains("Unknown object kind: 5")),
-            "{err:?}"
-        );
+    fn rejects_invalid_object_kind_or_missing_metadata() {
+        use crate::store::array::named_struct;
+        for (kind, message) in [
+            (3u8, COL_O_LANG),
+            (4, COL_O_DATATYPE),
+            (5, "Unknown object kind: 5"),
+        ] {
+            let mut columns =
+                build_columns(&[RawQuad::canonical("_:s", "<http://ex/p>", "\"x\"", "").unwrap()])
+                    .unwrap();
+            columns[2] = PrimitiveArray::from_iter([kind]).into_array();
+            let rows = named_struct(COLUMNS, columns, 1).unwrap();
+            let err = object_terms(&rows).unwrap_err();
+            assert!(matches!(err, VortexRdfError::Deserialization(msg) if msg.contains(message)));
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_kind_width_before_reading_rows() {
+        let mut columns = build_columns(&[]).unwrap();
+        columns[2] = PrimitiveArray::from_iter(std::iter::empty::<u32>()).into_array();
+        let rows = crate::store::array::named_struct(COLUMNS, columns, 0).unwrap();
+        assert!(matches!(
+            object_terms(&rows),
+            Err(VortexRdfError::Deserialization(_))
+        ));
     }
 }

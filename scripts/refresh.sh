@@ -21,10 +21,9 @@
 # The dashboard workflow runs them at once instead, each on a runner of its
 # own, and renders their outputs in a job of its own.
 #
-# The wasm, Python and Java bindings, and the CLI the Java suite builds its
-# Vortex stores with, are rebuilt only when their stamp no longer matches (see
-# stamp()); wasm-pack alone costs ~10 minutes, which a harness- or
-# template-only iteration should never pay.
+# The wasm, Python and Java bindings are rebuilt only when their stamp no
+# longer matches (see stamp()); wasm-pack alone costs ~10 minutes, which a
+# harness- or template-only iteration should never pay.
 #
 # Needs GNU coreutils for the stamps (sha256sum, sort -z).
 set -euo pipefail
@@ -200,10 +199,7 @@ fi
 
 if has java; then
   stage "Java comparative (→ $OUT/java.json, BENCH_SIZE=$BENCH_SIZE)"
-  # Two cargo invocations, not one: building both packages together would
-  # unify core's features, and the CLI's mimalloc would reach the JNI library.
   (cd java && build "cargo build --release -p vortex-rdf-java" ../target/release/libvortex_rdf_jni.so "${BINDING_DEPS[@]}")
-  (cd cli && build "cargo build --release -p vortex-rdf-cli" ../target/release/vortex-rdf-cli "${BINDING_DEPS[@]}")
   mvn -B -q -f java/bench/pom.xml package -DskipTests
   python3 java/bench/run.py
 fi
