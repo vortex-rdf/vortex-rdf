@@ -14,6 +14,7 @@ export type {
     IndexType,
     RdfFormatName,
     CodeKeep,
+    CodeRange,
     CodeSelection,
     PatternTerm,
     ReadOptions,
@@ -21,4 +22,10 @@ export type {
     CodeColumns,
     CodeChunk,
     Probe,
+    TermClass,
+    ValueColumn,
+    TypeSection,
+    TermPredicate,
+    FilterRanges,
+    LangSections,
 } from '../pkg/web/vortex_rdf.js';

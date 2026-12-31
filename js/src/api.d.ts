@@ -56,15 +56,24 @@ export interface BuildOptions {
 }
 
 /**
- * The term codes a read keeps at one position: a code set (an array or a
- * `Float64Array` of codes, whatever its length; what a `matchCodes` column
- * holds) or a code range (`{ start, end }`, the half-open codes
- * `start <= code < end`). A code is an integer from 0 to
- * `Number.MAX_SAFE_INTEGER`, and a range's `end` may be one past it, so
- * `{ start: VortexRdfStore.ABSENT, end: VortexRdfStore.ABSENT + 1 }` holds
+ * A half-open range of term codes: `start <= code < end`. A code is an
+ * integer from 0 to `Number.MAX_SAFE_INTEGER`, and `end` may be one past it,
+ * so `{ start: VortexRdfStore.ABSENT, end: VortexRdfStore.ABSENT + 1 }` holds
  * `ABSENT` as `[VortexRdfStore.ABSENT]` does.
  */
-export type CodeSelection = Float64Array | number[] | { start: number; end: number };
+export interface CodeRange {
+    start: number;
+    end: number;
+}
+
+/**
+ * The term codes a read keeps at one position: a code set (an array or a
+ * `Float64Array` of codes, whatever its length; what a `matchCodes` column
+ * holds), a code range, or an array of code ranges, in any order and
+ * overlapping or not (what `TermDict.filterRanges` answers). An array holds
+ * codes or ranges, not both, and an empty one keeps nothing.
+ */
+export type CodeSelection = Float64Array | number[] | CodeRange | CodeRange[];
 
 /**
  * The term codes a read keeps, per position, applied inside the store
@@ -154,6 +163,149 @@ export type Probe =
         limit?: number;
         offset?: number;
     };
+
+/**
+ * The class of a dictionary's terms, by which its codes are ordered first:
+ * the default graph's name, a simple string, a language-tagged string, an
+ * `xsd:boolean`, a literal of an XSD numeric datatype, an `xsd:date` or
+ * `xsd:dateTime` without a timezone (`'temporal'`) or with one
+ * (`'temporal-zoned'`), a literal of another datatype, a literal that does
+ * not split into a text and a suffix, an IRI, a blank node, or any other
+ * spelling.
+ */
+export type TermClass =
+    | 'default-graph'
+    | 'string'
+    | 'lang-string'
+    | 'boolean'
+    | 'numeric'
+    | 'temporal'
+    | 'temporal-zoned'
+    | 'datatype'
+    | 'malformed'
+    | 'iri'
+    | 'blank'
+    | 'foreign';
+
+/** A column of the values a dictionary holds beside its terms. */
+export type ValueColumn =
+    | 'boolean'
+    | 'int'
+    | 'decimal'
+    | 'float'
+    | 'double'
+    | 'number'
+    | 'datetime'
+    | 'date'
+    | 'tz_offset';
+
+/**
+ * One section of a dictionary: the terms of one class and one language tag
+ * or datatype, whose codes are one range. A plain object, with nothing to
+ * free.
+ */
+export interface TypeSection {
+    /** The section's position among the dictionary's sections. */
+    index: number;
+    /** The class of its terms. */
+    termClass: TermClass;
+    /** The language tag or the datatype IRI of its terms, as spelled; `''` in a class of one section. */
+    label: string;
+    /** The column holding its valued terms' values, or `null`. */
+    column: ValueColumn | null;
+    /** Every column its valued terms fill, `column` first. */
+    columns: ValueColumn[];
+    /** Its terms' codes. */
+    codes: CodeRange;
+    /** The codes of its valued terms, in value order. */
+    valued: CodeRange;
+    /** The codes of its terms with no value, in spelling order. */
+    tail: CodeRange;
+    /**
+     * Whether a valued term of an `xsd:decimal` section has a fraction of
+     * more than 15 significant digits, which no double holds exactly.
+     */
+    hasLongFractions: boolean;
+}
+
+/**
+ * A SPARQL condition on a term, which `TermDict.filterRanges` decides over
+ * term codes: a plain object of a kind, its argument and the string kinds'
+ * options, read when it is used. The kinds:
+ *
+ * - `is_literal`, `is_iri`, `is_blank`, whose `arg` is ignored (`''`, say);
+ * - `datatype`, of an IRI with or without angle brackets; `lang`, of a
+ *   language tag; `lang_matches`, of a BCP 47 language range, as SPARQL's
+ *   `langMatches`;
+ * - `num_lt`, `num_le`, `num_gt`, `num_ge`, `num_eq`, `num_ne`, of a numeric
+ *   literal's N-Triples spelling or a bare number typed by its syntax (`5` an
+ *   integer, `1.5` a decimal, `1e3` a double), compared by value as SPARQL
+ *   1.1 compares numbers;
+ * - `date_lt`, `date_le`, `date_gt`, `date_ge`, `date_eq`, `date_ne`,
+ *   `datetime_lt`, `datetime_le`, `datetime_gt`, `datetime_ge`,
+ *   `datetime_eq`, `datetime_ne`, of an `xsd:date` or `xsd:dateTime`
+ *   constant, an N-Triples literal of that datatype or its bare lexical form.
+ *   Two values that both have a timezone compare as instants, a date by its
+ *   first moment, and two that both have none in local time; where only one
+ *   has a timezone, every operator is undecided. A value the dictionary does
+ *   not hold (a dateTime finer than a microsecond, a date or dateTime out of
+ *   the stored range) is undecided, and a constant out of that range leaves
+ *   every value undecided. A dateTime constant between two microseconds, as
+ *   an engine's `NOW()` can be, leaves a term at either decided only where
+ *   both give one verdict. Ordering a literal of another datatype (a date
+ *   against a dateTime included) or one whose form its datatype does not
+ *   allow fails, and so does `=`, while `!=` leaves both undecided; an
+ *   `xsd:dateTimeStamp` is undecided against a dateTime, and an IRI or a
+ *   blank node passes `!=` and fails the rest;
+ * - the string kinds: `str_prefix`, of the prefix as it is; `contains`,
+ *   `strstarts` and `strends`, of the constant's strict N-Triples spelling;
+ *   `regex`, of the pattern as written, with its `flags`.
+ *
+ * A string kind reads a string literal's text, or with `asStr` SPARQL's
+ * `STR()` of any term, and with a `case` that text lower- or upper-cased
+ * first: `contains` with both is `CONTAINS(LCASE(STR(?x)), c)`. No other kind
+ * takes an option.
+ */
+export interface TermPredicate {
+    /** The kind, such as `'num_gt'` or `'regex'`. */
+    kind: string;
+    /** The kind's argument: a string, a number's spelling included (`'10'`). */
+    arg: string;
+    /**
+     * `regex`'s flags, as SPARQL's `REGEX` takes them: `i`, `s` and `m` apply
+     * and any other letter is ignored.
+     * @default ''
+     */
+    flags?: string;
+    /** The case a string kind maps its text to before testing it, as SPARQL's `LCASE` and `UCASE` do; none by default. */
+    case?: 'lower' | 'upper';
+    /**
+     * Whether a string kind reads `STR()` of any term rather than a string
+     * literal's text.
+     * @default false
+     */
+    asStr?: boolean;
+}
+
+/**
+ * A predicate's verdicts over a whole dictionary, as two ascending lists of
+ * code ranges: every code of a `passed` range passes, the dictionary's order
+ * does not decide those of an `undecided` one, and every other code fails.
+ */
+export interface FilterRanges {
+    passed: CodeRange[];
+    undecided: CodeRange[];
+}
+
+/**
+ * The sections of the language tags a language range matches, and those
+ * `langMatches` leaves undecided: a tag, or the range, outside ASCII letters,
+ * digits and hyphens.
+ */
+export interface LangSections {
+    passed: TypeSection[];
+    undecided: TypeSection[];
+}
 
 /**
  * A wasm-side store handle. Every method that fails rejects (or, for the
@@ -358,6 +510,48 @@ export class TermDict {
      * `Number.MAX_SAFE_INTEGER`, which no number holds exactly.
      */
     encode(term: string): number;
+    /**
+     * The dictionary's sections, in code order: its codes rank the terms by
+     * class, then by language tag or datatype, and inside a section by value
+     * or by text, so which codes are of which type is read with no term
+     * decoded.
+     */
+    sections(): TypeSection[];
+    /**
+     * The section holding `code`, or `undefined` for a code past the
+     * dictionary. Throws for what is no code, as `decode` does.
+     */
+    sectionOfCode(code: number): TypeSection | undefined;
+    /**
+     * The section of the class `termClass` labelled `label`: a language tag
+     * or a datatype IRI (no angle brackets) as spelled, or `''` in a class of
+     * one section. `undefined` where the dictionary has no such section; an
+     * unknown class throws a `TypeError`.
+     */
+    findSection(termClass: TermClass, label: string): TypeSection | undefined;
+    /**
+     * The sections of the class `termClass`, in code order: none for a class
+     * no term has. An unknown class throws a `TypeError`.
+     */
+    sectionsOfClass(termClass: TermClass): TypeSection[];
+    /**
+     * The sections of the language tags SPARQL's `langMatches` matches
+     * against the language range `range` (`'en'`, `'*'`), and those it leaves
+     * undecided.
+     */
+    langRange(range: string): LangSections;
+    /**
+     * The code ranges a predicate passes and those it leaves undecided over
+     * the whole dictionary, read off the order of its codes with no term
+     * decoded. An array of predicates is their conjunction, such as the two
+     * bounds of a range. `passed` goes into a `keep` as it is, an empty list
+     * keeping nothing. An undecided code is one whose term or value has to be
+     * read, or that a full SPARQL engine must judge: decode the undecided
+     * codes your rows hold and test their terms. An unknown kind, an argument
+     * the kind cannot read, an option it does not take, an unknown key, a
+     * value of the wrong type and an empty array each throw a `TypeError`.
+     */
+    filterRanges(predicate: TermPredicate | TermPredicate[]): FilterRanges;
     /** Release the wasm-side handle (also invoked by `Symbol.dispose`). */
     free(): void;
     [Symbol.dispose](): void;

@@ -135,7 +135,7 @@ if (cols) {
 
 `match`/`getQuads` are the supported way to read quads; `matchCodes` is the low-level path for callers that join, count and de-duplicate in code space and decode each distinct term once.
 
-Every read (`match`, `getQuads`, `countQuads`, `matchCodes` and `matchCodeChunks`) takes an optional fifth argument that narrows the match inside the store, before any row is gathered. `keep` keeps, per position, the rows whose code is in a code set — a `Float64Array` (a column `matchCodes` returned, say) or an array of codes — or in a code range, an object `{ start, end }` holding the codes `start <= code < end`. `offset` and `limit` then window the kept rows: a window that cuts rows takes them in the match's order (a `secondary-by-copy` index's for a pattern it serves, else base row order, as for a set of subjects kept of such a pattern that the store locates in its base), while a `limit` that cannot cut a row (no `offset`, and at least the match's row count, or a bound on it, known without reading) returns the match as it is, in the order the call without a limit returns. `countQuads(…, { limit: 1 })` is an existence test. A keep needs code-addressable rows: without them the code reads answer `null` as always, `getQuads` and `countQuads` throw for a keep, and `match`'s stream errors. A window works on every layout:
+Every read (`match`, `getQuads`, `countQuads`, `matchCodes` and `matchCodeChunks`) takes an optional fifth argument that narrows the match inside the store, before any row is gathered. `keep` keeps, per position, the rows whose code is in a code set — a `Float64Array` (a column `matchCodes` returned, say) or an array of codes — or in a code range, an object `{ start, end }` holding the codes `start <= code < end`, or in one of an array of such ranges, given in any order (what [`filterRanges`](#filters-over-code-ranges) answers); an empty array keeps nothing. `offset` and `limit` then window the kept rows: a window that cuts rows takes them in the match's order (a `secondary-by-copy` index's for a pattern it serves, else base row order, as for a set of subjects kept of such a pattern that the store locates in its base), while a `limit` that cannot cut a row (no `offset`, and at least the match's row count, or a bound on it, known without reading) returns the match as it is, in the order the call without a limit returns. `countQuads(…, { limit: 1 })` is an existence test. A keep needs code-addressable rows: without them the code reads answer `null` as always, `getQuads` and `countQuads` throw for a keep, and `match`'s stream errors. A window works on every layout:
 
 ```javascript
 const people = store.matchCodes(null, rdfType, foafPerson, null);
@@ -154,6 +154,33 @@ for (const chunk of store.matchCodeChunks(null, foafKnows, null, null, { columns
 ```
 
 `matchCodesMany` answers a batch of probes, each an array `[s, p, o, g]` or an object `{ s, p, o, g, keep, limit, offset }`, as an iterable of per-probe `{ s, p, o, g, length }` columns in input order (`null` for each where `matchCodes` answers `null`, and then no probe runs); `countQuadsMany` returns the probes' counts as an array, on every layout. Every probe is parsed before any runs, and each `next()` answers one probe, so the work stops when the pulls stop. A chunk or batch iterable reads the store as it was when the call was made, freed since or not, and holds the store's rows until it is done.
+
+### Filters over code ranges
+
+Codes rank terms by type and then by value, so a numeric or date `FILTER` passes a few ranges of codes. `filterRanges` answers them for the whole dictionary, with no term decoded, as `passed` and `undecided`, two ascending arrays of half-open `{ start, end }` ranges; a code in neither fails. `passed` goes into a `keep` as it is:
+
+```javascript
+const { passed, undecided } = dict.filterRanges({ kind: 'num_lt', arg: '42' });
+const n = store.countQuads(null, foafAge, null, null, { keep: { o: passed } });  // the rows that pass
+
+// The rows left to test: decode each distinct undecided code once.
+const open = store.matchCodes(null, foafAge, null, null, { keep: { o: undecided } });
+const alsoPass = [...new Set(open.o)].filter((code) => myFilter(dict.decode(code)));
+
+// A conjunction, ?age >= 18 && ?age < 42, is an array.
+dict.filterRanges([{ kind: 'num_ge', arg: '18' }, { kind: 'num_lt', arg: '42' }]);
+```
+
+An undecided code is one whose term or value has to be read, or that a full SPARQL engine must judge, such as a number past the stored range: decode the undecided codes your rows hold and test their terms, as `myFilter` does. A predicate is a plain object `{ kind, arg, flags, case, asStr }`. Its kinds test a term's kind, datatype or language, compare numbers, dates and dateTimes, or search a text (`contains`, `regex`, …), and the last three keys are the text kinds' options; the `TermPredicate` type documents each. A malformed predicate throws a `TypeError`.
+
+`sections()` answers which codes are of which type, as an array of plain objects in code order, one per term class and language tag or datatype: its `index`, `termClass`, `label` (the tag or the datatype IRI), `codes`, the `valued` part of them in value order and the `tail` of terms without a value, the value `column` and `columns` they fill, and `hasLongFractions`. `sectionOfCode(code)`, `findSection(termClass, label)`, `sectionsOfClass(termClass)` and `langRange(range)` (as `langMatches` decides: `{ passed, undecided }`) look sections up:
+
+```javascript
+const integers = dict.findSection('numeric', 'http://www.w3.org/2001/XMLSchema#integer');
+if (integers) {
+  store.countQuads(null, foafAge, null, null, { keep: { o: integers.codes } });  // the rows with an xsd:integer
+}
+```
 
 ## Build options
 

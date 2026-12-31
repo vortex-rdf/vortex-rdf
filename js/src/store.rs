@@ -13,8 +13,8 @@ use futures::{Stream, stream};
 use js_sys::{Array, Object};
 use vortex_rdf_core::common::{formats::format_from_name, terms::parse_quads_from_reader};
 use vortex_rdf_core::{
-    DictSnapshot, LayoutStrategy, RawQuad, Result as CoreResult, VortexRdfStore as CoreStore,
-    export_rdf,
+    DictSnapshot, LayoutStrategy, RawQuad, Result as CoreResult, TermCode,
+    VortexRdfStore as CoreStore, export_rdf,
 };
 use wasm_bindgen::prelude::*;
 
@@ -25,8 +25,10 @@ use crate::codes::{ABSENT, code_from_js, code_to_js};
 use crate::error::{core_err, core_err_ctx, js_err, js_range_err, js_type_err};
 use crate::ingest::{js_array_to_dictionary_array, js_array_to_raw_quads, rdfjs_stream_to_quads};
 use crate::options::{BuildConfig, parse_build_options};
-use crate::probes::{batch_signal, chunk_probe, parse_probes, read_probe};
+use crate::predicates::{filter_ranges_object, parse_predicate};
+use crate::probes::{batch_signal, chunk_probe, parse_probes, read_probe, type_of};
 use crate::resolve_now;
+use crate::sections::{lang_sections, parse_class, section_array, section_object};
 use crate::terms::{pattern_probe, quad_arg};
 
 #[wasm_bindgen(module = "/js-snippets/lazy-rdf.js")]
@@ -126,14 +128,7 @@ impl TermDict {
     /// coerced: `null`, `[]` or `false` never decodes as code 0, nor `true`,
     /// `'1'` or `[1]` as code 1.
     pub fn decode(&self, code: JsValue) -> Result<Option<String>, JsValue> {
-        let number = code.as_f64().ok_or_else(|| {
-            js_type_err(format!(
-                "a term code is a number, an integer from 0 to 2^53 - 1 \
-                 (Number.MAX_SAFE_INTEGER), got {}",
-                code.js_typeof().as_string().unwrap_or_default()
-            ))
-        })?;
-        let code = code_from_js(number).map_err(js_range_err)?;
+        let code = term_code(&code)?;
         Ok(self.snapshot.decode(code))
     }
 
@@ -145,6 +140,68 @@ impl TermDict {
             None => Ok(ABSENT),
         }
     }
+
+    pub fn sections(&self) -> Result<Array, JsValue> {
+        self.snapshot
+            .sections()
+            .iter()
+            .map(section_object)
+            .collect()
+    }
+
+    /// Takes the code as [`decode`](Self::decode) does, uncoerced.
+    #[wasm_bindgen(js_name = sectionOfCode)]
+    pub fn section_of_code(&self, code: JsValue) -> Result<JsValue, JsValue> {
+        let sections = self.snapshot.sections();
+        match sections.section_of_code(term_code(&code)?) {
+            Some(index) => section_object(sections.section(index)),
+            None => Ok(JsValue::UNDEFINED),
+        }
+    }
+
+    #[wasm_bindgen(js_name = findSection)]
+    pub fn find_section(&self, term_class: &str, label: &str) -> Result<JsValue, JsValue> {
+        let sections = self.snapshot.sections();
+        match sections.find(parse_class(term_class)?, label) {
+            Some(index) => section_object(sections.section(index)),
+            None => Ok(JsValue::UNDEFINED),
+        }
+    }
+
+    #[wasm_bindgen(js_name = sectionsOfClass)]
+    pub fn sections_of_class(&self, term_class: &str) -> Result<Array, JsValue> {
+        let sections = self.snapshot.sections();
+        section_array(
+            sections,
+            sections.sections_of_class(parse_class(term_class)?),
+        )
+    }
+
+    #[wasm_bindgen(js_name = langRange)]
+    pub fn lang_range(&self, range: &str) -> Result<JsValue, JsValue> {
+        let sections = self.snapshot.sections();
+        lang_sections(sections, sections.lang_range(range))
+    }
+
+    #[wasm_bindgen(js_name = filterRanges)]
+    pub fn filter_ranges(&self, predicate: JsValue) -> Result<JsValue, JsValue> {
+        let predicate = parse_predicate(&predicate)?;
+        let ranges = self.snapshot.filter_ranges(&predicate).map_err(core_err)?;
+        filter_ranges_object(&ranges)
+    }
+}
+
+/// The code a `TermDict` method is given: a `TypeError` for a value that is
+/// no number, a `RangeError` for a number that is no code.
+fn term_code(code: &JsValue) -> Result<TermCode, JsValue> {
+    let number = code.as_f64().ok_or_else(|| {
+        js_type_err(format!(
+            "a term code is a number, an integer from 0 to 2^53 - 1 \
+             (Number.MAX_SAFE_INTEGER), got {}",
+            type_of(code)
+        ))
+    })?;
+    code_from_js(number).map_err(js_range_err)
 }
 
 #[wasm_bindgen]

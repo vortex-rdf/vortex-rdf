@@ -12,7 +12,9 @@ mod codes;
 mod error;
 mod ingest;
 mod options;
+mod predicates;
 mod probes;
+mod sections;
 mod store;
 mod terms;
 
