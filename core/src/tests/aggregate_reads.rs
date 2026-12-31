@@ -684,8 +684,9 @@ async fn test_value_counts_are_those_written() {
 
 /// The rows a run has for each code it may hold choose how its codes are
 /// counted: 2,000 rows of 4 objects by copy at the boundaries, up to 500
-/// rows a searched code, and by a pass past it; 300 rows of 100 objects by a
-/// pass. A column no two ends bound takes a pass without them, hashed where
+/// rows a searched code, and by a pass past it, as by the constant itself;
+/// 300 rows of 100 objects, fewer than one searched code is worth, by a pass
+/// with no end read. A column no two ends bound takes a pass without them, hashed where
 /// its codes descend: by copy the subjects, which start again with each
 /// object, by reference the objects, which start again with each subject. A
 /// reference run's subjects ascend, so their pass hashes nothing.
@@ -699,7 +700,14 @@ async fn test_the_rows_a_code_choose_boundaries_or_a_pass() {
     // What is forced, the probe and its column, and the ends read, the codes
     // searched and the passes made.
     let by_copy = [
-        (None, &p0, QuadColumn::O, vec![(0, 1999)], vec![4], vec![]),
+        (
+            None,
+            &p0,
+            QuadColumn::O,
+            vec![(0, 1999)],
+            vec![],
+            vec![false],
+        ),
         (
             Some(500),
             &p0,
@@ -716,14 +724,7 @@ async fn test_the_rows_a_code_choose_boundaries_or_a_pass() {
             vec![],
             vec![false],
         ),
-        (
-            None,
-            &p1,
-            QuadColumn::O,
-            vec![(2000, 2299)],
-            vec![],
-            vec![false],
-        ),
+        (None, &p1, QuadColumn::O, vec![], vec![], vec![false]),
         (None, &p0, QuadColumn::S, vec![], vec![], vec![true]),
     ];
     let by_reference = [
@@ -754,7 +755,7 @@ async fn test_the_rows_a_code_choose_boundaries_or_a_pass() {
 }
 
 /// The codes a run may hold are at most the objects its predicate is counted
-/// to have, however far apart their codes: 1,000 rows of `"a"` and `"z"`,
+/// to have, however far apart their codes: 1,500 rows of `"a"` and `"z"`,
 /// between whose codes lie the 100 objects of another predicate, are counted
 /// at their two boundaries.
 #[tokio::test]
@@ -767,7 +768,7 @@ async fn test_a_predicates_counted_objects_bound_its_codes() {
         let p = format!("http://example.org/{p}");
         make_quad(&s, &p, o, GraphName::DefaultGraph)
     };
-    let ends = (0..500).flat_map(|i| ["a", "z"].map(|o| quad(i, "p0", o)));
+    let ends = (0..750).flat_map(|i| ["a", "z"].map(|o| quad(i, "p0", o)));
     let between = (0..100).map(|i| quad(i, "p1", &format!("b{i:02}")));
     let quads: Vec<Quad> = ends.chain(between).collect();
     let copy = IndexConfig::Copy.types();
@@ -775,7 +776,7 @@ async fn test_a_predicates_counted_objects_bound_its_codes() {
     for (residency, store) in &stores {
         let rec = Recorder::start();
         let counts = code_counts(store, &of_term("p0"), QuadColumn::O).await;
-        assert_eq!(counts, [(1, 500), (102, 500)], "{residency}");
+        assert_eq!(counts, [(1, 750), (102, 750)], "{residency}");
         assert_eq!(codes_searched(&rec), [2], "{residency}");
         assert!(passes(&rec).is_empty(), "{residency}: a pass");
     }

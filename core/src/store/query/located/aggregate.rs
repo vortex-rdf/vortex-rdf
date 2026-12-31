@@ -191,8 +191,11 @@ fn rows_per_searched_code() -> u64 {
 
 /// How many rows a pass reads and compares, a chunk at a time, for about
 /// what one code costs at the boundaries: a search for the end of its rows
-/// and a read of the code there.
-const ROWS_PER_SEARCHED_CODE: u64 = 250;
+/// and a read of the code there. A searched code costs about 0.65 µs, on file
+/// or in memory, and a row of the pass about 0.9 ns, so the two meet near
+/// this many rows a code (between 420 and 840 over runs of 5,000 to 370,000
+/// rows).
+const ROWS_PER_SEARCHED_CODE: u64 = 750;
 
 impl LocatedRun {
     /// What reads the codes of `column`, which the pattern leaves free, at
