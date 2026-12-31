@@ -1,7 +1,7 @@
 # Vortex-RDF for Python
 [![PyPI](https://img.shields.io/pypi/v/vortex-rdf.svg)](https://pypi.org/project/vortex-rdf/)
 
-Python bindings for [Vortex-RDF](https://github.com/vortex-rdf/vortex-rdf), a columnar RDF store format built on Vortex. Stores are opened memory-mapped from `.vortex` files and queried in place, without loading the dataset into memory. The bindings are read-only, with no in-memory build: build `.vortex` files with `serialize_rdf` (file → file), then open and query them.
+Python bindings for [Vortex-RDF](https://github.com/vortex-rdf/vortex-rdf), a columnar RDF store format built on Vortex. Stores are opened memory-mapped from `.vortex` files and queried in place, without loading the dataset into memory. `serialize_rdf` writes an RDF file as a `.vortex` file, and `VortexRdfStore.from_rdf` builds a store in memory from RDF already in memory, with no file. An open store is read-only: to change a dataset, build its store anew.
 
 A separate [`vortex-rdflib`](https://pypi.org/project/vortex-rdflib/) package builds an rdflib integration on these bindings; see its own documentation.
 
@@ -137,10 +137,22 @@ The view is the one `count_quads` counts, built as Rust chains `match_pattern`, 
 ## Build options
 
 ```python
-serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])
+serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])   # RDF file -> .vortex file
+VortexRdfStore.from_rdf(data, format, *, layout="dictionary", indexes=[])                 # RDF in memory -> open store
 ```
 
-`serialize_rdf` writes beside `output_path` and renames the finished file into place, so a build that fails (a parse error halfway through the input, say) leaves no partial file and an existing store untouched. A store file the process cannot write (a read-only file) is never replaced: `serialize_rdf` raises `PermissionError`. On Linux and macOS rebuilding a path that an open `VortexRdfStore` has mapped is safe: the open store keeps reading the file it mapped. On Windows the rename is refused while a store has the file mapped, so the rebuild fails with an `OSError` until that store, and every `TermDict` and `U64Column` taken from it, is dropped. Every option after the two paths is keyword-only. `format` is an RDF format name (`"ntriples"`, `"nquads"`, `"turtle"`, `"trig"`, `"n3"`, `"rdfxml"`, `"jsonld"`, or the short aliases `nt`, `nq`, `ttl`, `rdf`, `xml`), detected from the input file extension when omitted. Opening auto-detects the layout and indexes — `VortexRdfStore` takes no layout argument; `store.layout()` and `store.indexes()` report the same names.
+`serialize_rdf` writes beside `output_path` and renames the finished file into place, so a build that fails (a parse error halfway through the input, say) leaves no partial file and an existing store untouched. A store file the process cannot write (a read-only file) is never replaced: `serialize_rdf` raises `PermissionError`. On Linux and macOS rebuilding a path that an open `VortexRdfStore` has mapped is safe: the open store keeps reading the file it mapped. On Windows the rename is refused while a store has the file mapped, so the rebuild fails with an `OSError` until that store, and every `TermDict` and `U64Column` taken from it, is dropped. Every option after the two paths is keyword-only. Opening auto-detects the layout and indexes — `VortexRdfStore` takes no layout argument; `store.layout()` and `store.indexes()` report the same names.
+
+`from_rdf` builds an open store from an RDF document already in memory, a web response or a test's data say, with no file in between. It answers as the file `serialize_rdf` writes of the same document does once `VortexRdfStore(path, in_memory=True)` has loaded it:
+
+```python
+store = VortexRdfStore.from_rdf(response.content, "turtle")                 # UTF-8 bytes, or a str
+store = VortexRdfStore.from_rdf(graph.serialize(format="nt"), "ntriples")   # an rdflib graph
+```
+
+`data` is a `str`, `bytes` or a `bytearray`, and `format` is required. Python keeps a `str` that is not all ASCII a second time, as UTF-8, once it is read: give the bytes where you have them. A document of up to 1,048,576 quads leaves the disk alone, unless its terms outgrow the memory budget ([docs/serialization.md §6.1](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/serialization.md#61-the-memory-budget)); a larger one is sorted on disk while it is built, inside the system's temporary directory or the one `VORTEX_RDF_SPILL_DIR` names. To keep the store, write `store.to_bytes()` to a file: that is its `.vortex` file.
+
+**`format`** — `"ntriples"`, `"nquads"`, `"turtle"`, `"trig"`, `"n3"`, `"rdfxml"` or `"jsonld"`, or a short alias (`nt`, `nq`, `ttl`, `rdf`, `xml`). `serialize_rdf` detects it from the input file's extension when omitted.
 
 **`layout`** — how terms are encoded into columns. `"dictionary"` is the default in every vortex-rdf frontend (Python, JS and the CLI):
 
@@ -163,7 +175,7 @@ A file store is **memory-mapped**: opening reads only the footer (and, under the
 
 Stores also round-trip through bytes: `store.to_bytes()` serializes to the native container (the same exchange format as the `.vortex` file, the CLI and the JS bindings), and `VortexRdfStore.from_bytes(data)` opens such a buffer — `bytes` or `bytearray` — as a fully in-memory store. `from_bytes` trusts its input as any `.vortex` reader does: it takes stored terms as UTF-8 and their offsets as written, unchecked, so open only bytes a trusted writer produced ([file format §10](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/file-format.md#10-what-a-file-must-satisfy)).
 
-The bindings start their worker threads on first use. A process that forks after calling into them (opening a store, `serialize_rdf`) leaves the child without them, and batch calls in the child hang. Call into the bindings only after forking, or use the `spawn` or `forkserver` start method.
+The bindings start their worker threads on first use. A process that forks after calling into them (opening or building a store) leaves the child without them, and batch calls in the child hang. Call into the bindings only after forking, or use the `spawn` or `forkserver` start method.
 
 ## Development
 

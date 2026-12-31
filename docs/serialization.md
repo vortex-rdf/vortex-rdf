@@ -61,15 +61,17 @@ A builder hands these back in one of two shapes
 | Rust | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L68), or [`SortedStreamBuilder::build_vortex_array`](../core/src/store/builders/sorted_stream.rs#L78) / [`SortedInMemoryBuilder::build_vortex_array`](../core/src/store/builders/sorted_in_memory.rs#L33) then [`VortexRdfStore::from_built`](../core/src/store/construct.rs#L114) to name the builder | either | in-memory store |
 | Rust | [`VortexRdfStore::to_bytes`](../core/src/store/persist/serialize.rs#L122) | — (re-serializes a store; one opened from a file and left untouched copies the file) | bytes |
 | Rust | [`VortexRdfStore::from_file_in_memory`](../core/src/store/persist/open/file.rs#L84) | — (reads a `.vortex` file whole, then adopts it in memory) | in-memory store |
-| Python | `serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])` ([`serialize_rdf`](../python/src/serialize.rs#L33)) | out-of-core | file |
+| Python | `serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])` ([`serialize_rdf`](../python/src/serialize.rs#L40)) | out-of-core | file |
+| Python | `VortexRdfStore.from_rdf(data, format, *, layout="dictionary", indexes=[])` ([`from_rdf`](../python/src/serialize.rs#L104)) | out-of-core | in-memory store |
 | Python | `VortexRdfStore(path, in_memory=True)` | — (calls `from_file_in_memory`) | in-memory store |
 | Python | `store.to_bytes()` / `VortexRdfStore.from_bytes(data)` | — | bytes |
 | Java | `VortexRdfStore.serializeRdf(input, output, indexes)`, or `serializeRdf(input, output, format, layout, indexes, cancel)` ([`serialize_rdf`](../java/src/serialize.rs#L26)) | out-of-core | file |
+| Java | `VortexRdfStore.fromRdf(data, format, indexes)`, or `fromRdf(data, format, layout, indexes, cancel)` ([`from_rdf`](../java/src/serialize.rs#L72)) | out-of-core | in-memory store |
 | JavaScript | `VortexRdfStore.fromQuads(quads \| Stream<Quad>, {layout, indexes})`, `fromString(text, format, options)` ([`fromString`](../js/src/store.rs#L167-L168)), `serializeRdf(text, format, options)` ([`serializeRdf`](../js/src/lib.rs#L39-L40)) | in memory (the only pipeline compiled to wasm) | in-memory store / bytes |
 | JavaScript | `store.toBytes()` / `VortexRdfStore.fromBytes(bytes)`; `deserializeRdf(bytes, format)` ([`deserializeRdf`](../js/src/lib.rs#L53-L54)) writes RDF text back | — | bytes |
 
 Every surface defaults to the `dictionary` layout (the CLI's `--layout`,
-Python's `layout=`, Java's short `serializeRdf`, and the JavaScript `BuildOptions`
+Python's `layout=`, Java's short `serializeRdf` and `fromRdf`, and the JavaScript `BuildOptions`
 ([`options.rs`](../js/src/options.rs#L21 "LayoutStrategy::Dictionary"))) and spells layouts and indexes with
 the same kebab-case names, which `LayoutStrategy`/`IndexType` parse and print.
 

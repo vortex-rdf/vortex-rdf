@@ -124,6 +124,9 @@ serialize_rdf("data.nt", "data.vortex", layout="dictionary")   # RDF file -> .vo
 store = VortexRdfStore("data.vortex")                            # lazy open; layout auto-detected
 store.count_quads(p="<http://xmlns.com/foaf/0.1/name>")          # match count, no terms materialized
 store.get_quads(p="<http://xmlns.com/foaf/0.1/name>")            # [(s, p, o, g), ...]
+
+# RDF already in memory (str or bytes) -> a store in memory, with no file
+store = VortexRdfStore.from_rdf('<http://ex/s> <http://ex/p> "o" .', "turtle")
 ```
 
 **JavaScript**:
@@ -153,6 +156,11 @@ try (VortexRdfStore store = VortexRdfStore.open(Path.of("data.vortex"))) {   // 
     for (String[] quad : store.quads(null, "<http://xmlns.com/foaf/0.1/name>", null, null)) {
         System.out.println(quad[0] + " " + quad[2]);                      // {s, p, o, g}
     }
+}
+
+// RDF already in memory (String or byte[]) -> a store in memory, with no file
+try (VortexRdfStore store = VortexRdfStore.fromRdf("<http://ex/s> <http://ex/p> \"o\" .", "turtle", List.of())) {
+    store.size();
 }
 ```
 
