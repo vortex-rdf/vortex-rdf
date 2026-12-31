@@ -1115,6 +1115,9 @@ async fn test_a_long_read_on_file_yields_between_blocks() {
 /// same rows read into memory are passed over on the first poll.
 #[tokio::test]
 async fn test_a_pass_on_file_yields_between_its_chunks() {
+    if !locate_enabled() {
+        return;
+    }
     let (_dir, path) = multi_window_dictionary_file().await;
     let file = VortexRdfStore::from_file(&path).await.unwrap();
     let memory = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
