@@ -110,6 +110,20 @@ impl<'a> QuadPattern<'a> {
     }
 }
 
+/// The pattern binding `slot`'s role to it and no other.
+impl<'a> From<TermRef<'a>> for QuadPattern<'a> {
+    fn from(slot: TermRef<'a>) -> Self {
+        let mut pattern = Self::default();
+        match slot {
+            TermRef::Subject(s) => pattern.subject = Some(s),
+            TermRef::Predicate(p) => pattern.predicate = Some(p),
+            TermRef::Object(o) => pattern.object = Some(o),
+            TermRef::Graph(g) => pattern.graph = Some(g),
+        }
+        pattern
+    }
+}
+
 /// A [`QuadPattern`] that owns its terms, so a view can keep it: the pattern
 /// whose matches a pending selection holds (see
 /// [`ViewSelection::Pending`](crate::store::view::selection::ViewSelection::Pending)).
