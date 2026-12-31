@@ -867,13 +867,15 @@ share these structures across a store's views:
 | Zone maps | Load on first use, by column. See below. |
 | [Predicate counts](#32-the-predicate-counts) | 32 bytes per predicate when present. |
 | Term dictionary bounds | First and last term per window, plus the [type section map](#52-the-type-section-map): a label and a few integers per section. |
-| [Rebuilt dictionary windows](#54-how-it-is-stored) | [4 MiB per open file](../core/src/store/layouts/dictionary/file_backed/cache.rs#L20 "WINDOW_CACHE_BYTES"), evicting the least recently used window first. |
+| [Rebuilt dictionary windows](#54-how-it-is-stored) | [4 MiB per open file](../core/src/store/layouts/dictionary/file_backed/cache.rs#L21 "WINDOW_CACHE_BYTES"), evicting the least recently used window first. |
 | [Decoded value leaves](#54-how-it-is-stored) | Another [4 MiB per open file](../core/src/store/layouts/dictionary/file_backed/values.rs#L46 "VALUE_CACHE_BYTES"), evicting the least recently used leaf first. |
 
-The window cache charges four bytes per code offset, space for search
-samples and [4 KiB of overhead](../core/src/store/layouts/dictionary/file_backed/cache.rs#L26 "WINDOW_ENTRY_OVERHEAD")
-per window. Compressed code bytes are slices of the mapping. A full
-65,536-term window costs about 280 KiB of cache space. The value cache
+The window cache charges space for search samples and
+[4 KiB of overhead](../core/src/store/layouts/dictionary/file_backed/cache.rs#L27 "WINDOW_ENTRY_OVERHEAD")
+per window. Compressed code bytes and 32-bit code offsets are slices of
+the mapping; offsets of another width are converted, and the copy is
+charged. A full 65,536-term window costs about 23 KiB of cache space, so
+179 windows fit, those of 11.7 million terms. The value cache
 charges each leaf its decoded values and [256 bytes of overhead](../core/src/store/layouts/dictionary/file_backed/values.rs#L51 "VALUE_ENTRY_OVERHEAD").
 A leaf holds the values of one window at most: 512 KiB of integers or
 doubles, or 1 MiB of decimals.
@@ -1033,8 +1035,8 @@ open rather than being read around.
 | data block target | ~1 MiB (Vortex's default); ~2 MiB for an id column (a term code or a row id) that does not dictionary-encode | [`ONE_MEG`](../core/src/io/container/sources.rs#L113), [`child_strategy`](../core/src/io/container/sources.rs#L168) |
 | `DICT_CHUNK_ROWS` | 65,536 terms per FSST window and leaf | [`storage/mod.rs`](../core/src/store/layouts/dictionary/storage/mod.rs#L42) |
 | `WHOLE_RUN_MIN_ROWS` | 64 rows. Read longer or equal runs as blocks and batch shorter runs as point reads. | [`runs.rs`](../encoded-search/src/runs.rs#L7) |
-| `WINDOW_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's window cache may hold, and a chunk decode hold in place, each window charged its code offsets, the most its search samples may take, and `WINDOW_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L20) |
-| `WINDOW_ENTRY_OVERHEAD` | 4 KiB charged per cached window beyond its chunk's bytes | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L26) |
+| `WINDOW_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's window cache may hold, and a chunk decode hold in place, each window charged the most its search samples may take, its code offsets where they had to be converted, and `WINDOW_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L21) |
+| `WINDOW_ENTRY_OVERHEAD` | 4 KiB charged per cached window beyond its chunk's bytes | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L27) |
 | `VALUE_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's decoded value leaves may hold, each charged its values' bytes and `VALUE_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs#L46) |
 | `VALUE_ENTRY_OVERHEAD` | 256 bytes charged per kept value leaf beyond its values' bytes | [`values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs#L51) |
 | `DICT_VERSION` | 3 | [`container/mod.rs`](../core/src/io/container/mod.rs#L49) |
