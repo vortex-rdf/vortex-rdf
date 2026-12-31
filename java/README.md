@@ -200,6 +200,26 @@ sections.find(TermClass.NUMERIC, "http://www.w3.org/2001/XMLSchema#integer");   
 - An undecided code is one whose term or value has to be read, or that a full SPARQL engine must judge, such as a number past the stored range. The engine tests it: it runs `filterCodes` over the undecided codes its rows hold, and its own evaluator over those `filterCodes` leaves undecided.
 - `sections()` answers the dictionary's `TypeSections`: a `TypeSection` per term class and language tag or datatype, in code order, each with its `index()`, `termClass()`, `label()` (the tag or the datatype IRI), `codes()`, the `valued()` part of them in value order and the `tail()` of terms without a value, the value `column()` and `columns()` they fill, and `hasLongFractions()`. `sectionOfCode`, `find`, `sectionsOfClass` and `langRange` (whose answer is `passed()` and `undecided()`, as `langMatches` decides) look sections up. The store holds them in memory, so no lookup reads the file; `list()` still answers after the store is closed, and a lookup raises `IllegalStateException`.
 
+`valuesOfCodes` and `valuesOfRange` read the values of literals by code, so an aggregate or an expression takes a number or a date with no term decoded:
+
+```java
+CodeValues ages = dict.valuesOfCodes(ValueColumn.INT, codes);                   // a row a code, in the list's order
+long[] values = ages.longs();                                                   // 0 at a null row
+long sum = 0;
+for (int row = 0; row < ages.length(); row++) {
+    if (ages.isValid(row)) {                                                    // false where the code has no value in the column
+        sum += values[row];
+    }
+}
+for (TypeSection section : dict.sections().sectionsOfClass(TermClass.NUMERIC)) {
+    CodeValues all = dict.valuesOfRange(section.column().get(), section.valued());  // a whole section's values, in value order
+}
+```
+
+- One accessor reads a column's values, as the array of its type, a value a row: `booleans()` for `BOOLEAN`; `longs()` for `INT`, and for `DATETIME` in microseconds from 1970 (in UTC where the dateTime has a timezone, else in local time); `floats()` for `FLOAT`; `doubles()` for `DOUBLE` and `NUMBER`; `ints()` for `DATE`, in days from 1970, the day as written; `shorts()` for `TZ_OFFSET`, in minutes east of UTC. Another column's accessor raises `IllegalStateException`. `validity()` tells a null row, which holds 0 or `false`, from a value.
+- A `DECIMAL` is a signed 128-bit whole number of 10^-`scale()`: `decimal(row)` is the exact `BigDecimal`, `null` at a null row, and `decimalWords()` the numbers themselves, two longs a row, the low word first.
+- A code outside the dictionary, a negative one or a reversed range raises `IllegalArgumentException`, and so does a read of more rows than an array holds: `Integer.MAX_VALUE`, or half of it for `DECIMAL`. Read such a range in parts.
+
 ## Streaming a match
 
 `quads` returns a whole match at once, read to the end. `iterateQuads` reads it a chunk at a time instead, so a long match never sits in memory whole and a caller that stops early reads no more of it:

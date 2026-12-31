@@ -2,14 +2,25 @@ package org.vortexrdf;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.BeforeAll;
@@ -21,9 +32,9 @@ import org.vortexrdf.TermDictionary.CodeRange;
 import org.vortexrdf.TermDictionary.FilteredRanges;
 
 /**
- * A dictionary's type sections and a predicate's code ranges through the native library, on the store of core's typed
- * terms (core/src/tests/fixtures/typed-terms.nt). Every literal is worked out by hand from those terms and
- * docs/file-format.md §5.1; core's and Python's tests hold the same.
+ * A dictionary's type sections, a predicate's code ranges and the value columns through the native library, on the
+ * store of core's typed terms (core/src/tests/fixtures/typed-terms.nt). Every literal is worked out by hand from those
+ * terms and docs/file-format.md §5.1; core's and Python's tests hold the same.
  */
 class TypedDictionaryTest {
 	private static final String XSD = "http://www.w3.org/2001/XMLSchema#";
@@ -229,6 +240,260 @@ class TypedDictionaryTest {
 		}
 	}
 
+	private static CodeValues range(TermDictionary dict, ValueColumn column, long start, long end) {
+		return dict.valuesOfRange(column, CodeRange.of(start, end));
+	}
+
+	/** Asserts the column, the number of rows and which of them hold a value. */
+	private static void assertRows(ValueColumn column, boolean[] valid, CodeValues got) {
+		assertEquals(column, got.column());
+		assertEquals(valid.length, got.length());
+		assertArrayEquals(valid, got.validity());
+		for (int row = 0; row < valid.length; row++) {
+			assertEquals(valid[row], got.isValid(row), "row " + row);
+		}
+	}
+
+	/** Each column reads as the array of its type, a row a code, 0 or false where the term has no value in it. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void valuesOfARangeAreTheColumns(boolean inMemory) {
+		try (VortexRdfStore store = open(inMemory)) {
+			TermDictionary dict = store.dictionary().get();
+			CodeValues v = range(dict, ValueColumn.BOOLEAN, 5, 8);
+			assertRows(ValueColumn.BOOLEAN, new boolean[] { true, true, false }, v);
+			assertArrayEquals(new boolean[] { false, true, false }, v.booleans());
+
+			v = range(dict, ValueColumn.INT, 14, 20);
+			assertRows(ValueColumn.INT, new boolean[] { true, true, true, true, true, false }, v);
+			assertArrayEquals(new long[] { -7, 9, 10, 10, 9007199254740993L, 0 }, v.longs());
+
+			v = range(dict, ValueColumn.DECIMAL, 8, 11);
+			assertRows(ValueColumn.DECIMAL, new boolean[] { true, true, true }, v);
+			assertArrayEquals(new long[] { -50, -1, 125, 0, 1864712049423024078L, 542 }, v.decimalWords());
+
+			v = range(dict, ValueColumn.DOUBLE, 11, 13);
+			assertRows(ValueColumn.DOUBLE, new boolean[] { true, false }, v);
+			assertArrayEquals(new double[] { 15.0, 0 }, v.doubles());
+
+			v = range(dict, ValueColumn.FLOAT, 13, 14);
+			assertRows(ValueColumn.FLOAT, new boolean[] { true }, v);
+			assertArrayEquals(new float[] { 2.5f }, v.floats());
+
+			v = range(dict, ValueColumn.NUMBER, 25, 26);
+			assertRows(ValueColumn.NUMBER, new boolean[] { true }, v);
+			assertArrayEquals(new double[] { 12.5 }, v.doubles());
+
+			v = range(dict, ValueColumn.DATE, 20, 25);
+			assertRows(ValueColumn.DATE, new boolean[] { true, false, true, true, false }, v);
+			assertArrayEquals(new int[] { 14050, 0, 14049, 14050, 0 }, v.ints());
+
+			v = range(dict, ValueColumn.DATETIME, 20, 25);
+			assertRows(ValueColumn.DATETIME, new boolean[] { false, true, false, false, true }, v);
+			assertArrayEquals(new long[] { 0, 1213920000000000L, 0, 0, 1213920000000000L }, v.longs());
+
+			v = range(dict, ValueColumn.TZ_OFFSET, 20, 25);
+			assertRows(ValueColumn.TZ_OFFSET, new boolean[] { false, false, true, true, true }, v);
+			assertArrayEquals(new short[] { 0, 0, -600, 840, 120 }, v.shorts());
+		}
+	}
+
+	/** A list's rows are in its order, a repeated code's each time it comes; no codes are no rows. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void valuesOfCodesFollowTheList(boolean inMemory) {
+		try (VortexRdfStore store = open(inMemory)) {
+			TermDictionary dict = store.dictionary().get();
+			CodeValues v = dict.valuesOfCodes(ValueColumn.INT, new long[] { 18, 14, 18, 19, 0 });
+			assertRows(ValueColumn.INT, new boolean[] { true, true, true, false, false }, v);
+			assertArrayEquals(new long[] { 9007199254740993L, -7, 9007199254740993L, 0, 0 }, v.longs());
+
+			CodeValues none = dict.valuesOfCodes(ValueColumn.INT, new long[0]);
+			assertRows(ValueColumn.INT, new boolean[0], none);
+			assertArrayEquals(new long[0], none.longs());
+		}
+	}
+
+	/** A decimal crosses whole, past 64 bits too, and reads as the exact number at the column's scale. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aDecimalIsExact(boolean inMemory) {
+		try (VortexRdfStore store = open(inMemory)) {
+			CodeValues v = range(store.dictionary().get(), ValueColumn.DECIMAL, 8, 12);
+			assertArrayEquals(new long[] { -50, -1, 125, 0, 1864712049423024078L, 542, 0, 0 }, v.decimalWords());
+			assertEquals(22, v.precision());
+			assertEquals(2, v.scale());
+			assertEquals(new BigDecimal("-0.50"), v.decimal(0));
+			assertEquals(new BigDecimal("1.25"), v.decimal(1));
+			assertEquals(new BigDecimal("99999999999999999999.50"), v.decimal(2));
+			assertNull(v.decimal(3)); // a double's code
+			assertThrows(IndexOutOfBoundsException.class, () -> v.decimal(4));
+			assertThrows(IndexOutOfBoundsException.class, () -> v.isValid(-1));
+		}
+	}
+
+	/** The low word of a decimal is read as unsigned: its top bit is a digit's, not a sign. */
+	@Test
+	void aDecimalsLowWordIsUnsigned() {
+		long[] words = { -1, 0, Long.MIN_VALUE, -1, 0, Long.MIN_VALUE };
+		CodeValues v = CodeValues.read(ValueColumn.DECIMAL,
+				new Object[] { words, new boolean[] { true, true, true }, new int[] { 38, 0 } });
+		assertEquals(new BigDecimal("18446744073709551615"), v.decimal(0));
+		assertEquals(new BigDecimal("-9223372036854775808"), v.decimal(1));
+		assertEquals(new BigDecimal("-170141183460469231731687303715884105728"), v.decimal(2));
+	}
+
+	/** A column no term of the store fills is null at every row, its decimals of precision 1 and scale 0. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aColumnNoTermFillsIsAllNull(boolean inMemory) {
+		try (VortexRdfStore store = VortexRdfStoreTest.open("long", inMemory)) {
+			CodeValues v = range(store.dictionary().get(), ValueColumn.DECIMAL, 0, 3);
+			assertRows(ValueColumn.DECIMAL, new boolean[] { false, false, false }, v);
+			assertArrayEquals(new long[6], v.decimalWords());
+			assertNull(v.decimal(0));
+			assertEquals(1, v.precision());
+			assertEquals(0, v.scale());
+		}
+	}
+
+	/** Asserts that {@code read} is refused as the caller's argument with a message that holds {@code text}. */
+	private static void assertRefused(String text, Callable<CodeValues> read) {
+		String message = assertThrows(IllegalArgumentException.class, read::call).getMessage();
+		assertTrue(message.contains(text), message);
+	}
+
+	/** A code outside the dictionary, a reversed range and a negative code are refused; an empty range has no row. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void valuesRefuseWhatTheDictionaryRefuses(boolean inMemory) {
+		try (VortexRdfStore store = open(inMemory)) {
+			TermDictionary dict = store.dictionary().get();
+			String outside = "code 54 is outside the dictionary (54 terms)";
+			assertRefused(outside, () -> dict.valuesOfCodes(ValueColumn.INT, new long[] { 14, 54 }));
+			assertRefused(outside, () -> range(dict, ValueColumn.INT, 0, 55));
+			assertRefused("the code range 5..3 ends before it starts", () -> range(dict, ValueColumn.INT, 5, 3));
+			assertRefused("codes must not be negative: -1",
+					() -> dict.valuesOfCodes(ValueColumn.INT, new long[] { 14, -1 }));
+			assertRows(ValueColumn.INT, new boolean[0], range(dict, ValueColumn.INT, 54, 54));
+
+			assertThrows(NullPointerException.class, () -> dict.valuesOfCodes(null, new long[0]));
+			assertThrows(NullPointerException.class, () -> dict.valuesOfCodes(ValueColumn.INT, null));
+			assertThrows(NullPointerException.class, () -> dict.valuesOfRange(null, CodeRange.of(0, 1)));
+			assertThrows(NullPointerException.class, () -> dict.valuesOfRange(ValueColumn.INT, null));
+		}
+	}
+
+	/** A range of more rows than the column's array holds is refused before it is read; one of as many is read. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aReadLongerThanAnArrayIsRefused(boolean inMemory) {
+		try (VortexRdfStore store = open(inMemory)) {
+			TermDictionary dict = store.dictionary().get();
+			assertRefused("2147483648 rows of INT, where one read holds at most 2147483647",
+					() -> range(dict, ValueColumn.INT, 0, 1L << 31));
+			assertRefused("1073741824 rows of DECIMAL, where one read holds at most 1073741823",
+					() -> range(dict, ValueColumn.DECIMAL, 0, 1L << 30));
+			// The longest reads reach the dictionary, which has no such codes.
+			String outside = "code 54 is outside the dictionary (54 terms)";
+			assertRefused(outside, () -> range(dict, ValueColumn.INT, 0, (1L << 31) - 1));
+			assertRefused(outside, () -> range(dict, ValueColumn.DECIMAL, 0, (1L << 30) - 1));
+		}
+	}
+
+	private static void assertOtherColumn(String message, Callable<?> accessor) {
+		assertEquals(message, assertThrows(IllegalStateException.class, accessor::call).getMessage());
+	}
+
+	/** An accessor of another column's type is refused, naming the column and the accessor that reads it. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void anAccessorReadsItsColumnsOnly(boolean inMemory) {
+		try (VortexRdfStore store = open(inMemory)) {
+			TermDictionary dict = store.dictionary().get();
+			CodeValues date = range(dict, ValueColumn.DATE, 20, 25);
+			String ints = "the values of a DATE column are read with ints(), not ";
+			assertOtherColumn(ints + "longs()", date::longs);
+			assertOtherColumn(ints + "booleans()", date::booleans);
+			assertOtherColumn(ints + "decimalWords()", date::decimalWords);
+			assertOtherColumn(ints + "floats()", date::floats);
+			assertOtherColumn(ints + "doubles()", date::doubles);
+			assertOtherColumn(ints + "shorts()", date::shorts);
+			assertOtherColumn(ints + "decimal()", () -> date.decimal(0));
+			assertOtherColumn(ints + "precision()", date::precision);
+			assertOtherColumn(ints + "scale()", date::scale);
+			CodeValues decimal = range(dict, ValueColumn.DECIMAL, 8, 11);
+			assertOtherColumn("the values of a DECIMAL column are read with decimalWords(), not longs()",
+					decimal::longs);
+			assertOtherColumn("the values of a DECIMAL column are read with decimalWords(), not ints()", decimal::ints);
+		}
+	}
+
+	/** Every column of the enum is one the library reads. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void everyColumnIsKnownToTheLibrary(boolean inMemory) {
+		try (VortexRdfStore store = open(inMemory)) {
+			TermDictionary dict = store.dictionary().get();
+			for (ValueColumn column : ValueColumn.values()) {
+				CodeValues v = range(dict, column, 0, 54);
+				assertEquals(column, v.column());
+				assertEquals(54, v.length(), column.name());
+			}
+		}
+	}
+
+	/**
+	 * Four threads read values and ranges from the file while the store closes under them: every answer is whole, and
+	 * each thread is refused once the store is closed. The store closes once every thread has answered, and a thread stops
+	 * reading only at a refusal, so all four are reading when it does.
+	 */
+	@Test
+	void aValueReadRacingCloseAnswersOrIsRefused() {
+		int readers = 4;
+		ExecutorService threads = Executors.newFixedThreadPool(readers, task -> {
+			Thread thread = new Thread(task, "value reader");
+			thread.setDaemon(true);
+			return thread;
+		});
+		assertTimeoutPreemptively(Duration.ofSeconds(30), () -> {
+			VortexRdfStore store = open(false);
+			TermDictionary dict = store.dictionary().get();
+			CountDownLatch answered = new CountDownLatch(readers);
+			Callable<Integer> reader = () -> {
+				int answers = 0;
+				try {
+					while (true) {
+						CodeValues v = range(dict, ValueColumn.INT, 14, 20);
+						assertRows(ValueColumn.INT, new boolean[] { true, true, true, true, true, false }, v);
+						assertArrayEquals(new long[] { -7, 9, 10, 10, 9007199254740993L, 0 }, v.longs());
+						assertRanges(List.of(CodeRange.of(8, 10), CodeRange.of(13, 16)),
+								List.of(CodeRange.of(0, 1), CodeRange.of(12, 13), CodeRange.of(19, 20)),
+								dict.filterRanges(TermPredicate.of("num_lt", "10")));
+						if (answers++ == 0) {
+							answered.countDown();
+						}
+					}
+				} catch (IllegalStateException refusal) {
+					assertEquals("the store is closed", refusal.getMessage());
+					return answers;
+				} finally {
+					answered.countDown(); // a thread that failed is not waited for: its future tells why
+				}
+			};
+			List<Future<Integer>> reads = new ArrayList<>();
+			for (int i = 0; i < readers; i++) {
+				reads.add(threads.submit(reader));
+			}
+			answered.await();
+			store.close();
+			for (Future<Integer> read : reads) {
+				assertTrue(read.get() > 0, "a thread was refused before it answered");
+			}
+		});
+		threads.shutdown();
+	}
+
 	/** The calls that read the store are refused once it is closed; the list was copied out and still answers. */
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -239,6 +504,8 @@ class TypedDictionaryTest {
 		store.close();
 		assertThrows(IllegalStateException.class, dict::sections);
 		assertThrows(IllegalStateException.class, () -> dict.filterRanges(TermPredicate.of("num_lt", "10")));
+		assertThrows(IllegalStateException.class, () -> range(dict, ValueColumn.INT, 14, 20));
+		assertThrows(IllegalStateException.class, () -> dict.valuesOfCodes(ValueColumn.INT, new long[] { 14 }));
 		assertThrows(IllegalStateException.class, () -> sections.sectionOfCode(18));
 		assertThrows(IllegalStateException.class, () -> sections.find(TermClass.LANG_STRING, "en"));
 		assertThrows(IllegalStateException.class, () -> sections.find(TermClass.LANG_STRING, HALF));
@@ -262,6 +529,29 @@ class TypedDictionaryTest {
 				{ new String[] { "literal", "" }, none, longs }, // another class
 				{ iri, new String[] { "text" }, new long[] { 0, 1, 1, 0, 1 } } }) { // another column
 			assertThrows(VortexException.class, () -> TypeSections.read(answer), Arrays.deepToString(answer));
+		}
+	}
+
+	/** Values that drift from what the binding reads are its fault, not read as another column's. */
+	@Test
+	void valuesOfAnotherShapeAreAFault() {
+		boolean[] valid = { true };
+		int[] shape = { 3, 1 };
+		assertEquals(new BigDecimal("0.5"),
+				CodeValues.read(ValueColumn.DECIMAL, new Object[] { new long[] { 5, 0 }, valid, shape }).decimal(0));
+		for (Object[] answer : new Object[][] { { new long[] { 5 }, valid, shape }, // a word too few
+				{ new long[] { 5, 0 }, valid, null }, // no precision and scale
+				{ new long[] { 5, 0 }, valid, new int[] { 3 } }, // no scale
+				{ new int[] { 5, 0 }, valid, shape } }) { // another array
+			assertThrows(VortexException.class, () -> CodeValues.read(ValueColumn.DECIMAL, answer),
+					Arrays.deepToString(answer));
+		}
+		for (Object[] answer : new Object[][] { { new int[] { 5, 0 }, valid, null }, // a value too many
+				{ new long[] { 5 }, valid, null }, // another array
+				{ null, valid, null }, // no array
+				{ new int[] { 5 }, valid, shape } }) { // a precision and scale of no decimal
+			assertThrows(VortexException.class, () -> CodeValues.read(ValueColumn.DATE, answer),
+					Arrays.deepToString(answer));
 		}
 	}
 }

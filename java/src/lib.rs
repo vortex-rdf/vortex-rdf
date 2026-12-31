@@ -29,6 +29,7 @@ mod predicates;
 mod probes;
 mod sections;
 pub mod streams;
+mod values;
 
 use std::sync::atomic::Ordering;
 
@@ -607,6 +608,41 @@ pub extern "system" fn Java_org_vortexrdf_Native_langRange<'local>(
         let range = range.try_to_string(env)?;
         let matched = store(h).sections()?.lang_range(&range);
         sections::java_lang_range(env, matched)
+    })
+}
+
+/// The values the column `column` names holds for `codes`, a row a code in their order, as [`values::java_values`] lays
+/// them out. A negative code is the caller's error, as a candidate of [`Java_org_vortexrdf_Native_filterCodes`] is.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_valuesOfCodes<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+    column: JString<'local>,
+    codes: JLongArray<'local>,
+) -> JObjectArray<'local, JObject<'local>> {
+    call(&mut env, |env| {
+        let column = values::column(&column.try_to_string(env)?)?;
+        let codes = predicates::java_candidates(env, &codes)?;
+        let read = store(h).values_of_codes(column, &codes)?;
+        values::java_values(env, column, &read)
+    })
+}
+
+/// [`Java_org_vortexrdf_Native_valuesOfCodes`] for the codes `start` to `end`, exclusive, neither negative.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_valuesOfRange<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+    column: JString<'local>,
+    start: jlong,
+    end: jlong,
+) -> JObjectArray<'local, JObject<'local>> {
+    call(&mut env, |env| {
+        let column = values::column(&column.try_to_string(env)?)?;
+        let read = store(h).values_of_range(column, start as u64..end as u64)?;
+        values::java_values(env, column, &read)
     })
 }
 

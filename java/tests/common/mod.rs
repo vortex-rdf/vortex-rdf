@@ -4,12 +4,13 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 
 use futures::stream;
 use vortex_rdf_core::io::quads_stream_to_vortex_file;
 use vortex_rdf_core::{
-    CaseMap, FilterRanges, IndexType, LayoutStrategy, Probe, RawQuad, TermPredicate, TextOptions,
-    TypeSectionMap, VortexRdfStore,
+    CaseMap, CodeValues, FilterRanges, IndexType, LayoutStrategy, Probe, RawQuad, TermPredicate,
+    TextOptions, TypeSectionMap, ValueColumn, VortexRdfStore,
 };
 use vortex_rdf_jni::engine::Store;
 use vortex_rdf_jni::payload::{Limits, Payload};
@@ -752,6 +753,37 @@ pub fn reference_ranges(
         let dict = store.dict_reader().expect("a Dictionary store");
         runtime
             .block_on(dict.filter_ranges(&predicate))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// The values core's dictionary holds in `column` for a list of codes on the store at `path`, or its refusal's message:
+/// the tests' reference for `Store::values_of_codes`.
+pub fn reference_values_of_codes(
+    path: &str,
+    in_memory: bool,
+    column: ValueColumn,
+    codes: &[u64],
+) -> Result<CodeValues, String> {
+    with_reference(path, in_memory, |runtime, store| {
+        let dict = store.dict_reader().expect("a Dictionary store");
+        runtime
+            .block_on(dict.values_of_codes(column, codes))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// [`reference_values_of_codes`] over a range of codes: the tests' reference for `Store::values_of_range`.
+pub fn reference_values_of_range(
+    path: &str,
+    in_memory: bool,
+    column: ValueColumn,
+    codes: Range<u64>,
+) -> Result<CodeValues, String> {
+    with_reference(path, in_memory, |runtime, store| {
+        let dict = store.dict_reader().expect("a Dictionary store");
+        runtime
+            .block_on(dict.values_of_range(column, codes))
             .map_err(|e| e.to_string())
     })
 }

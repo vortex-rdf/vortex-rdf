@@ -163,6 +163,16 @@ final class Native {
 	static native Object[] langRange(long handle, String range);
 
 	/**
+	 * The values a column ({@link ValueColumn#spelling}) holds for codes, a row a code in their order, which
+	 * {@link CodeValues#read} reads: {the array of the column's type, two longs a row for a decimal, the low word first;
+	 * which rows hold a value (boolean[]); the decimal column's {precision, scale} (int[]), null for another column}.
+	 */
+	static native Object[] valuesOfCodes(long handle, String column, long[] codes);
+
+	/** {@link #valuesOfCodes} for the codes {@code start} to {@code end}, exclusive, neither negative. */
+	static native Object[] valuesOfRange(long handle, String column, long start, long end);
+
+	/**
 	 * Writes the first {@code maxRows} rows one probe keeps, at most, as {@code (s, p, o, g)} codes in native byte order,
 	 * from the start of the direct buffer; the rows written.
 	 */

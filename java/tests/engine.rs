@@ -4,14 +4,16 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use common::{
     Built, JAVA_LIMITS, Quad, as_refs, builds, filter_cases, filter_stores, in_base_order,
     patterns, probe, quads as make_quads, reference_filter, reference_quads, reference_ranges,
-    reference_sections, scan, term, typed_terms, write,
+    reference_sections, reference_values_of_codes, reference_values_of_range, scan, term,
+    typed_terms, write,
 };
 use vortex_rdf_core::{
-    CodePattern, IndexType, LayoutStrategy, Probe, TermPredicate, VortexRdfError,
+    CodePattern, IndexType, LayoutStrategy, Probe, TermPredicate, ValueColumn, VortexRdfError,
 };
 use vortex_rdf_jni::engine::Store;
 use vortex_rdf_jni::payload::{Limits, ROW_BYTES};
@@ -364,6 +366,64 @@ fn sections_and_filter_ranges_answer_as_the_dictionary_does() {
     }
 }
 
+/// The engine reads each value column as core's dictionary does, over every code as a range and over a list that
+/// neither ascends nor is unique, read from the file and from memory, and refuses a code outside the dictionary and a
+/// reversed range with its message.
+#[test]
+fn values_answer_as_the_dictionary_does() {
+    // Each column beside the number of typed terms with a value in it.
+    let columns = [
+        (ValueColumn::Boolean, 2),
+        (ValueColumn::Int, 5),
+        (ValueColumn::Decimal, 3),
+        (ValueColumn::Float, 1),
+        (ValueColumn::Double, 1),
+        (ValueColumn::Number, 1),
+        (ValueColumn::Datetime, 2),
+        (ValueColumn::Date, 3),
+        (ValueColumn::TzOffset, 3),
+    ];
+    assert_eq!(columns.map(|(column, _)| column), ValueColumn::ALL);
+    let dir = tempfile::tempdir().unwrap();
+    let (built, quads) = typed_terms();
+    let path = write(dir.path(), &built, &quads);
+    for in_memory in [false, true] {
+        let store = Store::open(&path, in_memory).unwrap();
+        for (column, valued) in columns {
+            let tag = format!("{column:?} (in memory: {in_memory})");
+            let of_range = |codes: Range<u64>| {
+                let got = store.values_of_range(column, codes.clone());
+                let got = got.map_err(|e| e.to_string());
+                let want = reference_values_of_range(&path, in_memory, column, codes);
+                assert_eq!(got, want, "{tag}");
+                got
+            };
+            let of_codes = |codes: &[u64]| {
+                let got = store.values_of_codes(column, codes);
+                let got = got.map_err(|e| e.to_string());
+                let want = reference_values_of_codes(&path, in_memory, column, codes);
+                assert_eq!(got, want, "{tag}");
+                got
+            };
+            let every = of_range(0..54).unwrap().validity;
+            assert_eq!((every.len(), every.true_count()), (54, valued), "{tag}");
+            assert_eq!(of_range(54..54).unwrap().validity.len(), 0, "{tag}");
+            let listed = of_codes(&[18, 14, 18, 19, 0]).unwrap();
+            assert_eq!(listed.validity.len(), 5, "{tag}");
+
+            let outside = "Invalid input: code 54 is outside the dictionary (54 terms)";
+            assert_eq!(of_codes(&[54]).unwrap_err(), outside, "{tag}");
+            assert_eq!(of_range(0..55).unwrap_err(), outside, "{tag}");
+            let end = 3;
+            assert_eq!(
+                of_range(5..end).unwrap_err(),
+                "Invalid input: the code range 5..3 ends before it starts",
+                "{tag}"
+            );
+        }
+    }
+}
+
 /// A missing file is an I/O error (the Java side raises `UncheckedIOException` for one); the default graph is
 /// `""`, a free graph is `None`.
 #[test]
@@ -547,6 +607,8 @@ fn a_store_without_a_dictionary_refuses_code_calls_only() {
         store.filter_codes(&TermPredicate::IsIri, &[0]).map(|_| ()),
         store.sections().map(|_| ()),
         store.filter_ranges(&TermPredicate::IsIri).map(|_| ()),
+        store.values_of_codes(ValueColumn::Int, &[0]).map(|_| ()),
+        store.values_of_range(ValueColumn::Int, 0..1).map(|_| ()),
     ] {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("no term dictionary"), "{error}");

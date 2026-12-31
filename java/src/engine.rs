@@ -7,13 +7,14 @@
 //! As in the Python bindings the default graph is spelled `""`, which is also how a pattern selects it. A term
 //! code is the store's own, starting at 0.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_buffer::Buffer;
 use vortex_rdf_core::blocking::{Batch, Token, pull, runtime};
 use vortex_rdf_core::{
-    DictReader, DictSnapshot, FilterRanges, KindRanges, Probe, QuadColumn, Result, TermPredicate,
-    TypeSectionMap, VortexRdfError, VortexRdfStore,
+    CodeValues, DictReader, DictSnapshot, FilterRanges, KindRanges, Probe, QuadColumn, Result,
+    TermPredicate, TypeSectionMap, ValueColumn, VortexRdfError, VortexRdfStore,
 };
 
 use crate::payload::{Limits, Payload, ROW_BYTES, encode_lookup, write_rows};
@@ -273,6 +274,23 @@ impl Store {
         match &self.resident {
             Some(dict) => dict.filter_ranges(predicate),
             None => runtime().block_on(self.dict()?.filter_ranges(predicate)),
+        }
+    }
+
+    /// The values `column` holds for `codes`, a row a code in their order, in any order and with repeats
+    /// ([`DictSnapshot::values_of_codes`]): null where the code has no value in the column.
+    pub fn values_of_codes(&self, column: ValueColumn, codes: &[u64]) -> Result<CodeValues> {
+        match &self.resident {
+            Some(dict) => dict.values_of_codes(column, codes),
+            None => runtime().block_on(self.dict()?.values_of_codes(column, codes)),
+        }
+    }
+
+    /// [`values_of_codes`](Self::values_of_codes) over every code of a range, ascending.
+    pub fn values_of_range(&self, column: ValueColumn, codes: Range<u64>) -> Result<CodeValues> {
+        match &self.resident {
+            Some(dict) => dict.values_of_range(column, codes),
+            None => runtime().block_on(self.dict()?.values_of_range(column, codes)),
         }
     }
 

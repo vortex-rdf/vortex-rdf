@@ -7,10 +7,11 @@ import java.util.Objects;
 
 /**
  * The terms of a store of the {@code dictionary} layout, by code: the translation between a term's N-Triples
- * spelling and the integer the store's columns hold, and SPARQL conditions on terms tested over their codes
- * ({@link #filterCodes}, {@link #filterRanges}), which rank them by type ({@link #sections}). Obtained from
- * {@link VortexRdfStore#dictionary()}; it lives as long as the store and fails with {@link IllegalStateException} after
- * it is closed. A file store reads terms from the mapped file on demand.
+ * spelling and the integer the store's columns hold, SPARQL conditions on terms tested over their codes
+ * ({@link #filterCodes}, {@link #filterRanges}), which rank them by type ({@link #sections}), and the values of literals
+ * ({@link #valuesOfCodes}, {@link #valuesOfRange}). Obtained from {@link VortexRdfStore#dictionary()}; it lives as long
+ * as the store and fails with {@link IllegalStateException} after it is closed. A file store reads terms and values from
+ * the mapped file on demand.
  */
 public final class TermDictionary {
 	/**
@@ -260,6 +261,49 @@ public final class TermDictionary {
 	 */
 	public TypeSections sections() {
 		return new TypeSections(store, TypeSections.read(store.call(Native::sections)));
+	}
+
+	/**
+	 * {@return the values a column holds for a list of codes, a row a code in the list's order} The codes may come in any
+	 * order and repeat. A row is null where its code has no value in the column: a code in a section's tail, a code in a
+	 * section of another column or of none, and every code for a column the dictionary does not hold. No term is decoded.
+	 * Equal values keep separate codes (the integers {@code "10"} and {@code "010"}, one instant in two timezones), so a
+	 * read by code is exact per term. One native call. An array holds the rows, so a {@link ValueColumn#DECIMAL} read,
+	 * whose array holds two {@code long}s a row, has at most 1073741823 rows; a longer list is read in parts.
+	 *
+	 * @param column the column to read: the one {@link TypeSection#column} names for a section, or
+	 *     {@link ValueColumn#TZ_OFFSET}
+	 * @param codes the codes to read
+	 * @throws IllegalArgumentException if a code is negative or outside the dictionary, or if the read has more rows than
+	 *     an array holds, which is refused before anything is read
+	 */
+	public CodeValues valuesOfCodes(ValueColumn column, long[] codes) {
+		Objects.requireNonNull(column, "column");
+		Objects.requireNonNull(codes, "codes");
+		CodeValues.checkRows(column, codes.length);
+		return CodeValues.read(column, store.call(h -> Native.valuesOfCodes(h, column.spelling(), codes)));
+	}
+
+	/**
+	 * {@return the values a column holds for a range of codes, a row for every code, ascending} The rows are those
+	 * {@link #valuesOfCodes} answers for the range's codes, null rows included. Inside a section's
+	 * {@link TypeSection#valued} range every row of the section's column is set and none descends, so a caller can search
+	 * it, but in a section of dates with a timezone: their days may descend, and what ascends is the first moment,
+	 * {@code date * 1440 - tz_offset} in minutes. One native call. An array holds the rows, so a read has at most
+	 * {@link Integer#MAX_VALUE} of them, or 1073741823 of {@link ValueColumn#DECIMAL}, whose array holds two
+	 * {@code long}s a row; a longer range is read in parts.
+	 *
+	 * @param column the column to read, as {@link #valuesOfCodes} takes it
+	 * @param codes the codes to read; an empty range inside the dictionary, or at its end, has no row
+	 * @throws IllegalArgumentException if the range ends before it starts or reaches outside the dictionary, or if it has
+	 *     more codes than an array holds rows, which is refused before anything is read
+	 */
+	public CodeValues valuesOfRange(ValueColumn column, CodeRange codes) {
+		Objects.requireNonNull(column, "column");
+		Objects.requireNonNull(codes, "codes");
+		CodeValues.checkRows(column, codes.end() - codes.start());
+		return CodeValues.read(column,
+				store.call(h -> Native.valuesOfRange(h, column.spelling(), codes.start(), codes.end())));
 	}
 
 	/** {@return the code ranges of the term kinds} Terms of a kind are contiguous, so a code's kind is a range check. */

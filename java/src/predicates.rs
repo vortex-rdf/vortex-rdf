@@ -36,7 +36,8 @@ pub(crate) fn java_predicate(
     predicate(&texts, &as_strs, call)
 }
 
-/// The term codes of a call's candidate `long`s.
+/// The term codes of a call's `long`s, the candidates of a filter or the codes `valuesOfCodes` reads; a negative one is
+/// the caller's input.
 pub(crate) fn java_candidates(
     env: &Env<'_>,
     codes: &JLongArray<'_>,
