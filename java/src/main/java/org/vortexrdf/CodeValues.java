@@ -18,6 +18,9 @@ public final class CodeValues {
 	/** The 64 bits of a word, which make a {@code long} unsigned. */
 	private static final BigInteger WORD = BigInteger.ONE.shiftLeft(Long.SIZE).subtract(BigInteger.ONE);
 
+	/** The most elements an array has: a JVM may refuse one within a few elements of {@link Integer#MAX_VALUE}. */
+	private static final int MAX_ARRAY = Integer.MAX_VALUE - 8;
+
 	/** The array a column's values cross in, and the accessor that hands it out. */
 	private enum Rows {
 		BOOLEANS("booleans", boolean[].class, 1),
@@ -88,7 +91,7 @@ public final class CodeValues {
 
 	/** Refuses a read of more rows than the array of {@code column} holds. */
 	static void checkRows(ValueColumn column, long rows) {
-		int most = Integer.MAX_VALUE / Rows.of(column).width;
+		int most = MAX_ARRAY / Rows.of(column).width;
 		if (rows > most) {
 			throw new IllegalArgumentException(rows + " rows of " + column + ", where one read holds at most " + most
 					+ ": read the codes in parts");

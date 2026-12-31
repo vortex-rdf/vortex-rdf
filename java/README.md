@@ -218,7 +218,7 @@ for (TypeSection section : dict.sections().sectionsOfClass(TermClass.NUMERIC)) {
 
 - One accessor reads a column's values, as the array of its type, a value a row: `booleans()` for `BOOLEAN`; `longs()` for `INT`, and for `DATETIME` in microseconds from 1970 (in UTC where the dateTime has a timezone, else in local time); `floats()` for `FLOAT`; `doubles()` for `DOUBLE` and `NUMBER`; `ints()` for `DATE`, in days from 1970, the day as written; `shorts()` for `TZ_OFFSET`, in minutes east of UTC. Another column's accessor raises `IllegalStateException`. `validity()` tells a null row, which holds 0 or `false`, from a value.
 - A `DECIMAL` is a signed 128-bit whole number of 10^-`scale()`: `decimal(row)` is the exact `BigDecimal`, `null` at a null row, and `decimalWords()` the numbers themselves, two longs a row, the low word first.
-- A code outside the dictionary, a negative one or a reversed range raises `IllegalArgumentException`, and so does a read of more rows than an array holds: `Integer.MAX_VALUE`, or half of it for `DECIMAL`. Read such a range in parts.
+- A code outside the dictionary, a negative one or a reversed range raises `IllegalArgumentException`, and so does a read of more rows than an array holds: 2147483639, or 1073741819 for `DECIMAL`. Read such a range in parts.
 
 ## Streaming a match
 

@@ -390,14 +390,14 @@ class TypedDictionaryTest {
 	void aReadLongerThanAnArrayIsRefused(boolean inMemory) {
 		try (VortexRdfStore store = open(inMemory)) {
 			TermDictionary dict = store.dictionary().get();
-			assertRefused("2147483648 rows of INT, where one read holds at most 2147483647",
-					() -> range(dict, ValueColumn.INT, 0, 1L << 31));
-			assertRefused("1073741824 rows of DECIMAL, where one read holds at most 1073741823",
-					() -> range(dict, ValueColumn.DECIMAL, 0, 1L << 30));
+			assertRefused("2147483640 rows of INT, where one read holds at most 2147483639",
+					() -> range(dict, ValueColumn.INT, 0, 2147483640L));
+			assertRefused("1073741820 rows of DECIMAL, where one read holds at most 1073741819",
+					() -> range(dict, ValueColumn.DECIMAL, 0, 1073741820L));
 			// The longest reads reach the dictionary, which has no such codes.
-			String outside = "code 54 is outside the dictionary (54 terms)";
-			assertRefused(outside, () -> range(dict, ValueColumn.INT, 0, (1L << 31) - 1));
-			assertRefused(outside, () -> range(dict, ValueColumn.DECIMAL, 0, (1L << 30) - 1));
+			String outside = "Invalid input: code 54 is outside the dictionary (54 terms)";
+			assertRefused(outside, () -> range(dict, ValueColumn.INT, 0, 2147483639L));
+			assertRefused(outside, () -> range(dict, ValueColumn.DECIMAL, 0, 1073741819L));
 		}
 	}
 

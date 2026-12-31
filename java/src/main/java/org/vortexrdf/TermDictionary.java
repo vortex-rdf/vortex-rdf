@@ -269,7 +269,7 @@ public final class TermDictionary {
 	 * section of another column or of none, and every code for a column the dictionary does not hold. No term is decoded.
 	 * Equal values keep separate codes (the integers {@code "10"} and {@code "010"}, one instant in two timezones), so a
 	 * read by code is exact per term. One native call. An array holds the rows, so a {@link ValueColumn#DECIMAL} read,
-	 * whose array holds two {@code long}s a row, has at most 1073741823 rows; a longer list is read in parts.
+	 * whose array holds two {@code long}s a row, has at most 1073741819 rows; a longer list is read in parts.
 	 *
 	 * @param column the column to read: the one {@link TypeSection#column} names for a section, or
 	 *     {@link ValueColumn#TZ_OFFSET}
@@ -290,8 +290,8 @@ public final class TermDictionary {
 	 * {@link TypeSection#valued} range every row of the section's column is set and none descends, so a caller can search
 	 * it, but in a section of dates with a timezone: their days may descend, and what ascends is the first moment,
 	 * {@code date * 1440 - tz_offset} in minutes. One native call. An array holds the rows, so a read has at most
-	 * {@link Integer#MAX_VALUE} of them, or 1073741823 of {@link ValueColumn#DECIMAL}, whose array holds two
-	 * {@code long}s a row; a longer range is read in parts.
+	 * 2147483639 of them, or 1073741819 of {@link ValueColumn#DECIMAL}, whose array holds two {@code long}s a row; a
+	 * longer range is read in parts.
 	 *
 	 * @param column the column to read, as {@link #valuesOfCodes} takes it
 	 * @param codes the codes to read; an empty range inside the dictionary, or at its end, has no row
