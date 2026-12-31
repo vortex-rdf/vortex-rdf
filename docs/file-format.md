@@ -935,7 +935,7 @@ selection and probes needed to query them.
 | `quad-source` child | `base: ArrayRef` holds the columns in one struct. A build [compresses integer columns](serialization.md#10-adopting-a-build-in-memory); a load can reuse the file encodings. Shared wrappers can retain decoded values for later bulk reads. |
 | `quads_sorted` | the `IsSorted` stamp on the `s` column |
 | `index:*` children | `components: Arc<[IndexComponent]>` — the same rows under the same column names, in their key order; adopted from bytes they stay deferred until first use |
-| `dictionary` child | A resident dictionary keeps the compressed terms, chunk bounds, type section map and [value columns](#53-the-value-columns): up to eight bytes per term with a value, or sixteen for a decimal. The first lookup in a chunk builds its [search samples](#54-how-it-is-stored). |
+| `dictionary` child | A resident dictionary keeps the compressed terms, chunk bounds, type section map and [value columns](#53-the-value-columns): up to eight bytes per term with a value, sixteen for a decimal, or ten for a dateTime with a timezone. The first lookup in a chunk builds its [search samples](#54-how-it-is-stored). |
 | `stats:predicates` child | `PredicateStats` holds counts shared by every view. |
 | — | `probes: StructProbes` — encoded-search probes resolved once over the base's columns, shared by every view |
 | — | the source's `selection` and the base's `serve` — a view's restrictions ([matching.md §1](matching.md#1-what-a-match-produces)) |
