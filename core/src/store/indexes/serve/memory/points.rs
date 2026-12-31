@@ -82,9 +82,7 @@ impl PointRows {
     /// in the component and its value in `codes` (one a row, as
     /// [`read`](Self::read) fills it), in order: one loop over the codes
     /// beside a range's, each run's or the listed positions, inlined into
-    /// the pass. Over 4,000-row runs a pass took 1.4 times the instructions
-    /// with this called out of line, and 2.2 times looking each code up by
-    /// its index beside chained iterators over the runs.
+    /// the pass.
     #[inline(always)]
     pub(super) fn each_coded(
         &self,

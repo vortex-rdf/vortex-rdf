@@ -54,20 +54,12 @@ use crate::store::view::selection::{RowSelection, SelectedRows};
 /// too, and enough that comparing a morsel outweighs taking it.
 pub(crate) const MORSEL_ROWS: usize = 1 << 17;
 
-/// The morsels a mask scan of one equality spreads from: sixteen, two
-/// million rows. Such a scan is bound by memory more than by the cores:
-/// over a million rows it takes 0.4 to 0.9 ms on one thread and from 0.8 to
-/// 1.2 times that spread, so short of this gate starting and joining the
-/// helpers costs about what they save. The scan compares its columns one
-/// after another, so one of more equalities spreads from this many morsels
-/// divided by them, rounded up ([`mask_scan_min_morsels`]), and from two at
-/// least ([`Scan::min_morsels`]): eight for two, six for three, two for
-/// eight or more.
+/// Minimum work for a parallel mask scan, in morsels of one equality.
+/// Each additional equality adds a column pass, so [`mask_scan_min_morsels`]
+/// divides this threshold by the number of equalities.
 pub(crate) const MASK_SCAN_MIN_MORSELS: usize = 16;
 
-/// The morsels the typed loop spreads from: four, half a million rows,
-/// which it tests for two equalities in 0.7 to 0.9 ms on one thread and in
-/// about 0.6 times that spread.
+/// Minimum number of morsels for a parallel typed scan.
 pub(crate) const TYPED_LOOP_MIN_MORSELS: usize = 4;
 
 /// The morsels a mask scan of `equalities` spreads from
@@ -145,17 +137,11 @@ impl Scan {
     }
 }
 
-/// The most helpers a compare leases: seven, eight threads with its
-/// caller's. Helpers start one after another, at tens of microseconds
-/// each, and a scan bound by memory gains little from more, so a host of
-/// more cores leaves the rest to its queries' other work.
+/// Cap helper threads to limit startup overhead and memory contention.
 pub(crate) const MAX_HELPERS: usize = 7;
 
-/// The part of a morsel a compare's caller answers alone before leasing
-/// helpers: a quarter, 32,768 rows, about 15 to 30 µs of a mask scan and 45
-/// to 55 µs of the typed loop, in which compares starting with it count in.
-/// A whole morsel kept compares started together apart no better, and
-/// slowed a lone compare by a tenth.
+/// Process one quarter of a morsel before requesting helpers. This gives
+/// concurrent scans time to register with the thread budget.
 pub(crate) const FIRST_PIECE_PART: usize = 4;
 
 /// The name of a helper thread.

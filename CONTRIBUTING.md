@@ -30,9 +30,9 @@ clone to match CI.
 
 The documents under `docs/` (and the READMEs) link into the source with
 `path#Lnn` anchors. `scripts/check-doc-anchors.sh` verifies every relative
-markdown link in `README.md`, `CONTRIBUTING.md`, `docs/*.md`, `js/README.md`,
-`python/README.md`, `js/bench/README.md`, `python/bench/README.md` and
-`encoded-search/README.md`: the
+markdown link in `README.md`, `CONTRIBUTING.md`, `docs/*.md`,
+`encoded-search/README.md` and the Java, JavaScript and Python READMEs
+(including their benchmark guides): the
 target file exists, an anchored line is within the file, and every line anchor
 names what it points at, which has to appear on the anchored lines: the link's
 label when it is a single backticked identifier, else the link's title, else the
@@ -44,11 +44,10 @@ point at, and re-point the anchors it reports.
 
 The root `README.md` is a front page: it links only into `docs/`, the binding
 READMEs and this file, never into `core/src`, so it needs no regeneration when
-code moves. Its Rust snippets are compiled as doctests of `vortex-rdf-core`
-(`cargo test -p vortex-rdf-core --doc`); its Python, JavaScript and Java
-snippets are byte-identical copies of the Quick start blocks in
-`python/README.md`, `js/README.md` and `java/README.md`, so change those first
-and copy.
+code moves. Its Rust example is compiled as a doctest of `vortex-rdf-core`
+(`cargo test -p vortex-rdf-core --doc`). For Python, JavaScript and Java it
+links to the Quick start section of the binding's README. The script above does
+not check links to headings, so keep that heading in all three.
 
 ## Measuring the keep planner
 
@@ -59,16 +58,14 @@ question the same-path cases ask: each read once under the planner's own picks
 and once under each other pick of every question it asked, one kind of
 question at a time, under each index set, read into memory and off its file,
 in a store of 2,000 products and one of 250,000. Run it in release, under the
-allocator settings the [README](README.md) gives for glibc:
+[allocator settings for glibc](docs/matching.md#memory-on-linux-with-glibc):
 
 ```sh
 GLIBC_TUNABLES=glibc.malloc.trim_threshold=67108864:glibc.malloc.top_pad=16777216:glibc.malloc.mmap_threshold=33554432 \
   cargo test --release -p vortex-rdf-core --lib calibration -- --ignored --nocapture
 ```
 
-On glibc's defaults, large reads fault their buffers in again and can run
-twice as slow, so times taken under two settings do not compare. The report
-states the setting it ran under.
+Use the same allocator settings for both runs. The report records them.
 
 `VORTEX_CALIBRATION_PRODUCTS` replaces the two sizes with its own, separated by
 commas (`VORTEX_CALIBRATION_PRODUCTS=2000` runs in seconds once built). For

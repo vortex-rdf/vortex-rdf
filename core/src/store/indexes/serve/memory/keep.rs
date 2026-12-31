@@ -166,9 +166,8 @@ impl InMemoryServePlan {
 /// that passes: none of a skipped part, every row of a taken one, read
 /// nowhere, and the rows of a tested one whose code `probe` reads there
 /// `admits`, the codes read a piece at a time into one buffer
-/// ([`codes_in_pieces`]). `admits` is moved in, not borrowed: through a
-/// reference, what it captures is read again at every row, and a pass
-/// costs about 1.6 times as many instructions.
+/// ([`codes_in_pieces`]). Move `admits` into the loop to avoid reloading
+/// its captured values at each row.
 fn kept_in_parts(
     span: &ServedSpan,
     parts: &Parts,
@@ -394,8 +393,6 @@ fn kept_in_piece(
     rows.read(first, codes);
     observe!(ServedPassRead(codes.len()));
     rows.observe_runs();
-    // A plain loop: `extend` over a filter of the rows costs about 1.7 times
-    // as much a row.
     for (k, &code) in codes.iter().enumerate() {
         if admits(0, code) {
             kept.push(k);

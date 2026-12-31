@@ -21,6 +21,12 @@ fn shape(plan: &RunReads) -> Vec<(char, usize)> {
 /// its name, its runs, and the reads planned for them.
 type Case = (&'static str, Vec<Range<usize>>, Vec<(char, usize)>);
 
+#[test]
+#[should_panic(expected = "too many rows in runs")]
+fn overlapping_ranges_cannot_wrap_the_total_row_count() {
+    RunReads::new([0..usize::MAX, 0..1]);
+}
+
 /// A plan reads each run of at least `WHOLE_RUN_MIN_ROWS` rows whole and
 /// lists each stretch of shorter runs between them at its rows, whatever
 /// order the runs come in; an empty run plans nothing, and a stretch goes

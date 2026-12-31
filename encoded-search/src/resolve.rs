@@ -1,7 +1,5 @@
-//! Resolution of an encoded array into a probe tree: downcasts and metadata
-//! reads only, with no child decoded and no `ExecutionCtx` created. Any node
-//! outside the supported set, any nullable or non-unsigned-integer dtype,
-//! and any non-host buffer declines the whole tree.
+//! Resolve a host array into a borrowed probe tree without an `ExecutionCtx`.
+//! An unsupported child makes the whole tree unsupported.
 
 use vortex_array::ArrayRef;
 use vortex_array::arrays::chunked::ChunkedArrayExt as _;

@@ -142,24 +142,17 @@ impl VortexRdfStore {
         }
     }
 
-    /// The row count of one probe's match through the general match, its
-    /// window included, counted as its view: with a limit,
-    /// [`size_capped`](Self::size_capped) at `offset + limit`, which stops
-    /// reading at the cap, less the offset; without one, [`size`](Self::size)
-    /// less the offset, a located index run leaving its ids to the count.
+    /// Count the general match up to the end of the window, then subtract
+    /// the offset. A zero limit needs no matches, regardless of the offset.
     pub(crate) async fn matched_count(&self, probe: &Probe) -> Result<usize> {
-        let need = IdsNeed::CountOrWindow {
-            reach: probe.reach(),
-        };
+        let reach = probe.reach();
+        let need = IdsNeed::CountOrWindow { reach };
         let view = self.run_pattern_and_keeps(probe, need, true).await?;
-        match probe.limit {
-            // An offset consumes rows before the cap counts them.
-            Some(limit) => Ok(view
-                .size_capped(probe.offset.saturating_add(limit))
-                .await?
-                .saturating_sub(probe.offset)),
-            None => Ok(view.size().await?.saturating_sub(probe.offset)),
-        }
+        let count = match probe.limit {
+            Some(_) => view.size_capped(reach).await?,
+            None => view.size().await?,
+        };
+        Ok(count.saturating_sub(probe.offset))
     }
 
     /// The [`view_statistics`](Self::view_statistics) of one probe's view,
@@ -415,14 +408,8 @@ impl VortexRdfStore {
         Ok(Some(Coded::Codes(Box::new(coded))))
     }
 
-    /// The probe as the reads take it when [`coded`](Self::coded) has nothing
-    /// to look up: one binding codes alone, its keeps of one code bound where
-    /// they bind ([`keep_bindings`](Self::keep_bindings)), or one on a view
-    /// no located run reads ([`can_locate`](Self::can_locate)). The reads ask
-    /// it first, and inline it, so such a probe (every search by codes is
-    /// one) builds and polls no lookup future: awaited for every probe, that
-    /// future cost a search through the Java binding 64 to 80 instructions,
-    /// up to 0.8% (callgrind).
+    /// Skip the dictionary lookup future for code-only probes and views
+    /// without a located read. Bind eligible single-code keeps directly.
     #[inline]
     fn coded_as_given<'p>(&self, probe: &'p Probe) -> Option<Coded<'p>> {
         if probe.code_pattern().is_none() {

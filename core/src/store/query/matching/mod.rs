@@ -292,10 +292,8 @@ fn fold_row_ids(
 
 /// The narrowest pending run whose match, built for its rows, names its
 /// pattern, so that a match chained on its view is one match of both
-/// patterns ([`VortexRdfStore::match_both`]): copying the pattern's terms
-/// costs about what computing a thousand of the run's ids does (a few
-/// allocations, some 2,000 instructions), and a run of unknown width (a file
-/// run the resolver did not locate) would cost a scan of the index child.
+/// patterns ([`VortexRdfStore::match_both`]). Skip copying the pattern
+/// for small runs; keep it when the alternative is an index scan.
 const CHAIN_MIN_ROWS: usize = 1_024;
 
 /// Selection size below which a view the subject search already narrowed

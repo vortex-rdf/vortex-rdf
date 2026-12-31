@@ -140,12 +140,8 @@ export function genDataset(n: number, opts: DatasetOpts = {}): Quad[] {
     return out;
 }
 
-/** Flatten every string of `quads` in place, by encoding it once.
- *
- *  The generator's template strings are V8 ropes, and the first build to encode
- *  them flattened them all. That cost +165 MB of live JS heap at 2^20 rows and
- *  2.4x that build's time. Running the encoder here, the same call `packQuads`
- *  makes, moves that cost out of every timed build. */
+/** Encode each term once so the first timed build does not pay for
+ *  flattening V8's concatenated strings. */
 export function flattenTerms(quads: readonly Quad[]): void {
     const enc = new TextEncoder();
     const scratch = new Uint8Array(4096);

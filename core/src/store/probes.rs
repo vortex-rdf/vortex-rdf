@@ -108,11 +108,8 @@ const ZEROED_BUFFER_VALUES: usize = 16_384;
 
 /// `len` codes or row ids, all zero, for a probe to read into.
 ///
-/// A short list's zeros are written here ([`filled`]): until glibc 2.41,
-/// `calloc` passed the thread's cache of freed blocks by, which costs a few
-/// hundred instructions a list, and a probe of a few rows makes one a
-/// column. A long list ([`ZEROED_BUFFER_VALUES`]) is allocated zeroed, so
-/// that pages the system hands out zeroed are written once, by the read.
+/// Fill short lists directly ([`filled`]). For longer lists, request
+/// zeroed memory so the allocator can use pages the OS already cleared.
 #[inline]
 pub(crate) fn probe_buffer(len: usize) -> Vec<u64> {
     if len < ZEROED_BUFFER_VALUES {

@@ -158,12 +158,8 @@ pub(crate) struct StoreComponentDescriptor {
     /// component; unknown optional components are skipped.
     pub(crate) required: bool,
     /// Whether the component's sort-key columns are *globally* sorted, not
-    /// merely per chunk. Written `true` for every index child and the
-    /// dictionary, which are sorted by definition: this version's readers
-    /// search an index child whatever the flag says (a writer that leaves one
-    /// out of order writes a wrong file), while the term resolvers of 0.14
-    /// and earlier search one only when it is set (their located code runs
-    /// never read it). Absent decodes as `false`.
+    /// merely per chunk. Indexes must be sorted even when this flag is
+    /// `false` or absent: readers use binary search without checking it.
     pub(crate) sorted: bool,
     /// Dictionary children only: whether every IRI term (every term starting
     /// with `<`) is spelled `<`, its text, `>`. Provenance like `sorted`,

@@ -373,6 +373,13 @@ async fn test_cutting_window_over_a_filter_stops_early() {
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let p0 = iri("p0");
     let view = matched_view(&store, None, Some(&p0), None, None).await;
+    {
+        let rec = Recorder::start();
+        let empty = view.window(usize::MAX, 0).await.unwrap();
+        assert_eq!(empty.view_statistics().rows, RowCountHint::exact(0));
+        assert_eq!(rec.count(&Event::SplitSpawned), 0);
+        assert_eq!(rec.count(&Event::SplitEvaluated), 0);
+    }
     let rows = row_list(&view).await;
     let limit = 64;
     // `p0` is on every third row: the splits whose matches reach the limit.
