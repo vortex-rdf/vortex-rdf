@@ -225,8 +225,10 @@ fn keep_ranges(spec: &JsValue) -> Result<Option<Vec<Range<TermCode>>>, JsValue> 
 }
 
 /// The codes of a list, an array or a `Float64Array`, in its order; `None`
-/// for a value of another shape. `what` names the value in messages, as in
-/// "a keep code is a number".
+/// for a value of another shape. `what` is a singular noun phrase with its
+/// article ("a keep", "a value read's"), which names the value in the
+/// `TypeError`s, as in "a keep code is a number"; the `RangeError` of a
+/// number that is no code does not carry it.
 pub(crate) fn code_list(spec: &JsValue, what: &str) -> Result<Option<Vec<TermCode>>, JsValue> {
     if Array::is_array(spec) {
         let items = spec.unchecked_ref::<Array>().iter();
@@ -248,8 +250,10 @@ pub(crate) fn code_list(spec: &JsValue, what: &str) -> Result<Option<Vec<TermCod
 
 /// The half-open code range of an object `{ start, end }`, as written: it may
 /// be reversed. `None` for a value that is no object, a list or another view
-/// of an `ArrayBuffer`. `what` names the value in messages, as in "a keep
-/// range has a start and an end".
+/// of an `ArrayBuffer`. `what` is a singular noun phrase with its article
+/// ("a keep", "a value read's"), which names the value in the `TypeError`s,
+/// as in "a keep range has a start and an end"; the `RangeError` of a number
+/// that is no code does not carry it.
 pub(crate) fn code_range(spec: &JsValue, what: &str) -> Result<Option<Range<TermCode>>, JsValue> {
     if !spec.is_object() || Array::is_array(spec) || ArrayBuffer::is_view(spec) {
         return Ok(None);

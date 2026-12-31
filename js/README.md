@@ -182,6 +182,29 @@ if (integers) {
 }
 ```
 
+### Values by code
+
+`valuesOfCodes(column, codes)` reads the values of literals by code, a row a code in the list's order, so an aggregate or an expression takes a number or a date with no term decoded; `valuesOfRange(column, { start, end })` reads them for a range of codes:
+
+```javascript
+const ages = store.matchCodes(null, foafAge, null, null);
+const { length, values, validity } = dict.valuesOfCodes('int', ages.o);  // values is a BigInt64Array
+let sum = 0n, count = 0;
+for (let row = 0; row < length; row++) {
+  if (validity[row]) {  // 0 where the code has no value in the column
+    sum += values[row];
+    count++;
+  }
+}
+
+// A whole section's values, in value order.
+for (const section of dict.sectionsOfClass('numeric')) {
+  dict.valuesOfRange(section.column, section.valued);
+}
+```
+
+The answer is a plain object that JS owns, with nothing to free. `values` is the typed array of the column's type, 0 at a null row: BigInts for `int` and for `datetime` (microseconds from 1970), so that no value rounds. A `decimal` is a 128-bit whole number of 10^-`scale`, as two BigInts a row, the low word first: row `i`'s is `(values[2 * i + 1] << 64n) | BigInt.asUintN(64, values[2 * i])`. The `ValueArrays` type documents each column's array and unit. An unknown column, a code outside the dictionary or a reversed range throws a `TypeError`.
+
 ## Build options
 
 `fromString`, `fromQuads` and `serializeRdf` accept an optional `BuildOptions` object; every field is optional. Quads are always sorted by subject → predicate → object → graph while the columnar array is built — that global order is what gives subject lookups their binary search and what every secondary index routes against. The wasm build sorts in memory (WebAssembly has no filesystem for an out-of-core builder) and takes no builder option.

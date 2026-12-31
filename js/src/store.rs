@@ -30,6 +30,7 @@ use crate::probes::{batch_signal, chunk_probe, parse_probes, read_probe, type_of
 use crate::resolve_now;
 use crate::sections::{lang_sections, parse_class, section_array, section_object};
 use crate::terms::{pattern_probe, quad_arg};
+use crate::values::{parse_codes, parse_column, parse_range, values_object};
 
 #[wasm_bindgen(module = "/js-snippets/lazy-rdf.js")]
 extern "C" {
@@ -188,6 +189,26 @@ impl TermDict {
         let predicate = parse_predicate(&predicate)?;
         let ranges = self.snapshot.filter_ranges(&predicate).map_err(core_err)?;
         filter_ranges_object(&ranges)
+    }
+
+    /// Takes the column and the codes as `JsValue`s, uncoerced, as
+    /// [`decode`](Self::decode) takes its code.
+    #[wasm_bindgen(js_name = valuesOfCodes)]
+    pub fn values_of_codes(&self, column: JsValue, codes: JsValue) -> Result<JsValue, JsValue> {
+        let column = parse_column(&column)?;
+        let codes = parse_codes(&codes)?;
+        let read = self.snapshot.values_of_codes(column, &codes);
+        values_object(column, &read.map_err(core_err)?)
+    }
+
+    /// Takes the column and the range uncoerced, as
+    /// [`values_of_codes`](Self::values_of_codes) does.
+    #[wasm_bindgen(js_name = valuesOfRange)]
+    pub fn values_of_range(&self, column: JsValue, codes: JsValue) -> Result<JsValue, JsValue> {
+        let column = parse_column(&column)?;
+        let codes = parse_range(&codes)?;
+        let read = self.snapshot.values_of_range(column, codes);
+        values_object(column, &read.map_err(core_err)?)
     }
 }
 

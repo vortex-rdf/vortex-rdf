@@ -205,8 +205,8 @@ answers sections, each of which has its `index`.
 | `TypeSectionMap::sections_of_class` | `TypeSections.sections_of_class(term_class)` | `TypeSections.sectionsOfClass(termClass)` | `TermDict.sectionsOfClass(termClass)` |
 | `TypeSectionMap::lang_range` | `TypeSections.lang_range(range)` | `TypeSections.langRange(range)` | `TermDict.langRange(range)` |
 | `DictReader::filter_ranges` | `TermDict.filter_ranges(kind, arg, …)`, `TermDict.filter_ranges_all(predicates)` | `TermDictionary.filterRanges(predicate)`, `TermDictionary.filterRangesAll(predicates)` | `TermDict.filterRanges(predicate)`, of one predicate or an array of them |
-| `DictReader::values_of_codes` | `TermDict.values_of_codes(column, codes)` → `CodeValues` (a buffer, `validity`, `to_list()`) | `TermDictionary.valuesOfCodes(column, codes)` → `CodeValues` (an array by the column's type, `validity()`, `decimal(row)`) | — |
-| `DictReader::values_of_range` | `TermDict.values_of_range(column, codes)` → `CodeValues` | `TermDictionary.valuesOfRange(column, range)` → `CodeValues` | — |
+| `DictReader::values_of_codes` | `TermDict.values_of_codes(column, codes)` → `CodeValues` (a buffer, `validity`, `to_list()`) | `TermDictionary.valuesOfCodes(column, codes)` → `CodeValues` (an array by the column's type, `validity()`, `decimal(row)`) | `TermDict.valuesOfCodes(column, codes)` → `CodeValues` (a typed array by the column's type, `validity`) |
+| `DictReader::values_of_range` | `TermDict.values_of_range(column, codes)` → `CodeValues` | `TermDictionary.valuesOfRange(column, range)` → `CodeValues` | `TermDict.valuesOfRange(column, range)` → `CodeValues` |
 | `Keep::ranges` | a list of ranges in `keep` | `Probe.keepRanges(position, ranges)` | an array of ranges in `keep` |
 
 ## 2. Which runtime a read needs

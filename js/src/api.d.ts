@@ -308,6 +308,63 @@ export interface LangSections {
 }
 
 /**
+ * The typed array each value column is read into. `int`, `datetime` and
+ * `decimal` values are BigInts: they are 64-bit integers (two of them for a
+ * decimal), and a number holds an integer exactly only up to 2^53, which a
+ * dateTime's microseconds pass in the year 2255.
+ */
+export interface ValueArrays {
+    /** `xsd:boolean`: 1 for true, 0 for false. */
+    boolean: Uint8Array;
+    /** The XSD integer types: the integer. */
+    int: BigInt64Array;
+    /**
+     * `xsd:decimal`: a signed 128-bit whole number of 10^-`scale`, as two
+     * 64-bit words a row, the low one first and the sign in the high one.
+     * Row `i`'s is
+     * `(values[2 * i + 1] << 64n) | BigInt.asUintN(64, values[2 * i])`.
+     */
+    decimal: BigInt64Array;
+    /** `xsd:float`: the number. */
+    float: Float32Array;
+    /** `xsd:double`: the number. */
+    double: Float64Array;
+    /** A literal of any other datatype: the number its text spells. */
+    number: Float64Array;
+    /**
+     * `xsd:dateTime`: microseconds from 1970-01-01T00:00:00, in UTC where the
+     * dateTime has a timezone, else in local time.
+     */
+    datetime: BigInt64Array;
+    /** `xsd:date`: days from 1970-01-01, the day as written. */
+    date: Int32Array;
+    /** The timezone of a date or dateTime that has one: minutes east of UTC. */
+    tz_offset: Int16Array;
+}
+
+/**
+ * The values one value column holds for a list or a range of codes, a row a
+ * code. A plain object whose arrays are copies, so there is nothing to free
+ * and it outlives the dictionary. The array type of `values`, and whether
+ * there are a `precision` and a `scale`, follow from the column.
+ */
+export type CodeValues<C extends ValueColumn = ValueColumn> = C extends ValueColumn ? {
+    /** The column the values are read from. */
+    column: C;
+    /** The number of rows, one a code. */
+    length: number;
+    /** The rows' values, 0 at a null row; two elements a row for a decimal, else one. */
+    values: ValueArrays[C];
+    /** One byte a row, 1 where the row holds a value and 0 where it is null. */
+    validity: Uint8Array;
+} & (C extends 'decimal' ? {
+    /** The most digits an unscaled value has. */
+    precision: number;
+    /** The digits of a value's fraction: a value is its unscaled integer times 10^-`scale`. */
+    scale: number;
+} : {}) : never;
+
+/**
  * A wasm-side store handle. Every method that fails rejects (or, for the
  * synchronous read family, throws): with a `TypeError` for an argument of
  * the wrong kind or shape (a term, quad, option or code of the wrong type,
@@ -552,6 +609,28 @@ export class TermDict {
      * value of the wrong type and an empty array each throw a `TypeError`.
      */
     filterRanges(predicate: TermPredicate | TermPredicate[]): FilterRanges;
+    /**
+     * The values `column` holds for `codes`, a row a code in the list's
+     * order, with no term decoded; the codes may come in any order and
+     * repeat. A row is null where its code's term has no value in the column:
+     * a term of another type, or one whose text spells no value the column
+     * holds. A column the dictionary holds no value of is null at every row.
+     * Throws a `TypeError` for an unknown column, a code outside the
+     * dictionary (`VortexRdfStore.ABSENT` included) and codes of another
+     * shape or type, and a `RangeError` for a number that is no code.
+     */
+    valuesOfCodes<C extends ValueColumn>(column: C, codes: Float64Array | number[]): CodeValues<C>;
+    /**
+     * The values `column` holds for a range of codes, a row for every code of
+     * the range in ascending order, null as in `valuesOfCodes`. Over a
+     * section's `valued` codes every row of the section's column is set and
+     * none descends, but for the days of dates with a timezone, which are
+     * ordered by their first moments (`date * 1440 - tz_offset`, in minutes).
+     * An empty range has no row. Throws as `valuesOfCodes` does, and a
+     * `TypeError` for a range that is reversed or reaches outside the
+     * dictionary.
+     */
+    valuesOfRange<C extends ValueColumn>(column: C, codes: CodeRange): CodeValues<C>;
     /** Release the wasm-side handle (also invoked by `Symbol.dispose`). */
     free(): void;
     [Symbol.dispose](): void;

@@ -1,6 +1,6 @@
-// The dictionary's order read through TermDict: its type sections, a
-// predicate's verdicts as code ranges, and those ranges as a keep. Every
-// literal is worked out by hand from the typed terms' file and
+// The dictionary's order and values read through TermDict: its type sections,
+// a predicate's verdicts as code ranges, those ranges as a keep, and a value
+// column's values by code. Every literal is worked out by hand from the typed terms' file and
 // docs/file-format.md section 5.1; core's `dictionary_handle` tests hold the
 // Rust handle to the same ones. A store in JS is always resident, so each
 // test reads one built from text and one read back from its bytes.
@@ -10,6 +10,7 @@ import {
     VortexRdfStore,
     type CodeRange,
     type CodeSelection,
+    type CodeValues,
     type FilterRanges,
     type TermClass,
     type TermDict,
@@ -17,6 +18,7 @@ import {
     type TypeSection,
     type ValueColumn,
 } from '@vortex-rdf/vortex-rdf-store';
+import { nquadsStore } from './support.js';
 
 const TYPED_TERMS = readFileSync(
     new URL('../../core/src/tests/fixtures/typed-terms.nt', import.meta.url),
@@ -99,16 +101,82 @@ const RANGES: [TermPredicate | TermPredicate[], FilterRanges][] = [
     ],
 ];
 
+/** Each value column over a range of codes. */
+const VALUES: [CodeRange, CodeValues][] = [
+    [
+        range(5, 8),
+        { column: 'boolean', length: 3, values: Uint8Array.of(0, 1, 0), validity: Uint8Array.of(1, 1, 0) },
+    ],
+    [
+        range(14, 20),
+        {
+            column: 'int',
+            length: 6,
+            values: BigInt64Array.of(-7n, 9n, 10n, 10n, 9007199254740993n, 0n),
+            validity: Uint8Array.of(1, 1, 1, 1, 1, 0),
+        },
+    ],
+    [
+        range(8, 11),
+        {
+            column: 'decimal',
+            length: 3,
+            values: BigInt64Array.of(-50n, -1n, 125n, 0n, 1864712049423024078n, 542n),
+            validity: Uint8Array.of(1, 1, 1),
+            precision: 22,
+            scale: 2,
+        },
+    ],
+    [
+        range(11, 13),
+        { column: 'double', length: 2, values: Float64Array.of(15, 0), validity: Uint8Array.of(1, 0) },
+    ],
+    [range(13, 14), { column: 'float', length: 1, values: Float32Array.of(2.5), validity: Uint8Array.of(1) }],
+    [range(25, 26), { column: 'number', length: 1, values: Float64Array.of(12.5), validity: Uint8Array.of(1) }],
+    [
+        range(20, 25),
+        {
+            column: 'date',
+            length: 5,
+            values: Int32Array.of(14050, 0, 14049, 14050, 0),
+            validity: Uint8Array.of(1, 0, 1, 1, 0),
+        },
+    ],
+    [
+        range(20, 25),
+        {
+            column: 'datetime',
+            length: 5,
+            values: BigInt64Array.of(0n, 1213920000000000n, 0n, 0n, 1213920000000000n),
+            validity: Uint8Array.of(0, 1, 0, 0, 1),
+        },
+    ],
+    [
+        range(20, 25),
+        {
+            column: 'tz_offset',
+            length: 5,
+            values: Int16Array.of(0, 0, -600, 840, 120),
+            validity: Uint8Array.of(0, 0, 1, 1, 1),
+        },
+    ],
+];
+
 const indexes = (sections: TypeSection[]) => sections.map((each) => each.index);
 const holds = (ranges: CodeRange[], code: number) => ranges.some(({ start, end }) => start <= code && code < end);
+
+/** A store of the typed terms, built from their text or read back from its bytes. */
+async function typedStore(origin: string): Promise<VortexRdfStore> {
+    const built = await VortexRdfStore.fromString(TYPED_TERMS, 'ntriples');
+    return origin === 'built from text' ? built : await VortexRdfStore.fromBytes(await built.toBytes());
+}
 
 describe.each(['built from text', 'read back from bytes'])('the typed dictionary, %s', (origin) => {
     let store: VortexRdfStore;
     let dict: TermDict;
 
     beforeAll(async () => {
-        const built = await VortexRdfStore.fromString(TYPED_TERMS, 'ntriples');
-        store = origin === 'built from text' ? built : await VortexRdfStore.fromBytes(await built.toBytes());
+        store = await typedStore(origin);
         dict = store.termDict()!;
     });
 
@@ -219,5 +287,132 @@ describe.each(['built from text', 'read back from bytes'])('the typed dictionary
         for (const [o, count] of keeps) {
             expect(store.countQuads(null, V, null, null, { keep: { o } }), JSON.stringify(o)).toBe(count);
         }
+    });
+
+    test("values of a range are the column's", () => {
+        for (const [codes, expected] of VALUES) {
+            const read = dict.valuesOfRange(expected.column, codes);
+            expect(read, expected.column).toEqual(expected);
+            expect('precision' in read, expected.column).toBe(expected.column === 'decimal');
+            expect('scale' in read, expected.column).toBe(expected.column === 'decimal');
+            // Copies JS owns: a view of wasm memory would have all of it as its buffer.
+            expect(read.values.buffer.byteLength, expected.column).toBe(read.values.byteLength);
+            expect(read.validity.buffer.byteLength, expected.column).toBe(read.length);
+        }
+    });
+
+    test('the declared type follows from the column', () => {
+        const offsets: Int16Array = dict.valuesOfRange('tz_offset', range(22, 24)).values;
+        expect(offsets).toEqual(Int16Array.of(-600, 840));
+        const ints = dict.valuesOfRange('int', range(14, 15));
+        // @ts-expect-error: only the decimal column has a precision.
+        expect(ints.precision).toBeUndefined();
+    });
+
+    test('int values past 2^53 are exact', () => {
+        const values: BigInt64Array = dict.valuesOfRange('int', { start: 14, end: 20 }).values;
+        expect(values).toEqual(BigInt64Array.of(-7n, 9n, 10n, 10n, 9007199254740993n, 0n));
+    });
+
+    test('values of codes follow the list', () => {
+        const codes = [18, 14, 18, 19, 0];
+        for (const list of [codes, Float64Array.from(codes)]) {
+            expect(dict.valuesOfCodes('int', list)).toEqual({
+                column: 'int',
+                length: 5,
+                values: BigInt64Array.of(9007199254740993n, -7n, 9007199254740993n, 0n, 0n),
+                validity: Uint8Array.of(1, 1, 1, 0, 0),
+            });
+        }
+        expect(dict.valuesOfCodes('int', [])).toEqual({
+            column: 'int',
+            length: 0,
+            values: new BigInt64Array(0),
+            validity: new Uint8Array(0),
+        });
+    });
+
+    test('a decimal is exact past 64 bits', () => {
+        const { values, precision, scale } = dict.valuesOfRange('decimal', range(8, 11));
+        expect(values).toEqual(BigInt64Array.of(-50n, -1n, 125n, 0n, 1864712049423024078n, 542n));
+        expect([precision, scale]).toEqual([22, 2]);
+        expect((values[5] << 64n) | BigInt.asUintN(64, values[4])).toBe(9999999999999999999950n);
+        expect((values[1] << 64n) | BigInt.asUintN(64, values[0])).toBe(-50n);
+    });
+
+    test('values refuse what the dictionary refuses', () => {
+        const outside = 'Invalid input: code 54 is outside the dictionary (54 terms)';
+        const columns = 'boolean, int, decimal, float, double, number, datetime, date or tz_offset';
+        const listExpected = 'valuesOfCodes takes an array or a Float64Array of codes';
+        const rangeExpected =
+            'valuesOfRange takes a code range ({ start, end }, the half-open codes start <= code < end)';
+        const typeErrors: [() => unknown, string][] = [
+            [() => dict.valuesOfCodes('int', [54]), outside],
+            [() => dict.valuesOfRange('int', range(0, 55)), outside],
+            [() => dict.valuesOfRange('int', range(5, 3)), 'Invalid input: the code range 5..3 ends before it starts'],
+            [() => dict.valuesOfCodes('ints' as any, [18]), `unknown value column "ints": expected ${columns}`],
+            [() => dict.valuesOfRange('ints' as any, range(14, 20)), `unknown value column "ints": expected ${columns}`],
+            [() => dict.valuesOfCodes(5 as any, [18]), 'a value column is a string, got number'],
+            [() => dict.valuesOfRange(undefined as any, range(14, 20)), 'a value column is a string, got undefined'],
+            [() => dict.valuesOfCodes('int', ['1'] as any), "a value read's code is a number, got string"],
+            [() => dict.valuesOfCodes('int', Uint32Array.of(18) as any), `${listExpected}, got a typed array`],
+            [() => dict.valuesOfCodes('int', '18' as any), `${listExpected}, got string`],
+            [() => dict.valuesOfCodes('int', null as any), `${listExpected}, got null`],
+            [() => dict.valuesOfCodes('int', range(14, 20) as any), `${listExpected}, got object`],
+            [
+                () => dict.valuesOfRange('int', { start: 14 } as any),
+                "a value read's range has a start and an end: { start, end }",
+            ],
+            [
+                () => dict.valuesOfRange('int', { start: 14, stop: 20 } as any),
+                'unknown value read\'s range key "stop": expected start or end',
+            ],
+            [
+                () => dict.valuesOfRange('int', { start: '14', end: 20 } as any),
+                "a value read's code is a number, got string",
+            ],
+            [() => dict.valuesOfRange('int', [14, 20] as any), `${rangeExpected}, got an array`],
+            [() => dict.valuesOfRange('int', 14 as any), `${rangeExpected}, got number`],
+        ];
+        for (const [read, message] of typeErrors) {
+            expect(read, message).toThrow(TypeError);
+            expect(read, message).toThrow(new TypeError(message));
+        }
+
+        for (const code of [2 ** 53, -1, 1.5]) {
+            expect(() => dict.valuesOfCodes('int', [code]), String(code)).toThrow(RangeError);
+            expect(() => dict.valuesOfCodes('int', Float64Array.of(code)), String(code)).toThrow(RangeError);
+        }
+        expect(() => dict.valuesOfRange('int', { start: 0, end: 2 ** 53 + 2 })).toThrow(RangeError);
+
+        // An empty range at the dictionary's end is no error.
+        expect(dict.valuesOfRange('int', range(54, 54)).length).toBe(0);
+    });
+
+    test('the reads outlive the store', async () => {
+        const freed = await typedStore(origin);
+        const outliving = freed.termDict()!;
+        freed.free();
+        expect(outliving.sections()).toEqual(SECTIONS);
+        for (const [predicate, ranges] of RANGES) {
+            expect(outliving.filterRanges(predicate), JSON.stringify(predicate)).toEqual(ranges);
+        }
+        for (const [codes, expected] of VALUES) {
+            expect(outliving.valuesOfRange(expected.column, codes), expected.column).toEqual(expected);
+        }
+        expect(outliving.valuesOfCodes('int', [18]).values).toEqual(BigInt64Array.of(9007199254740993n));
+        outliving.free();
+    });
+});
+
+test('a column no term fills is all null', async () => {
+    const dict = (await nquadsStore()).termDict()!;
+    expect(dict.valuesOfCodes('decimal', [0, 1])).toEqual({
+        column: 'decimal',
+        length: 2,
+        values: BigInt64Array.of(0n, 0n, 0n, 0n),
+        validity: Uint8Array.of(0, 0),
+        precision: 1,
+        scale: 0,
     });
 });

@@ -17,6 +17,7 @@ mod probes;
 mod sections;
 mod store;
 mod terms;
+mod values;
 
 pub use chunks::{CodeChunks, ProbeAnswers, QuadChunks};
 pub use store::{TermDict, VortexRdfStore};

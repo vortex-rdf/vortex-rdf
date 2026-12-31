@@ -24,6 +24,8 @@ export type {
     Probe,
     TermClass,
     ValueColumn,
+    ValueArrays,
+    CodeValues,
     TypeSection,
     TermPredicate,
     FilterRanges,
