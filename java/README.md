@@ -453,7 +453,7 @@ ValueCounts ageCounts = store.matchValueCounts(ages, Position.OBJECT);       // 
 
 - Both take any probe, with its keeps and window, and count rows: a sum over the position is each code's value (`valuesOfCodes`) times its count.
 - Codes rank terms by type, then by value, so the bounds are the least and the greatest value only within the `valued()` codes of one `TypeSection`.
-- A probe with no row has empty bounds and no codes. A store without a dictionary raises `VortexException` instead.
+- A probe with no row has empty bounds and no codes. On a store without codes both throw a `VortexException` instead.
 
 ## View statistics
 

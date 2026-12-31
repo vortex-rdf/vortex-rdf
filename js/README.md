@@ -332,7 +332,7 @@ The answer is a plain object that JS owns, with nothing to free. `values` is the
 `groupIds` and `foldByGroup` compute the partials of a grouped aggregate over whole columns, with no loop over the rows: `groupIds(columns)` numbers the rows of one or more key columns by group, as first seen, and `foldByGroup(values, groupIds, groups, validity?)` folds a value a row into each group's partials. This is `SELECT ?s (SUM(?o) AS ?sum) (MIN(?o) AS ?min) ... GROUP BY ?s` over integers:
 
 ```javascript
-import { foldByGroup, groupIds, sumSelections } from '@vortex-rdf/vortex-rdf-store';
+import { groupIds, sumSelections } from '@vortex-rdf/vortex-rdf-store';
 
 const rows = store.matchCodes();
 const { ids, firstRows } = groupIds([rows.s]);        // groupIds([rows.s, rows.g]) groups by both

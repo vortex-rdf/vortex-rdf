@@ -393,6 +393,8 @@ bounds = store.match_code_bounds(p=AGE, column="o")            # (3, 4): (least,
 codes, counts = store.match_value_counts(p=AGE, column="o")    # two U64Columns, the codes ascending
 ```
 
+On a store without codes both raise `VortexRdfError`.
+
 ### Joining columns
 
 ```python
