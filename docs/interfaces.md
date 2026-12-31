@@ -191,6 +191,21 @@ of which type off the type section map (`DictReader::sections`,
 without reading a term, and must not take the order of two codes for the byte
 order of their spellings.
 
+**In the bindings.** The section map, its lookups, a predicate's code ranges
+and a keep of several go by these names. Term classes and value columns cross
+by core's names (`TermClass::name`, `ValueColumn::name`), and every lookup
+answers sections, each of which has its `index`.
+
+| Rust | Python |
+|---|---|
+| `DictReader::sections` | `TermDict.sections()` → `TypeSections` (sized, iterable) |
+| `TypeSectionMap::section_of_code` | `TypeSections.section_of_code(code)` |
+| `TypeSectionMap::find` | `TypeSections.find(term_class, label)` |
+| `TypeSectionMap::sections_of_class` | `TypeSections.sections_of_class(term_class)` |
+| `TypeSectionMap::lang_range` | `TypeSections.lang_range(range)` |
+| `DictReader::filter_ranges` | `TermDict.filter_ranges(kind, arg, …)`, `TermDict.filter_ranges_all(predicates)` |
+| `Keep::ranges` | a list of ranges in `keep` |
+
 ## 2. Which runtime a read needs
 
 Every read is lazy, and a stream's first poll decides how it runs:

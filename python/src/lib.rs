@@ -11,6 +11,7 @@ mod dict;
 mod iterators;
 mod kernels;
 mod probes;
+mod sections;
 mod serialize;
 mod statistics;
 mod store;
@@ -152,6 +153,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CancelToken>()?;
     m.add_class::<dict::TermDict>()?;
     m.add_class::<dict::TermPredicate>()?;
+    m.add_class::<sections::TypeSections>()?;
+    m.add_class::<sections::TypeSection>()?;
     m.add_class::<kernels::U64Column>()?;
     m.add_class::<kernels::CodeGroups>()?;
     m.add_class::<statistics::ViewStatistics>()?;

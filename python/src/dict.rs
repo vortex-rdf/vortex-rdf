@@ -3,6 +3,8 @@
 //! still holds it, and no per-occurrence term string is built. A match's
 //! code rows are spelled the same way ([`crate::decode`]).
 
+use std::ops::Range;
+
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
@@ -14,6 +16,7 @@ use vortex_rdf_core::{
 
 use crate::decode::PackedTerms;
 use crate::kernels::U64Column;
+use crate::sections::TypeSections;
 use crate::u64s::extract_u64s;
 use crate::{detached, py_err};
 
@@ -38,8 +41,9 @@ const ENCODE_IN_PLACE_MAX: usize = 64;
 /// child (through a bounded cache of rebuilt windows), GIL released, on the
 /// bindings' runtime. A resident one answers from memory: `decode`,
 /// `encode` and an `encode_many` of up to 64 terms in place, the GIL held;
-/// `decode_many`, `filter_codes`, `prefix_range`, `lower_bound` and a
-/// longer `encode_many` GIL-released.
+/// `decode_many`, `filter_codes`, `filter_ranges`, `prefix_range`,
+/// `lower_bound` and a longer `encode_many` GIL-released. `sections` answers
+/// from memory, in place, on either.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct TermDict {
     pub(crate) reader: DictReader,
@@ -230,31 +234,49 @@ impl TermDict {
         predicates: &Bound<'_, PyAny>,
         codes: &Bound<'_, PyAny>,
     ) -> PyResult<(U64Column, U64Column)> {
-        // A str iterates as strs: refused whole, by name.
-        if predicates.is_instance_of::<PyString>() {
-            return Err(PyTypeError::new_err(
-                "predicates is an iterable of TermPredicate, not a str",
-            ));
-        }
-        let members = predicates
-            .try_iter()?
-            .map(|item| {
-                let item = item?;
-                match item.cast::<TermPredicate>() {
-                    Ok(member) => Ok(member.get().predicate.clone()),
-                    Err(_) => Err(PyTypeError::new_err(format!(
-                        "predicates holds TermPredicate objects only, not {}",
-                        item.get_type().name()?
-                    ))),
-                }
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        if members.is_empty() {
-            return Err(PyValueError::new_err(
-                "filter_codes_all needs at least one predicate",
-            ));
-        }
-        self.filter(py, &CorePredicate::All(members), codes)
+        let predicate = conjunction(predicates, "filter_codes_all")?;
+        self.filter(py, &predicate, codes)
+    }
+
+    /// The type sections: which codes are of which term class, language tag
+    /// or datatype, in code order, read from memory under either residency.
+    fn sections(&self) -> TypeSections {
+        TypeSections::new(self.reader.clone())
+    }
+
+    /// The codes `kind` decides over the whole dictionary by the order of
+    /// the codes, with no candidates: `(passed, undecided)`, two lists of
+    /// half-open ranges `(lo, hi)`, each ascending with a code between any
+    /// two of its ranges. Every code of a passed range passes, and every
+    /// code in neither list fails; `filter_codes` decides the undecided
+    /// codes a caller's rows hold, or leaves them to the caller. `passed`
+    /// is a keep as it stands. `arg` and the options are `filter_codes`',
+    /// refused with its `ValueError`. On file it reads the leaves of the
+    /// value columns where a comparison's ranges end, and the windows a
+    /// prefix's IRIs are searched in, GIL released.
+    #[pyo3(signature = (kind, arg, *, flags = "", case = None, as_str = false))]
+    fn filter_ranges(
+        &self,
+        py: Python<'_>,
+        kind: &str,
+        arg: &str,
+        flags: &str,
+        case: Option<&str>,
+        as_str: bool,
+    ) -> PyResult<(CodePairs, CodePairs)> {
+        self.ranges(py, &parse_predicate(kind, arg, flags, case, as_str)?)
+    }
+
+    /// The conjunction of `predicates` as code ranges, as `filter_ranges`
+    /// answers one predicate: a code every predicate passes passes, one a
+    /// predicate fails fails, the rest are undecided. `predicates` is taken
+    /// and refused as `filter_codes_all` takes it.
+    fn filter_ranges_all(
+        &self,
+        py: Python<'_>,
+        predicates: &Bound<'_, PyAny>,
+    ) -> PyResult<(CodePairs, CodePairs)> {
+        self.ranges(py, &conjunction(predicates, "filter_ranges_all")?)
     }
 
     /// The half-open code range `(lo, hi)` of the terms whose N-Triples
@@ -343,11 +365,32 @@ impl TermDict {
             detached(py, || self.reader.filter_codes(predicate, codes.as_slice()))?;
         Ok((U64Column::from(passed), U64Column::from(undecided)))
     }
+
+    /// The code ranges `predicate` passes and leaves undecided,
+    /// GIL-released: the answer of `filter_ranges` and `filter_ranges_all`.
+    fn ranges(
+        &self,
+        py: Python<'_>,
+        predicate: &CorePredicate,
+    ) -> PyResult<(CodePairs, CodePairs)> {
+        let ranges = detached(py, || self.reader.filter_ranges(predicate))?;
+        let pairs = |ranges: Vec<Range<TermCode>>| -> CodePairs {
+            ranges
+                .into_iter()
+                .map(|range| (range.start, range.end))
+                .collect()
+        };
+        Ok((pairs(ranges.passed), pairs(ranges.undecided)))
+    }
 }
 
-/// A term predicate of `TermDict.filter_codes_all`: `filter_codes`' `kind`,
-/// `arg` and options, checked when it is built. Immutable; it keeps its
-/// arguments as given, readable, so a recorded call can be built again.
+/// Half-open code ranges as the `(lo, hi)` pairs Python takes and gives.
+type CodePairs = Vec<(TermCode, TermCode)>;
+
+/// A term predicate of `TermDict.filter_codes_all` and `filter_ranges_all`:
+/// `filter_codes`' `kind`, `arg` and options, checked when it is built.
+/// Immutable; it keeps its arguments as given, readable, so a recorded call
+/// can be built again.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct TermPredicate {
     #[pyo3(get)]
@@ -384,6 +427,37 @@ impl TermPredicate {
     fn __repr__(&self) -> String {
         format!("TermPredicate({})", self.predicate)
     }
+}
+
+/// The conjunction of the `predicates` given to `method`: an iterable of
+/// [`TermPredicate`], not empty (else a `ValueError` naming `method`). A
+/// str, or anything in it that is no `TermPredicate`, is a `TypeError`.
+fn conjunction(predicates: &Bound<'_, PyAny>, method: &str) -> PyResult<CorePredicate> {
+    // A str iterates as strs: refused whole, by name.
+    if predicates.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err(
+            "predicates is an iterable of TermPredicate, not a str",
+        ));
+    }
+    let members = predicates
+        .try_iter()?
+        .map(|item| {
+            let item = item?;
+            match item.cast::<TermPredicate>() {
+                Ok(member) => Ok(member.get().predicate.clone()),
+                Err(_) => Err(PyTypeError::new_err(format!(
+                    "predicates holds TermPredicate objects only, not {}",
+                    item.get_type().name()?
+                ))),
+            }
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    if members.is_empty() {
+        return Err(PyValueError::new_err(format!(
+            "{method} needs at least one predicate"
+        )));
+    }
+    Ok(CorePredicate::All(members))
 }
 
 /// `kind` of `arg` under `filter_codes`' options (`case` is `None`,

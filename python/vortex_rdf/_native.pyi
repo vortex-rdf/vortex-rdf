@@ -2,7 +2,7 @@
 
 import os
 import sys
-from typing import Any, ClassVar, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, ClassVar, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
@@ -19,11 +19,14 @@ _StrPath = Union[str, "os.PathLike[str]"]
 # U64Column exports), or any sequence of ints from 0 to 2**64 - 1. A buffer of
 # other items (a ``cast("I")`` view, a u32 array) raises ``ValueError``.
 _U64s = Union["U64Column", Sequence[int], Buffer]
-# A keep per position: a code set (U64Column, u64 buffer, or a list of ints)
-# or a code range (``range`` with step 1, or a 2-tuple ``(lo, hi)``, the
-# half-open codes ``lo <= code < hi``). A 2-tuple is always a range, never a
-# set: pass ``list(codes)``, not ``tuple(codes)``, for a set.
-_KeepSpec = Dict[Union[str, int], Union[_U64s, range, Tuple[int, int]]]
+# A code range: ``range`` with step 1, or a 2-tuple ``(lo, hi)``, the
+# half-open codes ``lo <= code < hi``.
+_CodeRange = Union[range, Tuple[int, int]]
+# A keep per position: a code set (U64Column, u64 buffer, or a list of ints),
+# a code range, or a list of code ranges, in any order, which may overlap. A
+# 2-tuple is always a range, never a set: pass ``list(codes)``, not
+# ``tuple(codes)``, for a set. An empty list keeps nothing.
+_KeepSpec = Dict[Union[str, int], Union[_U64s, _CodeRange, List[_CodeRange]]]
 # A bound pattern position: a term's N-Triples string, or an int, the code
 # of a term in the store's dictionary (as `TermDict.encode` gives it; for a
 # term the dictionary lacks, `VortexRdfStore.ABSENT`, which matches nothing).
@@ -222,6 +225,48 @@ class TermDict:
         it that is no `TermPredicate`, raises ``TypeError``. `codes` is
         taken and checked as `filter_codes` takes it."""
         ...
+    def sections(self) -> "TypeSections":
+        """The dictionary's type sections: which codes are of which term
+        class, language tag or datatype, in code order. Held in memory
+        whether or not the terms are, so reading them reads no file."""
+        ...
+    def filter_ranges(
+        self,
+        kind: str,
+        arg: str,
+        *,
+        flags: str = "",
+        case: Optional[str] = None,
+        as_str: bool = False,
+    ) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
+        """The codes `kind` decides over the whole dictionary by the order
+        of the codes, with no candidates: ``(passed, undecided)``, two lists
+        of half-open code ranges ``(lo, hi)``, each ascending with a code
+        between any two of its ranges. Every code of a passed range passes,
+        and every code in neither list fails.
+
+        `passed` is a keep as it stands (``keep={"o": passed}``), an empty
+        list keeping nothing. An undecided code is one whose term or value
+        must be read, or that is left to the caller's own evaluator: test
+        those the caller's rows hold with `filter_codes`, whose own
+        undecided codes are the caller's to evaluate.
+
+        `kind`, `arg` and the options are `filter_codes`', and what it
+        refuses raises the same ``ValueError``. The call releases the GIL;
+        on a file-backed dictionary it reads only where a comparison's
+        ranges end in the value columns, and the terms a prefix's IRIs are
+        searched among."""
+        ...
+    def filter_ranges_all(
+        self, predicates: Iterable["TermPredicate"]
+    ) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
+        """The conjunction of `predicates` as code ranges, as
+        `filter_ranges` answers one predicate: a code every predicate passes
+        passes, one a predicate fails fails, the rest are undecided.
+        `predicates` is taken as `filter_codes_all` takes it: an empty one
+        raises ``ValueError``, and a str, or anything in it that is no
+        `TermPredicate`, ``TypeError``."""
+        ...
     def prefix_range(self, prefix: str) -> Tuple[int, int]:
         """The half-open code range ``(lo, hi)`` of the terms whose
         N-Triples spelling starts with `prefix`: a term kind (``"``,
@@ -260,9 +305,10 @@ class TermDict:
     def __repr__(self) -> str: ...
 
 class TermPredicate:
-    """A predicate of `TermDict.filter_codes_all`: `filter_codes`' `kind`,
-    `arg` and options, checked when it is built. Immutable; it keeps its
-    arguments as given, readable, so a recorded call can be built again."""
+    """A predicate of `TermDict.filter_codes_all` and `filter_ranges_all`:
+    `filter_codes`' `kind`, `arg` and options, checked when it is built.
+    Immutable; it keeps its arguments as given, readable, so a recorded call
+    can be built again."""
 
     @property
     def kind(self) -> str:
@@ -296,6 +342,94 @@ class TermPredicate:
         """`kind` of `arg` under the options, as `TermDict.filter_codes`
         reads them (its docstring has the kinds and their rules): what
         `filter_codes` refuses raises the same ``ValueError``."""
+        ...
+    def __repr__(self) -> str: ...
+
+class TypeSections:
+    """A dictionary's sections in code order (`TermDict.sections`), a section
+    being the terms of one class and one language tag or datatype. Sized and
+    iterable; the lookups answer sections, each of which has its `index`.
+
+    A term class is named ``default-graph``, ``string``, ``lang-string``,
+    ``boolean``, ``numeric``, ``temporal`` (dates and dateTimes without a
+    timezone), ``temporal-zoned`` (those with one), ``datatype`` (every other
+    datatype), ``malformed`` (a literal no datatype can be read off),
+    ``iri``, ``blank`` or ``foreign`` (any other spelling); any other name
+    raises ``ValueError``."""
+
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator["TypeSection"]: ...
+    def section_of_code(self, code: int) -> Optional["TypeSection"]:
+        """The section holding `code`, or ``None`` for a code no term has. A
+        code is an int from 0 to 2**64 - 1: a negative one, or one of 2**64
+        or more, raises ``OverflowError``."""
+        ...
+    def find(self, term_class: str, label: str) -> Optional["TypeSection"]:
+        """The section of `term_class` labelled `label`: a language tag or a
+        datatype IRI (without angle brackets) as spelled, or ``""`` in a
+        class of one section. ``None`` where the dictionary has no such
+        section."""
+        ...
+    def sections_of_class(self, term_class: str) -> List["TypeSection"]:
+        """The sections of `term_class`, in code order: an empty list for a
+        class no term has."""
+        ...
+    def lang_range(self, range: str) -> Tuple[List["TypeSection"], List["TypeSection"]]:
+        """``(passed, undecided)``: the sections of the language tags
+        SPARQL's ``langMatches`` matches against the language range `range`
+        (``en``, ``*``), and those it leaves undecided, a tag or the range
+        holding anything but ASCII letters, digits and hyphens (``en-*``)."""
+        ...
+    def __repr__(self) -> str: ...
+
+class TypeSection:
+    """One section of a dictionary: its terms' class and label, the value
+    columns they fill, and their codes, each range a half-open ``(lo, hi)``.
+    Immutable; compared and hashed by value."""
+
+    @property
+    def index(self) -> int:
+        """The section's position among the dictionary's sections."""
+        ...
+    @property
+    def term_class(self) -> str:
+        """The name of its terms' class (`TypeSections` lists them)."""
+        ...
+    @property
+    def label(self) -> str:
+        """The language tag or the datatype IRI of its terms, as spelled;
+        empty in a class of one section."""
+        ...
+    @property
+    def column(self) -> Optional[str]:
+        """The value column holding its valued terms' values: ``boolean``,
+        ``int``, ``decimal``, ``float``, ``double``, ``number`` (the number
+        another datatype's text spells), ``datetime`` or ``date``. ``None``
+        for a section with no column."""
+        ...
+    @property
+    def columns(self) -> Tuple[str, ...]:
+        """Every column its valued terms fill, `column` first: ``tz_offset``
+        follows it in a ``temporal-zoned`` section."""
+        ...
+    @property
+    def codes(self) -> Tuple[int, int]:
+        """Its terms' codes: `valued`, then `tail`."""
+        ...
+    @property
+    def valued(self) -> Tuple[int, int]:
+        """The codes of its valued terms, in value order, equal values in
+        spelling order."""
+        ...
+    @property
+    def tail(self) -> Tuple[int, int]:
+        """The codes of its terms with no value its column holds, in
+        spelling order."""
+        ...
+    @property
+    def has_long_fractions(self) -> bool:
+        """Whether a valued term of an ``xsd:decimal`` section has a fraction
+        of more than 15 significant digits, which no double holds exactly."""
         ...
     def __repr__(self) -> str: ...
 
@@ -590,9 +724,11 @@ class VortexRdfStore:
 
         `keep` narrows the match inside the store: a dict from position
         (``"s"``, ``"p"``, ``"o"``, ``"g"`` or 0-3) to the codes to keep
-        there, a code set (`U64Column`, a u64 buffer or a list of ints) or a
+        there, a code set (`U64Column`, a u64 buffer or a list of ints), a
         code range (a ``range`` with step 1, or a 2-tuple ``(lo, hi)``, the
-        half-open codes ``lo <= code < hi``; a 2-tuple is never a set).
+        half-open codes ``lo <= code < hi``; a 2-tuple is never a set) or a
+        list of code ranges, in any order, such as `TermDict.filter_ranges`
+        gives.
         `offset` and `limit` window the rows: a window that cuts rows takes
         them in the match's order (a `secondary-by-copy` index's for a pattern
         it serves, else base order, as for a set of subjects kept of such a

@@ -373,6 +373,11 @@ def test_keep_rejects_bad_specs(dictionary_store):
         {"p": [1 << 64]},
         {"p": (0, 1 << 64)},
         {"p": [1], 1: [2]},
+        {"o": [(1, 2), 3]},
+        {"o": [3, (1, 2)]},
+        {"o": [(1, 2, 3)]},
+        {"o": [(-1, 2)]},
+        {"o": [range(0, 4, 2)]},
     ]:
         with pytest.raises(ValueError):
             store.match_codes(keep=keep)
