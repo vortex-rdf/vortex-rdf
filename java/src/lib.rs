@@ -36,11 +36,10 @@ use std::sync::atomic::Ordering;
 
 use convert::{
     bytes, code, direct_rows, java_bytes, java_codes, java_longs, java_payload, java_ranges,
-    java_strings, limits, size,
+    java_strings, java_unsigned, java_unsigned_pair, limits, size,
 };
 use engine::Store;
 use exceptions::{call, call_without_env};
-use folds::java_unsigned;
 use handles::{OPEN_HANDLES, Stream, cancel_token, store, token_of};
 use jni::EnvUnowned;
 use jni::objects::{
@@ -224,12 +223,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_matchValueCounts<'local>(
         let column = java_position(position)?;
         let token = token_of(token)?;
         let (codes, counts) = store(h).value_counts(probe, column, token.as_ref())?;
-        let answer = JObjectArray::<JLongArray>::new(env, 2, JLongArray::null())?;
-        for (slot, values) in [(0, &codes), (1, &counts)] {
-            let values = java_unsigned(env, values)?;
-            answer.set_element(env, slot, &values)?;
-        }
-        Ok(answer)
+        java_unsigned_pair(env, [&codes, &counts])
     })
 }
 

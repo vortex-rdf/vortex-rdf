@@ -14,7 +14,7 @@ use vortex_rdf_core::VortexRdfError;
 use vortex_rdf_core::columns::{self, FoldError, FoldValues, GroupFold, SelectionSums, Sums};
 
 use crate::Failure;
-use crate::convert::{elements, java_array, java_longs, size};
+use crate::convert::{elements, java_array, java_unsigned, java_unsigned_pair, size};
 use crate::values::{joined, words};
 
 /// The refusal of values `CodeValues.java` and `Columns.java` never send: a fault of the binding, not of the caller.
@@ -46,8 +46,9 @@ pub(crate) fn java_group_ids<'local>(
     env: &mut Env<'local>,
     key_columns: &JObjectArray<'_, JLongArray<'_>>,
 ) -> Result<JObjectArray<'local, JLongArray<'local>>, Failure> {
-    let mut read = Vec::with_capacity(key_columns.len(env)?);
-    for i in 0..read.capacity() {
+    let len = key_columns.len(env)?;
+    let mut read = Vec::with_capacity(len);
+    for i in 0..len {
         let column = key_columns.get_element(env, i)?;
         read.push(unsigned(env, &column)?);
         env.delete_local_ref(column);
@@ -56,12 +57,7 @@ pub(crate) fn java_group_ids<'local>(
     let groups = columns::group_ids(&read).ok_or_else(|| {
         VortexRdfError::InvalidInput("groupIds columns differ in length".to_string())
     })?;
-    let answer = JObjectArray::<JLongArray>::new(env, 2, JLongArray::null())?;
-    for (slot, column) in [(0, &groups.ids), (1, &groups.first_rows)] {
-        let column = java_unsigned(env, column)?;
-        answer.set_element(env, slot, &column)?;
-    }
-    Ok(answer)
+    java_unsigned_pair(env, [&groups.ids, &groups.first_rows])
 }
 
 /// `{counts, nulls, least, greatest, sums or null, overflowed}` of `values` of `kind`, folded by group
@@ -199,13 +195,4 @@ fn optional(env: &Env<'_>, validity: &JBooleanArray<'_>) -> Result<Option<Vec<bo
 fn unsigned(env: &Env<'_>, array: &JLongArray<'_>) -> Result<Vec<u64>, Failure> {
     let longs = elements(env, array)?;
     Ok(longs.into_iter().map(|long| long as u64).collect())
-}
-
-/// A `long[]` of the 64 bits of `values`.
-pub(crate) fn java_unsigned<'local>(
-    env: &mut Env<'local>,
-    values: &[u64],
-) -> Result<JLongArray<'local>, Failure> {
-    let longs: Vec<i64> = values.iter().map(|&value| value as i64).collect();
-    java_longs(env, &longs)
 }

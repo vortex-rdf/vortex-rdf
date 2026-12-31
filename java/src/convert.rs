@@ -81,6 +81,28 @@ pub(crate) fn java_longs<'local>(
     java_array(env, values)
 }
 
+/// A `long[]` of the 64 bits of `values`.
+pub(crate) fn java_unsigned<'local>(
+    env: &mut Env<'local>,
+    values: &[u64],
+) -> Result<JLongArray<'local>, Failure> {
+    let longs: Vec<i64> = values.iter().map(|&value| value as i64).collect();
+    java_longs(env, &longs)
+}
+
+/// The `long[][]` of two columns, each the 64 bits of its values ([`java_unsigned`]).
+pub(crate) fn java_unsigned_pair<'local>(
+    env: &mut Env<'local>,
+    columns: [&[u64]; 2],
+) -> Result<JObjectArray<'local, JLongArray<'local>>, Failure> {
+    let answer = JObjectArray::<JLongArray>::new(env, columns.len(), JLongArray::null())?;
+    for (slot, column) in columns.into_iter().enumerate() {
+        let column = java_unsigned(env, column)?;
+        answer.set_element(env, slot, &column)?;
+    }
+    Ok(answer)
+}
+
 /// `{long[] passed, long[] undecided}`, each range's start then its end.
 pub(crate) fn java_ranges<'local>(
     env: &mut Env<'local>,
