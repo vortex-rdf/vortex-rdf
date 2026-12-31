@@ -20,7 +20,7 @@ use vortex_buffer::Buffer;
 
 use crate::error::Result;
 use crate::store::indexes::IndexType;
-use crate::store::layouts::Prepared;
+use crate::store::layouts::{Prepared, TermRef};
 use crate::store::query::keep::in_column_order;
 use crate::store::query::located::{LocatedColumn, pass_rows};
 use crate::store::read::chunks::check_batch;
@@ -312,15 +312,15 @@ impl VortexRdfStore {
     /// row. Codes rank the terms by type, then by value, so within the valued
     /// codes of one of the dictionary's sections they are the least and the
     /// greatest value. A window of no row answers `None` at once, nothing
-    /// looked up. A column the pattern binds to a code holds that code alone,
-    /// so the probe is only counted, as far as its first row; a located run
-    /// with nothing left to check that ascends in the column is read at the
-    /// window's two ends; any other probe's rows are passed over, that column
-    /// alone, a chunk at a time, a pass on file yielding to the runtime
-    /// between blocks of 65,536 matching rows. A probe's terms are looked up
-    /// as codes first where a located run can read the view; on any other view
-    /// (one narrowed to some rows) a probe binding a term keeps it, and is
-    /// passed over whether or not it binds the column. An
+    /// looked up. A column the pattern binds, to a term or a code, holds one
+    /// code alone, so the probe is only counted, as far as its first row; a
+    /// located run with nothing left to check that ascends in the column is
+    /// read at the window's two ends; any other probe's rows are passed over,
+    /// that column alone, a chunk at a time, a pass on file yielding to the
+    /// runtime between blocks of 65,536 matching rows. A probe's terms are
+    /// looked up as codes first where a located run can read the view; on any
+    /// other view (one narrowed to some rows) the match takes them as they
+    /// are, and a bound column's code is looked up on its own. An
     /// [`InvalidOperation`](crate::VortexRdfError::InvalidOperation) on a
     /// store whose rows are not all in its term dictionary.
     pub async fn probe_code_bounds(
@@ -345,7 +345,10 @@ impl VortexRdfStore {
             return Ok(None);
         };
         let probe: &Probe = &coded;
-        if let Some(code) = probe.bound_code(column) {
+        if let Some(slot) = probe.bound_slot(column) {
+            let Some(code) = self.slot_code(slot).await? else {
+                return Ok(None);
+            };
             let first = probe.clone().window(probe.offset, Some(1));
             let held = self.count_probe(&first).await? > 0;
             return Ok(held.then_some((code, code)));
@@ -364,14 +367,14 @@ impl VortexRdfStore {
     /// [`probe_codes`](Self::probe_codes)' column, sorted by code; two empty
     /// columns where it has no row. The counts are of rows, so a sum over the
     /// column is each code's value times its count. A window of no row is
-    /// answered at once, nothing looked up. A column the pattern binds to a
-    /// code holds that code alone, so the probe is only counted; a sorted
-    /// run with nothing left to check that ascends in the column and holds
-    /// many rows a code is read at its boundaries, a search a code; any other
-    /// probe's rows are passed over, that column alone, a chunk at a time, in
-    /// memory that follows the distinct codes. On file both yield to the
-    /// runtime between blocks of 65,536 matching rows, or of the codes whose
-    /// searches cost as much. A probe's terms are looked up as
+    /// answered at once, nothing looked up. A column the pattern binds, to a
+    /// term or a code, holds one code alone, so the probe is only counted; a
+    /// sorted run with nothing left to check that ascends in the column and
+    /// holds many rows a code is read at its boundaries, a search a code; any
+    /// other probe's rows are passed over, that column alone, a chunk at a
+    /// time, in memory that follows the distinct codes. On file both yield to
+    /// the runtime between blocks of 65,536 matching rows, or of the codes
+    /// whose searches cost as much. A probe's terms are looked up as
     /// [`probe_code_bounds`](Self::probe_code_bounds) looks them up. An
     /// [`InvalidOperation`](crate::VortexRdfError::InvalidOperation) on a
     /// store whose rows are not all in its term dictionary.
@@ -397,7 +400,10 @@ impl VortexRdfStore {
             return Ok((Buffer::empty(), Buffer::empty()));
         };
         let probe: &Probe = &coded;
-        if let Some(code) = probe.bound_code(column) {
+        if let Some(slot) = probe.bound_slot(column) {
+            let Some(code) = self.slot_code(slot).await? else {
+                return Ok((Buffer::empty(), Buffer::empty()));
+            };
             return Ok(match self.count_probe(probe).await? {
                 0 => (Buffer::empty(), Buffer::empty()),
                 rows => (Buffer::from(vec![code]), Buffer::from(vec![rows as u64])),
@@ -527,6 +533,27 @@ impl VortexRdfStore {
             },
         };
         Ok(Some(Coded::Codes(Box::new(coded))))
+    }
+
+    /// The code every row of a match holds in the column `slot` binds: the
+    /// slot's own code, or its term's, looked up by the match's own prelude
+    /// ([`prepare_pattern`](crate::store::layouts::ResolvedLayout::prepare_pattern)
+    /// of the pattern of that slot alone); `None` for a term the dictionary
+    /// lacks. The probe itself keeps its terms: a view that still holds a
+    /// pattern's pending matches answers a probe binding the same term as one
+    /// match of both patterns
+    /// ([`OwnedQuadPattern::and`](crate::store::layouts::OwnedQuadPattern::and)),
+    /// and a code in the term's place would not join, so counting it would
+    /// read the view's rows.
+    async fn slot_code(&self, slot: TermRef<'_>) -> Result<Option<TermCode>> {
+        if let Some(code) = slot.code() {
+            return Ok(Some(code));
+        }
+        let prepared = self.layout.prepare_pattern(slot.into()).await?;
+        let Prepared::Codes(codes) = prepared else {
+            return Ok(None);
+        };
+        codes.probe_code(slot)
     }
 
     /// Skip the dictionary lookup future for code-only probes and views

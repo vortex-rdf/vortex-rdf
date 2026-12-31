@@ -6,7 +6,7 @@ use oxrdf::{GraphName, NamedNode, NamedOrBlankNode, Term};
 use crate::CodePattern;
 use crate::common::terms::{self, Trust, at};
 use crate::error::Result;
-use crate::store::layouts::QuadPattern;
+use crate::store::layouts::{QuadPattern, TermRef};
 use crate::store::query::keep::Keep;
 use crate::store::schema::{QuadColumn, Slot, TermCode};
 
@@ -145,10 +145,16 @@ impl Probe {
         }
     }
 
-    /// The code the probe's pattern binds `column` to, when it binds no term
-    /// ([`code_pattern`](Self::code_pattern)); `None` for a free column.
-    pub(super) fn bound_code(&self, column: QuadColumn) -> Option<TermCode> {
-        self.code_pattern()?.slots()[column.index()]
+    /// What the probe's pattern binds `column` to, a term or a code; `None`
+    /// for a free column.
+    pub(super) fn bound_slot(&self, column: QuadColumn) -> Option<TermRef<'_>> {
+        let pattern = self.pattern();
+        match column {
+            QuadColumn::S => pattern.subject.map(TermRef::Subject),
+            QuadColumn::P => pattern.predicate.map(TermRef::Predicate),
+            QuadColumn::O => pattern.object.map(TermRef::Object),
+            QuadColumn::G => pattern.graph.map(TermRef::Graph),
+        }
     }
 
     /// The probe's pattern as codes, when it binds no term: what a located

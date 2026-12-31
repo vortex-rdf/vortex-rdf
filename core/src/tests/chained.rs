@@ -3,8 +3,10 @@
 //! never computes those pending ids, and answers what matching the second
 //! pattern over the first view's rows answers.
 
+use super::aggregate_reads::code_counts;
 use super::indexes::copy_index_script_dataset;
 use super::*;
+use crate::QuadColumn;
 
 /// 3,300 quads `s{i:04} p{i % 3} "o{i % 5}"` alternating between the copy
 /// script's two graphs, beside the graphs: a predicate's run holds 1,100
@@ -205,7 +207,8 @@ async fn test_only_a_wide_pending_view_chains_as_one_match() {
 /// one match of both patterns as well, counted or read. A pending view is
 /// never one a located run reads, so the probe's terms stay terms, as the
 /// view's pattern spells them, and its window of codes is the one its
-/// view's (`run_probe`'s) codes give.
+/// view's (`run_probe`'s) codes give; the bounds and the value counts of the
+/// column it binds again only count it.
 #[tokio::test]
 async fn test_a_term_probe_rebinding_a_pending_role_chains_as_one_match() {
     let (_dirs, stores) = wide_chain_stores().await;
@@ -227,6 +230,24 @@ async fn test_a_term_probe_rebinding_a_pending_role_chains_as_one_match() {
         }
         pending_code_views += usize::from(pending);
         let first = Probe::new(None, Some(p1.clone()), None, None).window(0, Some(1));
+        let code = store.probe_codes(&first).await.unwrap()[1][0];
+        // Each read is one match of both patterns, with no pass.
+        let merged = usize::from(pending);
+        let read = Recorder::start();
+        assert_eq!(
+            by_p.probe_code_bounds(&probe, QuadColumn::P).await.unwrap(),
+            Some((code, code)),
+            "{tag}"
+        );
+        assert_eq!(read.count(&Event::ChainMerged), merged, "{tag}");
+        assert_eq!(
+            code_counts(&by_p, &probe, QuadColumn::P).await,
+            [(code, 220)],
+            "{tag}"
+        );
+        assert_eq!(read.count(&Event::ChainMerged), 2 * merged, "{tag}");
+        let passed = read.count_where(|e| matches!(e, Event::ColumnPassed { .. }));
+        assert_eq!(passed, 0, "{tag}: a pass");
         let view = by_p.run_probe(&first).await.unwrap();
         assert_eq!(
             by_p.probe_codes(&first).await.unwrap(),
