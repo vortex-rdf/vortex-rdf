@@ -71,14 +71,20 @@ whole quads.
 The diagram below gives an overview of a store's lifecycle:
 
 ```mermaid
-flowchart TD
-    RDF["RDF text or quads"] --> Build["Sort, deduplicate and encode"]
-    Build -->|Write| File[".vortex file or bytes"]
-    Build -->|Use directly| Base["Store base"]
-    File -->|Open| Base
-    Base --> Match["Match a pattern"]
-    Match --> View["View of matching rows"]
-    View -->|Narrow again| Match
-    View --> Count["Count or test existence"]
-    View --> Read["Read columns or quads"]
+flowchart TB
+    subgraph Build["Build or open a store"]
+        direction LR
+        RDF["RDF text or quads"] --> Encode["Sort, deduplicate and encode"]
+        Encode -->|Write| File[".vortex file or bytes"]
+        Encode -->|Use directly| Base["Store base"]
+        File -->|Open| Base
+    end
+    subgraph Query["Query the store"]
+        direction LR
+        Match["Match a pattern"] --> View["View of matching rows"]
+        View -->|Narrow again| Match
+        View --> Count["Count or test existence"]
+        View --> Read["Read columns or quads"]
+    end
+    Build --> Query
 ```

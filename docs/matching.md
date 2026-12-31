@@ -1088,6 +1088,17 @@ The point-read thresholds (`LOCATED_POINT_READ_MAX_ROWS`,
 `POINT_KEEP_MAX_ROWS`, `POINT_IDS_PER_SPLIT`, `TAKE_ROWS`) are in
 [file-format.md §11](file-format.md#11-constants).
 
+### Memory on Linux with glibc
+
+Keeping freed buffers available for the next read can increase resident memory.
+The CLI uses mimalloc. The Python module tunes glibc on import unless you
+already configured it. To use the same settings in a Rust program or JVM,
+set this variable before starting the process:
+
+```sh
+export GLIBC_TUNABLES=glibc.malloc.trim_threshold=67108864:glibc.malloc.top_pad=16777216:glibc.malloc.mmap_threshold=33554432
+```
+
 ---
 
 ## 13. What each path costs

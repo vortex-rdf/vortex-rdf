@@ -1,9 +1,19 @@
 # Vortex-RDF for JavaScript
 [![npm](https://img.shields.io/npm/v/@vortex-rdf/vortex-rdf-store.svg)](https://www.npmjs.com/package/@vortex-rdf/vortex-rdf-store)
 
-Build an immutable [Vortex-RDF](../README.md) store from RDF text,
-RDF/JS quads or `.vortex` bytes. Query it in Node.js or a browser using
-the same WebAssembly module.
+Build a [Vortex-RDF](../README.md) store from RDF text, RDF/JS quads or `.vortex` bytes, and query it in Node.js or the browser. A store never changes once it is built.
+
+### Contents
+
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Loading and saving](#loading-and-saving)
+- [Reading quads](#reading-quads)
+- [Build options](#build-options)
+- [Releasing memory](#releasing-memory)
+- [Term codes](#term-codes-low-level)
+- [TypeScript](#typescript)
+- [Development](#development)
 
 ## Install
 
@@ -11,237 +21,319 @@ the same WebAssembly module.
 npm install @vortex-rdf/vortex-rdf-store
 ```
 
-Use ES modules (`import`, not `require`). Node.js reads the `.wasm`
-file from disk. Browsers fetch it relative to the module URL.
+The package is an ES module: load it with `import`, not `require`. It uses top-level `await`, which current versions of Vite, Rollup and webpack support without any setup. For webpack before 5.83, set `experiments: { topLevelAwait: true }`.
 
-> **Bundler note:** both entry points use top-level `await`. Vite and Rollup
-> support this by default; webpack 5 needs
-> `experiments: { topLevelAwait: true }` enabled in its config.
+Without a bundler, serve the whole package folder: the module loads its `.wasm` file from there.
 
 ## Quick start
 
 ```javascript
-import { VortexRdfStore, serializeRdf } from '@vortex-rdf/vortex-rdf-store';
+import { VortexRdfStore } from '@vortex-rdf/vortex-rdf-store';
 
-const bytes = await serializeRdf('<http://ex/s> <http://ex/p> "o" .', 'turtle');
-const store = await VortexRdfStore.fromBytes(bytes);
-for await (const quad of store.match(null, 'http://ex/p', null, null)) {
+const turtle = `
+  @prefix ex:   <http://ex.org/> .
+  @prefix foaf: <http://xmlns.com/foaf/0.1/> .
+
+  ex:alice foaf:name "Alice" ; 
+     foaf:age 42 ; 
+     foaf:knows ex:bob .
+
+  ex:bob foaf:name "Bob" ;   
+     foaf:age 25 .
+`;
+const store = await VortexRdfStore.fromString(turtle, 'turtle');
+
+const name = 'http://xmlns.com/foaf/0.1/name';
+for (const quad of store.getQuads(null, name)) {
   console.log(quad.subject.value, quad.object.value);
 }
+
+// http://ex.org/alice Alice
+// http://ex.org/bob Bob
 ```
+
+All the examples on this page use this store. They cover the main features. For the exact rules of a method, see its description in your editor or in [`api.d.ts`](src/api.d.ts).
+
+## Loading and saving
+
+```mermaid
+flowchart LR
+    TextIn["RDF text"] -->|"fromString()"| Store["VortexRdfStore"]
+    QuadsIn["RDF/JS quads"] -->|"fromQuads()"| Store
+    BytesIn[".vortex bytes"] -->|"fromBytes()"| Store
+    Store -->|"toRdf()"| TextOut["RDF text"]
+    Store -->|"match(), getQuads()"| QuadsOut["RDF/JS quads"]
+    Store -->|"toBytes()"| BytesOut[".vortex bytes"]
+```
+
+Save a store as a `.vortex` file and open it again in Node.js:
+
+```javascript
+import { readFile, writeFile } from 'node:fs/promises';
+
+await writeFile('people.vortex', await store.toBytes());
+const reopened = await VortexRdfStore.fromBytes(await readFile('people.vortex'));
+```
+
+Or open it in a browser:
+
+```javascript
+const response = await fetch('people.vortex');
+const bytes = new Uint8Array(await response.arrayBuffer());
+const fetched = await VortexRdfStore.fromBytes(bytes);
+```
+
+Exchange quads with other RDF/JS libraries, or write RDF text:
+
+```javascript
+// From an array or a stream of quads
+const copy = await VortexRdfStore.fromQuads(store.getQuads());
+
+const nquads = await store.toRdf('nquads');
+```
+
+- **RDF formats:** `ntriples`, `nquads`, `turtle`, `trig`, `n3`, `rdfxml` and `jsonld`.
+- **Shortcuts:** `serializeRdf(text, format)` turns RDF text into `.vortex` bytes, and `deserializeRdf(bytes, format)` turns them back into text.
+- **Compatible files:** the command line tool and the Python and Java bindings read the same `.vortex` files.
+- **Only open bytes you trust.** Their content is [not fully checked](../docs/file-format.md#10-what-a-file-must-satisfy).
 
 ## Reading quads
 
-### Loading data
+A pattern has four positions: subject, predicate, object and graph, in that order. Give the ones you know, and pass `null` or nothing for the others.
 
-```typescript
-import { VortexRdfStore } from '@vortex-rdf/vortex-rdf-store';
-import { Readable } from 'node:stream';
+| To match | Pass |
+| --- | --- |
+| an IRI | the IRI as a string, or an RDF/JS named node |
+| a literal, a blank node or the default graph | an RDF/JS term, such as `df.literal('Alice')` |
+| anything | `null` |
 
-const text = '<http://ex/s> <http://ex/p> "o" .';
-const store = await VortexRdfStore.fromString(text, 'turtle');
-const quads = store.getQuads(null, null, null, null);
-const fromArray = await VortexRdfStore.fromQuads(quads);
-const fromStream = await VortexRdfStore.fromQuads(Readable.from(quads));
-const fromBytes = await VortexRdfStore.fromBytes(await store.toBytes());
-```
+Here `df` is any RDF/JS data factory, for example the one in [`rdf-data-factory`](https://www.npmjs.com/package/rdf-data-factory).
 
-`fromString` accepts `ntriples`, `nquads`, `turtle`, `trig`, `n3`, `rdfxml`
-and `jsonld`, plus `nt`, `nq`, `ttl`, `rdf` and `xml`.
-`fromQuads` accepts arrays or RDF/JS streams. A stream error rejects the promise.
+| Method | Returns |
+| --- | --- |
+| `countQuads` | the number of matches |
+| `getQuads` | an array of quads |
+| `match` | an RDF/JS stream of quads, for large results |
+| `has(quad)` | whether the store holds this quad |
+| `size()` | the number of quads in the store |
 
-`layout()` and `indexes()` report what a store was built with, as the same kebab-case names `BuildOptions` takes (`store.layout()` is `'dictionary'`; `store.indexes()` is an array such as `['secondary-by-reference']`).
-
-### Querying
-
-`match(subject, predicate, object, graph)` immediately returns an RDF/JS
-[`Stream<Quad>`](https://rdf.js.org/stream-spec/#source-interface). Pass
-an RDF/JS term, a bare IRI string or a [term code](#term-codes-low-level)
-to match a value. Use `null`, `undefined` or an RDF/JS `Variable` as a
-wildcard. Bare IRIs work in patterns, not inside quads.
+The first three accept `limit` and `offset` in a fifth argument:
 
 ```javascript
-store.match(null, myPredicate, null, null)
-  .on('data', (quad) => console.log(`${quad.subject.value} -> ${quad.object.value}`))
+store.size();                                                 // 5
+store.countQuads(null, name);                                 // 2
+
+// Is there at least one match?
+store.countQuads(null, name, null, null, { limit: 1 }) > 0;   // true
+
+// Skip one match, then take up to 10
+store.getQuads(null, name, null, null, { offset: 1, limit: 10 });
+```
+
+### Streaming
+
+`match` reads up to 8,192 rows at a time, and only continues when you have used them:
+
+```javascript
+for await (const quad of store.match(null, name)) {
+  console.log(quad.object.value);
+}
+
+// The same with events
+store.match(null, name)
+  .on('data', (quad) => console.log(quad.object.value))
+  .on('error', (error) => console.error(error))
   .on('end', () => console.log('done'));
 ```
 
-The returned stream also implements `Symbol.asyncIterator`, so it can be consumed with `for await` (in TypeScript, cast to `AsyncIterable<Quad>` since the declared type is `Stream<Quad>`):
+To stop early, leave the loop or call `destroy()` on the stream.
 
-```javascript
-for await (const quad of store.match(null, myPredicate, null, null)) {
-  console.log(quad.object.value);
-}
-```
+### Working with quads
 
-The stream reads up to 8,192 rows at a time in `getQuads` order. It waits
-until you consume the current chunk before reading the next one. A failed
-read emits `error`. To receive `end`, consume the stream using `data`
-events, `read()` or `for await`.
+A quad has a `subject`, `predicate`, `object` and `graph`, as in RDF/JS. Compare quads and terms with `equals`, also with those of other RDF/JS libraries.
 
-The stream retains its view even if you call `store.free()`. To release it
-early, leave the `for await` loop or call `destroy()` on the stream. The
-runtime supports `destroy()` but `@rdfjs/types` does not declare it.
+Quads look up their terms in the store when you read them. Copying one with `structuredClone` or `{ ...quad }` therefore doesn't work: copy the values you need instead.
 
-`getQuads` returns an array. `countQuads` counts matches without creating
-quad objects. Both calls are synchronous:
+### Errors
 
-```javascript
-const quads = store.getQuads(null, myPredicate, null, null);
-const n = store.countQuads(null, myPredicate, null, null);
-```
-
-`match`, `getQuads` and `countQuads` take an optional fifth argument, `{ keep, offset, limit }`, that narrows the match inside the store before any quad is read: `store.getQuads(null, myPredicate, null, null, { limit: 10 })` reads the match's first ten quads. A window works on every layout; a `keep` selects rows by term code ([Term codes](#term-codes-low-level)).
-
-The returned quads implement the RDF/JS `Quad` and `Term` interfaces.
-Dictionary stores decode terms on demand and cache their strings. For two
-terms from the same dictionary, `.equals` compares codes directly. You can
-also compare with terms from other RDF/JS libraries. Quads are views, not
-plain objects: don't use `structuredClone` or rely on enumerating properties.
-
-Test membership of a single quad with `has` (an exact four-component lookup) and read the quad count with `size`; both are synchronous, like `getQuads` and `countQuads`:
-
-```javascript
-if (store.has(myQuad)) {
-  console.log('present');
-}
-console.log(store.size());
-```
-
-An invalid pattern term, or a malformed quad object given to `has`, throws a `TypeError`; a malformed quad object given to `fromQuads` rejects with one. Every quad entry point (`has`, and `fromQuads` on an array or a stream) validates a quad by one rule: each term must be an RDF/JS term object (a bare string is not one) of its position's kind, and its IRI, blank-node label, language tag or datatype IRI must be valid. An absent graph is the default graph. `fromQuads` names a malformed quad by its index in the array, or by its position in a stream.
-
-Errors follow Node's convention: a `TypeError` for an argument of the wrong kind or shape (a term, quad or option of the wrong type, or a format, layout or index name the store does not know), a `RangeError` for a number outside its argument's range (a term code, a row count), and an `Error` for what the store cannot do, such as reading a code on a store whose rows aren't code-addressable or opening bytes that are no store.
-
-### RDF text out
-
-```javascript
-const turtle = await store.toRdf('turtle');   // any supported format name
-```
-
-## Term codes (low-level)
-
-In the default `dictionary` layout, each term has a `u64` code in a
-dictionary sorted by type, then by value. Codes therefore compare as the
-types and values of their terms do, not as their spellings. JavaScript
-represents codes as numbers and rejects values above
-`Number.MAX_SAFE_INTEGER` rather than rounding them. `termDict()` returns
-an immutable `TermDict` handle, or `undefined` for other layouts:
-
-```javascript
-const dict = store.termDict();   // TermDict | undefined
-if (dict) {
-  const code = dict.encode('<http://schema.org/name>');  // VortexRdfStore.ABSENT if absent
-  if (code !== VortexRdfStore.ABSENT) {
-    console.log(dict.decode(code));                      // '<http://schema.org/name>'
-  }
-}
-```
-
-`decode`/`encode` speak N-Triples term strings — `<iri>`, `_:blank`, `"lit"@lang`, `"lit"^^<dt>`, and `''` for the default graph. `encode` also takes the variant spellings of those — an IRI without angle brackets, an `xsd:string`-typed literal, an upper-case language tag, `default` or `[]` for the default graph — and returns the stored form's code; a malformed term throws. The handle keeps decoding correctly after the store is freed, because it retains the dictionary its codes address. It is a wasm-side handle — call `free()` when done (also wired to `Symbol.dispose`, so `using` disposes it automatically).
-
-A pattern position takes a code as a plain number, so code-space joins can probe the store without decoding: `store.countQuads(subjectCode, null, null, null)`. A code past the dictionary, or one no quad holds at that position, matches nothing, and a number that is no code (negative, fractional, past 2^53 − 1) throws a `RangeError`. For a term the dictionary lacks, `encode` answers `VortexRdfStore.ABSENT` (`Number.MAX_SAFE_INTEGER`), a code past every dictionary, so its answer can be bound as it is: an absent term matches no quad. A code needs code-addressable rows: without them `getQuads` and `countQuads` throw for a code, `match`'s stream errors, and the code reads below answer `null`.
-
-`matchCodes` is its pattern-matching counterpart: it resolves a pattern to the matched rows' raw term codes — four columnar `Float64Array`s `{ s, p, o, g }` of exact integer codes plus a `length` — without materializing any term strings, and returns `null` under the same conditions `termDict()` returns `undefined`:
-
-```javascript
-const cols = store.matchCodes(null, myPredicate, null, null);
-if (cols) {
-  console.log(cols.length, dict.decode(cols.o[0]));
-}
-```
-
-`match`/`getQuads` are the supported way to read quads; `matchCodes` is the low-level path for callers that join, count and de-duplicate in code space and decode each distinct term once.
-
-Every read (`match`, `getQuads`, `countQuads`, `matchCodes` and `matchCodeChunks`) takes an optional fifth argument that narrows the match inside the store, before any row is gathered. `keep` keeps, per position, the rows whose code is in a code set — a `Float64Array` (a column `matchCodes` returned, say) or an array of codes — or in a code range, an object `{ start, end }` holding the codes `start <= code < end`. `offset` and `limit` then window the kept rows: a window that cuts rows takes them in the match's order (a `secondary-by-copy` index's for a pattern it serves, else base row order, as for a set of subjects kept of such a pattern that the store locates in its base), while a `limit` that cannot cut a row (no `offset`, and at least the match's row count, or a bound on it, known without reading) returns the match as it is, in the order the call without a limit returns. `countQuads(…, { limit: 1 })` is an existence test. A keep needs code-addressable rows: without them the code reads answer `null` as always, `getQuads` and `countQuads` throw for a keep, and `match`'s stream errors. A window works on every layout:
-
-```javascript
-const people = store.matchCodes(null, rdfType, foafPerson, null);
-if (people) {
-  const named = store.countQuads(null, foafName, null, null, { keep: { s: people.s } });
-  const page = store.matchCodes(null, foafName, null, null, { keep: { s: people.s }, offset: 100, limit: 100 });
-}
-```
-
-`matchCodeChunks` reads the same columns in chunks: a synchronous iterable of `{ s, p, o, g, length }` chunks of at most `batchRows` rows (8,192 by default), in `matchCodes`' order, each holding a `Float64Array` copy of only the `columns` you name. It takes `matchCodes`'s options plus `columns`, `batchRows` and an `AbortSignal` as `signal`, and returns `null` where `matchCodes` does. Each pull reads one chunk, so the work stops when the pulls stop. Once the signal aborts, the next pull throws its `reason` (an `AbortError` unless `abort(reason)` gave another), as `signal.throwIfAborted()` would, so a loop it stops cannot pass for one that ran to the end; a signal aborted before the call makes the call throw it, without resolving the match. The iterable's wasm-side handle is freed at its end, when a `for…of` leaves it early, and by `using`:
-
-```javascript
-for (const chunk of store.matchCodeChunks(null, foafKnows, null, null, { columns: ['s', 'o'] }) ?? []) {
-  join(chunk.s, chunk.o, chunk.length);
-}
-```
-
-`matchCodesMany` answers a batch of probes, each an array `[s, p, o, g]` or an object `{ s, p, o, g, keep, limit, offset }`, as an iterable of per-probe `{ s, p, o, g, length }` columns in input order (`null` for each where `matchCodes` answers `null`, and then no probe runs); `countQuadsMany` returns the probes' counts as an array, on every layout. Every probe is parsed before any runs, and each `next()` answers one probe, so the work stops when the pulls stop. A chunk or batch iterable reads the store as it was when the call was made, freed since or not, and holds the store's rows until it is done.
+| Error | Cause |
+| --- | --- |
+| `TypeError` | an argument of the wrong type, a malformed term or quad, or an unknown format, layout, index or option |
+| `RangeError` | a number out of range, such as a negative `limit` |
+| `Error` | RDF that doesn't parse, bytes that aren't a store, or a call this store can't answer |
 
 ## Build options
 
-`fromString`, `fromQuads` and `serializeRdf` accept an optional `BuildOptions` object; every field is optional. Quads are always sorted by subject → predicate → object → graph while the columnar array is built — that global order is what gives subject lookups their binary search and what every secondary index routes against. The wasm build sorts in memory (WebAssembly has no filesystem for an out-of-core builder) and takes no builder option.
+`fromString`, `fromQuads` and `serializeRdf` take the same options:
 
 ```javascript
-const store = await VortexRdfStore.fromString(data, 'nquads', {
-  layout: 'dictionary',                   // 'dictionary' (default) | 'default' | 'typed-object'
-  indexes: ['secondary-by-reference'],    // default: []
+const indexed = await VortexRdfStore.fromString(turtle, 'turtle', {
+  layout: 'dictionary',
+  indexes: ['secondary-by-copy'],
 });
+
+indexed.layout();     // 'dictionary'
+indexed.indexes();    // ['secondary-by-copy']
 ```
 
-**`layout`** — how terms are encoded into columns. `'dictionary'` is the default in every vortex-rdf frontend (JS, Python and the CLI):
+**Layouts**
 
-| Value | Notes |
+| Layout | How terms are stored |
 | --- | --- |
-| `'dictionary'` (default) | Terms replaced by codes into a term dictionary sorted by type and then by value. Most compact and fastest to query; backs the integer `.equals` fast path on lazy quads |
-| `'default'` | All four terms as N-Triples strings |
-| `'typed-object'` | Object split into kind/value/datatype/language columns |
+| `dictionary` (default) | Each distinct term is stored once, and quads refer to it by number. The most compact and the fastest to query. |
+| `default` | Every quad holds its terms as text. |
+| `typed-object` | Like `default`, but with the object split into kind, value, datatype and language. |
 
-**`indexes`** — secondary access paths, each costing extra space:
+**Indexes**
 
-| Value | Notes |
+Quads are sorted by subject, so finding a subject is always fast. Add an index if you often search by predicate or object alone:
+
+| Index | What it adds |
 | --- | --- |
-| `'secondary-by-reference'` | Sorted predicate/object columns plus row-id back-references, so predicate-only and object-only patterns use a binary search instead of a full scan |
-| `'secondary-by-copy'` | Two complete extra copies of the quad columns — one sorted by `(p, o, s, g)`, one by `(o, s, p, g)` — giving predicate- and object-bound patterns (including predicate+object prefix lookups) the same sorted access path subjects have |
+| `secondary-by-reference` | Sorted lists of predicates and objects that point to their quads. |
+| `secondary-by-copy` | Two more copies of the quads, sorted by predicate and by object. Usually faster to read, but larger. |
 
-## Bytes & files
+## Releasing memory
+
+A store lives in WebAssembly memory. Call `free()` when you are done with it, or declare it with `using` to free it at the end of the block:
 
 ```javascript
-import { VortexRdfStore, serializeRdf, deserializeRdf } from '@vortex-rdf/vortex-rdf-store';
-
-// Store <-> native-container bytes (the `.vortex` file format)
-const bytes = await store.toBytes();
-const again = await VortexRdfStore.fromBytes(bytes);
-
-// One-shot conversions, without holding a store
-const vortex = await serializeRdf(turtleText, 'turtle', { layout: 'dictionary' });
-const nquads = await deserializeRdf(vortex, 'nquads');
+{
+  using temporary = await VortexRdfStore.fromString(turtle, 'turtle');
+  console.log(temporary.size());    // 5
+}
 ```
 
-`toBytes` writes the same exchange format the CLI and the Python bindings read, so a buffer can be written to disk as a `.vortex` file or handed across bindings. `fromBytes` trusts its input as any `.vortex` reader does: it takes stored terms as UTF-8 and their offsets as written, unchecked, so open only bytes a trusted writer produced ([file format §10](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/file-format.md#10-what-a-file-must-satisfy)).
+If you do neither, the memory is only released when JavaScript collects the store as garbage. You can free a store while one of its streams is still open: the stream keeps what it needs until it ends.
 
-A `VortexRdfStore` is a wasm-side handle: call `free()` when you are done with it, or declare it with `using` (`free` is wired to `Symbol.dispose`); an unfreed store is reclaimed only when its JS wrapper is garbage-collected. Freeing a store does not cut short the reads under way: a `match` stream or a chunk or batch iterable keeps reading the store as it was, and holds its rows until it is done.
+## Term codes (low-level)
+
+You don't need this section to read quads. It is for query engines and other programs that work through many matches.
+
+A `dictionary` store gives each distinct term a number, its **code**. Its quads hold only codes. This is what the example store looks like inside:
+
+```text
+Dictionary            Quads (s p o g)
+
+0  default graph      5 7 4 0    ex:alice  foaf:age    42
+1  "Alice"            5 8 6 0    ex:alice  foaf:knows  ex:bob
+2  "Bob"              5 9 1 0    ex:alice  foaf:name   "Alice"
+3  25                 6 7 3 0    ex:bob    foaf:age    25
+4  42                 6 9 2 0    ex:bob    foaf:name   "Bob"
+5  ex:alice
+6  ex:bob
+7  foaf:age
+8  foaf:knows
+9  foaf:name
+```
+
+Numbers are faster to compare than text. You can match and join with codes, and decode only the terms you need at the end.
+
+- Codes are sorted by the type of the term, then by its value. That is why 25 comes before 42.
+- A code only has a meaning in its own store.
+- The other layouts have no codes: `termDict()` returns `undefined` and `matchCodes()` returns `null`.
+
+### Matching with codes
+
+```javascript
+const terms = store.termDict();
+
+const knows = terms.encode('<http://xmlns.com/foaf/0.1/knows>');    // 8
+terms.decode(knows);                       // '<http://xmlns.com/foaf/0.1/knows>'
+
+const found = store.matchCodes(null, knows);
+found.length;                              // 1
+terms.decode(found.o[0]);                  // '<http://ex.org/bob>'
+```
+
+- Here terms are written as in N-Triples: `<iri>`, `"text"`, `"text"@en` or `"42"^^<datatype>`.
+- Patterns accept a code wherever they accept a term.
+- A term that isn't in the store gets the code `VortexRdfStore.ABSENT`, which matches nothing.
+- `matchCodes` returns one `Float64Array` per position (`s`, `p`, `o` and `g`) and their `length`.
+- Free a `TermDict` when you are done with it, like a store.
+
+### Narrowing a match with `keep`
+
+`keep` lists the codes you accept in a position. Use it to let the result of one match narrow the next:
+
+```javascript
+// Alice's friends, then the names of those friends
+const friends = store.matchCodes('http://ex.org/alice', knows).o;
+const [friend] = store.getQuads(null, name, null, null, { keep: { s: friends } });
+friend.object.value;    // 'Bob'
+```
+
+| Value | Accepts |
+| --- | --- |
+| a column, or an array such as `[5, 6]` | exactly these codes |
+| `{ start: 5, end: 7 }` | the codes from 5 up to, but not including, 7 |
+
+### Large results
+
+`matchCodeChunks` returns the same columns in chunks. Name the columns you need, so the others are not copied:
+
+```javascript
+const chunks = store.matchCodeChunks(null, knows, null, null, { columns: ['s', 'o'] });
+for (const { s, o, length } of chunks) {
+  console.log(length, s, o);
+}
+```
+
+Each chunk has up to 8,192 rows, which you can change with `batchRows`. Pass an `AbortSignal` as `signal` to be able to stop between two chunks.
+
+### Many patterns at once
+
+Write a pattern as an array, or as an object to add `keep`, `limit` or `offset`:
+
+```javascript
+const patterns = [
+  [null, name, null, null],
+  { s: 'http://ex.org/alice', limit: 10 },
+];
+
+store.countQuadsMany(patterns);    // [2, 3]
+for (const { length } of store.matchCodesMany(patterns)) {
+  console.log(length);             // 2, then 3
+}
+```
+
+The API calls a pattern written this way a **probe**.
 
 ## TypeScript
 
-The package ships a hand-written `src/api.d.ts` typed against `@rdfjs/types`, embedded into the wasm-pack output; it is the public surface, checked by `npm run typecheck`.
+The package includes its types, based on `@rdfjs/types`:
 
 ```typescript
-import { VortexRdfStore, type BuildOptions } from '@vortex-rdf/vortex-rdf-store';
-import { DataFactory } from 'rdf-data-factory';
+import type { Quad } from '@rdfjs/types';
+import type { BuildOptions, Probe } from '@vortex-rdf/vortex-rdf-store';
+import { VortexRdfStore } from '@vortex-rdf/vortex-rdf-store';
 
-const df = new DataFactory();
-const options: BuildOptions = { layout: 'dictionary' };
-const store = await VortexRdfStore.fromString(data, 'nquads', options);
+const options: BuildOptions = { indexes: ['secondary-by-copy'] };
+const store = await VortexRdfStore.fromString(turtle, 'turtle', options);
 
-for (const quad of store.getQuads(null, df.namedNode('http://schema.org/name'), null, null)) {
+// The RDF/JS stream type has no async iterator, so `for await` needs a cast
+for await (const quad of store.match() as unknown as AsyncIterable<Quad>) {
   console.log(quad.subject.value);
 }
+
+// A list of patterns needs its type
+const patterns: Probe[] = [
+  [null, name, null, null],
+  { s: 'http://ex.org/alice', limit: 10 },
+];
+store.countQuadsMany(patterns);
 ```
 
 ## Development
 
-The package is built with [wasm-pack](https://rustwasm.github.io/wasm-pack/) targeting `web`; one build (`pkg/web/`) backs both environments. `entry/node.js` and `entry/browser.js` are small hand-written wrappers that differ only in how they supply the `.wasm` bytes to the generated `init()`, and `package.json`'s `exports` map picks one per environment.
-
 ```bash
-npm run build       # wasm-pack build into pkg/web/ (build:fast skips wasm-opt)
-npm test            # vitest suite (requires a build)
-npm run typecheck   # tsc over the tests and benchmarks, against the published API
+npm run build        # builds the WebAssembly module into pkg/web/
+npm run build:fast   # the same, without optimizing the module
+npm test             # runs the tests, after a build
+npm run typecheck    # checks the tests and benchmarks against the published types
 ```
+
+The build uses [wasm-pack](https://rustwasm.github.io/wasm-pack/). Node.js and browsers share one module and differ only in how they load it: see `entry/node.js` and `entry/browser.js`. The public types are written by hand in `src/api.d.ts`.
 
 Benchmarks live in [bench/](bench/README.md).
 
