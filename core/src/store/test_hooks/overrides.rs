@@ -166,8 +166,9 @@ override_hook! {
     /// past this one.
     POINT_CAP: usize, forced_point_cap, ForcedPointCap;
 
-    /// While alive, this thread's located reads of a file's codes yield to
-    /// the runtime every `rows` rows they decode, in place of `YIELD_ROWS`
+    /// While alive, this thread's located reads of a file's codes, and its
+    /// aggregates of a probe's column on file, yield to the runtime every
+    /// `rows` rows they decode, in place of `YIELD_ROWS`
     /// (`scan/column_reads.rs`): a fixture of a few thousand rows still has
     /// runs whose reads yield.
     YIELD_ROWS: u64, forced_yield_rows, ForcedYieldRows, cfg(feature = "file-io");

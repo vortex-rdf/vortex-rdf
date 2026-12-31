@@ -26,7 +26,7 @@ use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::probes::probe_buffer;
 #[cfg(feature = "file-io")]
 use crate::store::scan::column_reads::{
-    PastPointCap, leaves_holding, listed_in, read_codes, take_codes,
+    PastPointCap, Yields, leaves_holding, listed_in, read_codes, take_codes,
 };
 use crate::store::schema::TermCode;
 use crate::store::view::selection::point_sized;
@@ -222,6 +222,13 @@ impl Column {
                 Ok(Some(rows(probe.probe().bounds_in(within, code)).end))
             }
         }
+    }
+
+    /// The pacing of a loop of searches of the column on file, where none of
+    /// them waits; `None` in memory, where no read yields to the runtime.
+    #[cfg(feature = "file-io")]
+    pub(super) fn yields(&self) -> Option<Yields> {
+        matches!(&*self.0, Probes::File { .. }).then(Yields::new)
     }
 
     /// The codes at `rows`: on file a run of any length, read through the

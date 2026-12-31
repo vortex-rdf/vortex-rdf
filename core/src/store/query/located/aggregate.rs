@@ -16,11 +16,25 @@ use super::run::{GAP_BLOCK, LocatedRun, RunTable};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
+#[cfg(feature = "file-io")]
+use crate::store::scan::column_reads::yield_rows;
 use crate::store::schema::TermCode;
 use crate::{CodeChunkStream, Probe, QuadColumn};
 
-/// Rows of a chunk of the one column an aggregate passes over.
-pub(in crate::store::query) const PASS_ROWS: usize = GAP_BLOCK as usize;
+/// Rows of a chunk of the one column an aggregate passes over
+/// ([`pass_rows`]).
+const PASS_ROWS: usize = GAP_BLOCK as usize;
+
+/// [`PASS_ROWS`], but never more than the rows a read of a file decodes
+/// between its yields to the runtime, so a pass that yields between its
+/// chunks yields between those blocks.
+pub(in crate::store::query) fn pass_rows() -> usize {
+    #[cfg(feature = "file-io")]
+    if let Ok(block) = usize::try_from(yield_rows()) {
+        return PASS_ROWS.min(block);
+    }
+    PASS_ROWS
+}
 
 /// What a located run gives of one column of its probe's rows: the answer,
 /// or the column's codes left to pass over.
@@ -81,7 +95,7 @@ impl VortexRdfStore {
                 return Ok(Some(LocatedColumn::Answer(ends.bounds(window).await?)));
             }
         }
-        let codes = run.chunks(vec![column], PASS_ROWS, probe.offset, probe.limit);
+        let codes = run.chunks(vec![column], pass_rows(), probe.offset, probe.limit);
         Ok(Some(LocatedColumn::Codes(codes)))
     }
 
@@ -106,7 +120,7 @@ impl VortexRdfStore {
         {
             return Ok(Some(LocatedColumn::Answer(counts)));
         }
-        let codes = run.chunks(vec![column], PASS_ROWS, probe.offset, probe.limit);
+        let codes = run.chunks(vec![column], pass_rows(), probe.offset, probe.limit);
         Ok(Some(LocatedColumn::Codes(codes)))
     }
 
@@ -241,7 +255,9 @@ impl RunEnds {
     /// all match, whose first code is `first`, beside the rows of each: from
     /// each code's first position, the end of its rows by a search of the
     /// rest of the window, where the next code is read. `None` where a search
-    /// declines, or finds no row of the code it was given.
+    /// declines, or finds no row of the code it was given. On file it yields
+    /// to the runtime between codes, each counted as the rows of a pass it
+    /// costs as much as ([`rows_per_searched_code`]).
     async fn counts(
         &self,
         window: Range<u64>,
@@ -249,6 +265,8 @@ impl RunEnds {
     ) -> Result<Option<(Buffer<TermCode>, Buffer<u64>)>> {
         let (mut codes, mut counts) = (Vec::new(), Vec::new());
         let (mut start, mut code) = (window.start, first);
+        #[cfg(feature = "file-io")]
+        let mut yields = self.codes.yields();
         loop {
             let end = match self.codes.end_in(start..window.end, code).await? {
                 Some(end) if end > start => end,
@@ -258,6 +276,11 @@ impl RunEnds {
             counts.push(end - start);
             if end >= window.end {
                 break;
+            }
+            #[cfg(feature = "file-io")]
+            if let Some(yields) = &mut yields {
+                yields.count(rows_per_searched_code());
+                yields.pace().await;
             }
             let Some(&next) = self.codes.take(&[end]).await?.first() else {
                 return Ok(None);

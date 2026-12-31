@@ -111,7 +111,7 @@ A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and
 [`Probe::from_slots`](../core/src/store/query/batch/probe.rs#L95) parses one
 from the spelled terms and codes the bindings take), and streams through
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L285):
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L286):
 `probe_codes`' rows in its order, as chunks of the code columns asked for.
 A probe that a located run answers (its terms looked up as codes first,
 on a store whose rows are all in its term dictionary, and its keeps
@@ -130,7 +130,7 @@ are, each leaf's in one read, where a whole read of more than 1,024 takes
 them by Vortex, decoding each chunk they touch; any other probe streams
 its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L444) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L460) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
@@ -382,7 +382,7 @@ unbound or ill-typed operand does to its group, and `DISTINCT` are the
 engine's.
 
 A `MIN` or a `MAX` over a pattern's column needs no fold.
-[`probe_code_bounds`](../core/src/store/query/batch.rs#L331)`(probe, column)`
+[`probe_code_bounds`](../core/src/store/query/batch.rs#L333)`(probe, column)`
 answers the least and the greatest code of one column over a probe's rows, its
 keeps and window applied, or `None` where it has no row; a sorted run is read
 at its two ends alone, whatever its length, and any other probe's rows are
@@ -397,7 +397,7 @@ section's bounds. A store whose rows are not all in its term dictionary
 refuses the read.
 
 A `COUNT` by value, or an exact `SUM`, needs no fold either.
-[`probe_value_counts`](../core/src/store/query/batch.rs#L381)`(probe, column)`
+[`probe_value_counts`](../core/src/store/query/batch.rs#L385)`(probe, column)`
 answers the distinct codes of the column over the same rows, ascending, each
 beside the number of rows holding it, two empty columns where there is no
 row; a sorted run of many rows a code is read at the boundaries between its

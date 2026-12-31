@@ -3,14 +3,16 @@
 //! ([`read_codes`]) or a piece at a time ([`read_code_pieces`]), ascending
 //! positions ([`take_codes`]), the leaves those span ([`leaves_holding`]),
 //! and which of a set of ids a sorted run of the column lists
-//! ([`listed_in`]). They know nothing of patterns: a located run reads its
-//! tables' columns through them. A mapped file's segments never keep a read
-//! waiting, so the reads of a long run yield to the runtime every
-//! [`YIELD_ROWS`] rows they decode.
+//! ([`listed_in`]); and the pacing of a read made of many of those, over a
+//! stream of code chunks ([`paced`]) or a loop of searches ([`Yields`]). They
+//! know nothing of patterns: a located run reads its tables' columns through
+//! them. A mapped file's segments never keep a read waiting, so the reads of
+//! a long run yield to the runtime every [`YIELD_ROWS`] rows they decode.
 
 use std::ops::Range;
 use std::sync::Arc;
 
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use vortex_array::VortexSessionExecute as _;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_buffer::Buffer;
@@ -18,6 +20,7 @@ use vortex_layout::segments::SegmentSource;
 use vortex_rdf_encoded_search::ColumnChunks;
 use vortex_session::VortexSession;
 
+use crate::CodeChunkStream;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
@@ -82,7 +85,7 @@ const YIELD_ROWS: u64 = 65_536;
 
 /// The rows a located read decodes before it yields: [`YIELD_ROWS`], or what
 /// a test forced on this thread.
-fn yield_rows() -> u64 {
+pub(crate) fn yield_rows() -> u64 {
     #[cfg(test)]
     if let Some(rows) = crate::store::test_hooks::forced_yield_rows() {
         return rows;
@@ -90,29 +93,55 @@ fn yield_rows() -> u64 {
     YIELD_ROWS
 }
 
-/// The rows a located read decoded since it last yielded to the runtime.
-struct Yields {
+/// The rows a located read decoded since it last yielded to the runtime, or
+/// what another read of a file did, counted as the rows it costs as much as.
+pub(crate) struct Yields {
     every: u64,
     decoded: u64,
 }
 
 impl Yields {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             every: yield_rows(),
             decoded: 0,
         }
     }
 
+    /// Counts `rows` more rows decoded.
+    pub(crate) fn count(&mut self, rows: u64) {
+        self.decoded += rows;
+    }
+
     /// Before more rows are decoded: one yield to the runtime once the
     /// rows decoded since the last reach [`YIELD_ROWS`], none at the end of
     /// a read, which returns to its caller instead.
-    async fn pace(&mut self) {
+    pub(crate) async fn pace(&mut self) {
         if self.decoded >= self.every {
             self.decoded = 0;
             tokio::task::yield_now().await;
         }
     }
+}
+
+/// `chunks`, which read a file, for a caller that passes over them all: a
+/// chunk is handed on after one yield to the runtime where the rows handed
+/// on since the last reach [`YIELD_ROWS`], so none follows the last chunk.
+/// The read of each chunk counts its own rows from none, so without this a
+/// pass over chunks of a block or less may never yield.
+pub(crate) fn paced(chunks: CodeChunkStream) -> CodeChunkStream {
+    stream::try_unfold(
+        (chunks, Yields::new()),
+        |(mut chunks, mut yields)| async move {
+            let Some(columns) = chunks.try_next().await? else {
+                return Ok(None);
+            };
+            yields.pace().await;
+            yields.count(columns.first().map_or(0, Buffer::len) as u64);
+            Ok(Some((columns, (chunks, yields))))
+        },
+    )
+    .boxed()
 }
 
 /// The codes of `column` at `rows`, a run of any length: each leaf it spans
@@ -142,7 +171,7 @@ pub(crate) async fn read_codes(
                     yields.pace().await;
                     let to = leaf_end.min(from + yields.every);
                     leaf.extend_into(from, (to - from) as usize, &mut codes);
-                    yields.decoded += to - from;
+                    yields.count(to - from);
                     from = to;
                 }
             }
@@ -152,7 +181,7 @@ pub(crate) async fn read_codes(
                 let ids: Vec<u64> = (from..leaf_end).collect();
                 let taken = taken_codes(column, &ids, source, session).await?;
                 codes.extend_from_slice(&taken);
-                yields.decoded += leaf_end - from;
+                yields.count(leaf_end - from);
                 from = leaf_end;
             }
         }
@@ -192,7 +221,7 @@ pub(crate) async fn read_code_pieces(
                     codes.clear();
                     leaf.extend_into(from, (to - from) as usize, &mut codes);
                     piece(from, &codes);
-                    yields.decoded += to - from;
+                    yields.count(to - from);
                     from = to;
                 }
             }
@@ -201,7 +230,7 @@ pub(crate) async fn read_code_pieces(
                 observe!(LocatedVortexRead(leaf_end - from));
                 let ids: Vec<u64> = (from..leaf_end).collect();
                 piece(from, &taken_codes(column, &ids, source, session).await?);
-                yields.decoded += leaf_end - from;
+                yields.count(leaf_end - from);
                 from = leaf_end;
             }
         }

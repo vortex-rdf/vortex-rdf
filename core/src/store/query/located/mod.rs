@@ -583,7 +583,7 @@ mod statistics;
 mod view;
 mod zoned;
 
-pub(in crate::store::query) use aggregate::{LocatedColumn, PASS_ROWS};
+pub(in crate::store::query) use aggregate::{LocatedColumn, pass_rows};
 pub(crate) use plan::LocatedTables;
 
 #[cfg(test)]

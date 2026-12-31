@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::store::query::located::locate_enabled;
-use crate::store::test_hooks::{ForcedRowsPerSearchedCode, ForcedZones};
+use crate::store::test_hooks::{ForcedRowsPerSearchedCode, ForcedYieldRows, ForcedZones};
 use crate::{CodePattern, Keep, Probe, QuadColumn, columns};
 
 /// The codes of [`aggregate_quads`]' predicates `p0` and `p1`, and of its
@@ -881,6 +881,121 @@ async fn test_statistics_are_asked_only_for_a_runs_boundaries() {
             }
         }
     }
+}
+
+/// Both reads on file yield to the runtime between the blocks of their work
+/// (forced here to 100 rows), so a cancel raced with one lands mid-read and
+/// its worker is not held throughout, once a block past the first: 2,000
+/// rows of a located run passed over, ascending or hashed, 19 times, and by
+/// reference 19 more, in the one read of their row ids; the 2,300 the
+/// general match reads, 22; and 100 codes searched at the boundaries, 3 rows
+/// each, twice, after the 34th and the 68th. A narrowed view's 2,000 rows,
+/// which no located run reads, yield 19 times at least. A read of a block or less returns on its first poll, and so
+/// does every read in memory. Each answers what it answers without the hook.
+#[tokio::test]
+async fn test_a_long_read_on_file_yields_between_blocks() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = aggregate_quads();
+    let (p0, p1) = (of_predicate(P0), of_predicate(P1));
+    let all = Probe::default();
+    let (block, less) = (
+        p0.clone().window(0, Some(100)),
+        p0.clone().window(3, Some(50)),
+    );
+    // The probe, its column, the rows a searched code is forced to, and the
+    // yields of its counts and, where they pass over the column, its bounds.
+    let by_copy = [
+        (&p1, QuadColumn::O, 3, 2, 0),
+        (&p0, QuadColumn::S, 3, 19, 19),
+        (&all, QuadColumn::G, 3, 22, 22),
+        (&block, QuadColumn::O, 1, 0, 0),
+        (&block, QuadColumn::S, 3, 0, 0),
+        (&less, QuadColumn::O, 1, 0, 0),
+        (&less, QuadColumn::S, 3, 0, 0),
+    ];
+    let by_reference = [
+        (&p0, QuadColumn::S, 3, 38, 0),
+        (&p0, QuadColumn::O, 3, 38, 38),
+        (&all, QuadColumn::S, 3, 22, 22),
+        (&less, QuadColumn::O, 3, 0, 0),
+    ];
+    let mut wrong = Vec::new();
+    for (config, cases) in [
+        (IndexConfig::Copy, &by_copy[..]),
+        (IndexConfig::Reference, &by_reference[..]),
+    ] {
+        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, config.types()).await;
+        for (residency, store) in &stores {
+            for &(probe, column, rows_a_code, counts_yield, bounds_yield) in cases {
+                let name = config.name();
+                let tag = format!("{name}, {residency}: {column:?} of {probe:?}");
+                let _rows_a_code = ForcedRowsPerSearchedCode::set(rows_a_code);
+                let counts = code_counts(store, probe, column).await;
+                let bounds = code_bounds(store, probe, column).await;
+                let _every = ForcedYieldRows::set(100);
+                let (got, counts_pending) = polled(code_counts(store, probe, column));
+                assert_eq!(got, counts, "{tag}");
+                let (got, bounds_pending) = polled(code_bounds(store, probe, column));
+                assert_eq!(got, bounds, "{tag}");
+                let want = match *residency {
+                    "on file" => (counts_yield, bounds_yield),
+                    _ => (0, 0),
+                };
+                if (counts_pending, bounds_pending) != want {
+                    wrong.push(format!(
+                        "{tag}: {counts_pending} and {bounds_pending} yields, not {want:?}"
+                    ));
+                }
+            }
+            let view = matched_view(store, None, Some(&iri("p0")), None, None).await;
+            for column in [QuadColumn::S, QuadColumn::O] {
+                let counts = code_counts(&view, &all, column).await;
+                let bounds = code_bounds(&view, &all, column).await;
+                let _every = ForcedYieldRows::set(100);
+                let (got, counts_pending) = polled(code_counts(&view, &all, column));
+                assert_eq!(got, counts, "{residency}: {column:?} of a view");
+                let (got, bounds_pending) = polled(code_bounds(&view, &all, column));
+                assert_eq!(got, bounds, "{residency}: {column:?} of a view");
+                let fewest = counts_pending.min(bounds_pending);
+                let most = counts_pending.max(bounds_pending);
+                if *residency == "on file" && fewest < 19 || *residency != "on file" && most > 0 {
+                    wrong.push(format!(
+                        "{}, {residency}: {column:?} of a view: {fewest} to {most} yields",
+                        config.name()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Unforced, a pass on file yields once a block of 65,536 rows past the
+/// first: twice over 160,000 rows, for the counts and for the bounds. The
+/// same rows read into memory are passed over on the first poll.
+#[tokio::test]
+async fn test_a_pass_on_file_yields_between_its_chunks() {
+    let (_dir, path) = multi_window_dictionary_file().await;
+    let file = VortexRdfStore::from_file(&path).await.unwrap();
+    let memory = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
+    let all = Probe::default();
+    let (counts, pending) = polled(code_counts(&file, &all, QuadColumn::P));
+    let rows: Vec<u64> = counts.iter().map(|&(_, rows)| rows).collect();
+    assert_eq!(rows, [53_334, 53_333, 53_333]);
+    assert_eq!(pending, 2, "the counts");
+    let (bounds, pending) = polled(code_bounds(&file, &all, QuadColumn::P));
+    assert_eq!(bounds, Some((counts[0].0, counts[2].0)));
+    assert_eq!(pending, 2, "the bounds");
+    assert_eq!(
+        polled(code_counts(&memory, &all, QuadColumn::P)),
+        (counts, 0)
+    );
+    assert_eq!(
+        polled(code_bounds(&memory, &all, QuadColumn::P)),
+        (bounds, 0)
+    );
 }
 
 /// A store whose terms are no codes refuses the read, naming it.

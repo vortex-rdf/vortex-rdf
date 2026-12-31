@@ -406,22 +406,6 @@ async fn a_leaf_that_fails_to_decode_ends_a_views_run_with_its_error() {
     }
 }
 
-/// `read` polled to completion with a waker that does nothing, and how many
-/// of its polls returned `Pending`. A located read of a mapped file never
-/// waits for data, so each is a yield to the runtime: where a cancel raced
-/// with the read lands, and where its worker runs other tasks.
-fn polled<T>(read: impl Future<Output = T>) -> (T, usize) {
-    let mut read = std::pin::pin!(read);
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    let mut pending = 0;
-    loop {
-        match read.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(out) => return (out, pending),
-            std::task::Poll::Pending => pending += 1,
-        }
-    }
-}
-
 /// A located read of a long run on file yields to the runtime between the
 /// blocks of rows it decodes (forced here to 100 rows), so a cancel raced
 /// with it lands mid-read and its worker is not held throughout: the

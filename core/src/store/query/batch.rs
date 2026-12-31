@@ -22,12 +22,13 @@ use crate::error::Result;
 use crate::store::indexes::IndexType;
 use crate::store::layouts::Prepared;
 use crate::store::query::keep::in_column_order;
-use crate::store::query::located::{LocatedColumn, PASS_ROWS};
+use crate::store::query::located::{LocatedColumn, pass_rows};
 use crate::store::read::chunks::check_batch;
 use crate::store::read::ending_at_error;
 use crate::store::schema::{QuadColumn, Slot, TermCode};
 use crate::{CodeChunkStream, CodePattern, DictReader, Keep, SharedQuad, ViewStatistics};
 
+use crate::store::Backend;
 use crate::store::IdsNeed;
 use crate::store::VortexRdfStore;
 
@@ -322,7 +323,8 @@ impl VortexRdfStore {
     /// so the probe is only counted, as far as its first row; a located run
     /// with nothing left to check that ascends in the column is read at the
     /// window's two ends; any other probe's rows are passed over, that column
-    /// alone, a chunk at a time. A probe's terms are looked up as codes
+    /// alone, a chunk at a time, a pass on file yielding to the runtime
+    /// between blocks of 65,536 rows. A probe's terms are looked up as codes
     /// first where a located run can read the view; on any other view (one
     /// narrowed to some rows) a probe binding a term keeps it, and is passed
     /// over whether or not it binds the column. An
@@ -358,9 +360,9 @@ impl VortexRdfStore {
         let codes = match self.located_code_bounds(probe, column).await? {
             Some(LocatedColumn::Answer(bounds)) => return Ok(bounds),
             Some(LocatedColumn::Codes(codes)) => codes,
-            None => (self.matched_probe(probe, true).await?).code_chunks(&[column], PASS_ROWS)?,
+            None => (self.matched_probe(probe, true).await?).code_chunks(&[column], pass_rows())?,
         };
-        column_pass::bounds(codes).await
+        column_pass::bounds(self.paced(codes)).await
     }
 
     /// The distinct codes of `column` over one probe's rows, its keeps and
@@ -374,8 +376,10 @@ impl VortexRdfStore {
     /// run with nothing left to check that ascends in the column and holds
     /// many rows a code is read at its boundaries, a search a code; any other
     /// probe's rows are passed over, that column alone, a chunk at a time, in
-    /// memory that follows the distinct codes. A probe's terms are looked up
-    /// as [`probe_code_bounds`](Self::probe_code_bounds) looks them up. An
+    /// memory that follows the distinct codes. On file both yield to the
+    /// runtime between blocks of 65,536 rows, or of the codes whose searches
+    /// cost as much. A probe's terms are looked up as
+    /// [`probe_code_bounds`](Self::probe_code_bounds) looks them up. An
     /// [`InvalidOperation`](crate::VortexRdfError::InvalidOperation) on a
     /// store whose rows are not all in its term dictionary.
     pub async fn probe_value_counts(
@@ -409,9 +413,21 @@ impl VortexRdfStore {
         let codes = match self.located_value_counts(probe, column).await? {
             Some(LocatedColumn::Answer(counts)) => return Ok(counts),
             Some(LocatedColumn::Codes(codes)) => codes,
-            None => (self.matched_probe(probe, true).await?).code_chunks(&[column], PASS_ROWS)?,
+            None => (self.matched_probe(probe, true).await?).code_chunks(&[column], pass_rows())?,
         };
-        column_pass::value_counts(codes).await
+        column_pass::value_counts(self.paced(codes)).await
+    }
+
+    /// `chunks` of this store's codes for a pass over them all: on file they
+    /// yield to the runtime between blocks of rows
+    /// ([`paced`](crate::store::scan::column_reads::paced)); in memory they
+    /// are as they come, and a read of them never suspends.
+    fn paced(&self, chunks: CodeChunkStream) -> CodeChunkStream {
+        match &self.quads.backend {
+            Backend::InMemory(_) => chunks,
+            #[cfg(feature = "file-io")]
+            Backend::File(_) => crate::store::scan::column_reads::paced(chunks),
+        }
     }
 
     /// One probe's rows, read whole: on a store whose rows are all in its
