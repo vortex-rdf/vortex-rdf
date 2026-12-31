@@ -592,19 +592,20 @@ flowchart TD
   cache (below) and is searched in two steps, decompressing one term per step
   (FSST is not order-preserving) and comparing it by its key: first its search
   samples, every 512th term, each held decoded once a search has decompressed
-  it while the window's room of 128 bytes a sample lasts
-  ([`SearchSamples`](../core/src/store/layouts/dictionary/window_search.rs#L275)),
+  it whole while the window's room of 128 bytes a sample lasts
+  ([`SearchSamples`](../core/src/store/layouts/dictionary/window_search.rs#L279)),
   then the run of at most 511 terms between two. With the samples held, a
   lookup decompresses nine terms at most, where a bisection of a whole
   65,536-term window takes sixteen, and a cold one no more than that
   bisection. Strings and language-tagged strings are compared by their
-  spelling, which gives the order of their keys up to the first escape
-  ([`TextOrder`](../core/src/store/layouts/dictionary/order/key.rs#L593)).
+  spelling: the first byte two of them differ at gives the order of their
+  keys, unless it is part of an escape
+  ([`TextOrder`](../core/src/store/layouts/dictionary/order/key.rs#L586)).
   For a long one, a step decompresses only its start (its first 16 codes),
-  and the whole term only where the start does not tell the order. A
-  window's first or last term, and a term falling between windows, read no
-  leaf. A match resolves its bound terms concurrently
-  ([matching.md §3](matching.md#3-stage-a--prepare_pattern)).
+  and the whole term only where the start does not tell the order; a sample
+  compared by its start alone is not held. A window's first or last term, and
+  a term falling between windows, read no leaf. A match resolves its bound
+  terms concurrently ([matching.md §3](matching.md#3-stage-a--prepare_pattern)).
 - **code → term** (`decode`, `decode_many`): the codes are grouped by
   window in one counting pass, not a sort; each touched window comes from the
   window cache, once per batch in any order and with repeats, and only the
@@ -867,13 +868,15 @@ share these structures across a store's views:
 | Zone maps | Load on first use, by column. See below. |
 | [Predicate counts](#32-the-predicate-counts) | 32 bytes per predicate when present. |
 | Term dictionary bounds | First and last term per window, plus the [type section map](#52-the-type-section-map): a label and a few integers per section. |
-| [Rebuilt dictionary windows](#54-how-it-is-stored) | [4 MiB per open file](../core/src/store/layouts/dictionary/file_backed/cache.rs#L20 "WINDOW_CACHE_BYTES"), evicting the least recently used window first. |
+| [Rebuilt dictionary windows](#54-how-it-is-stored) | [4 MiB per open file](../core/src/store/layouts/dictionary/file_backed/cache.rs#L21 "WINDOW_CACHE_BYTES"), evicting the least recently used window first. |
 | [Decoded value leaves](#54-how-it-is-stored) | Another [4 MiB per open file](../core/src/store/layouts/dictionary/file_backed/values.rs#L46 "VALUE_CACHE_BYTES"), evicting the least recently used leaf first. |
 
-The window cache charges four bytes per code offset, space for search
-samples and [4 KiB of overhead](../core/src/store/layouts/dictionary/file_backed/cache.rs#L26 "WINDOW_ENTRY_OVERHEAD")
-per window. Compressed code bytes are slices of the mapping. A full
-65,536-term window costs about 280 KiB of cache space. The value cache
+The window cache charges space for search samples and
+[4 KiB of overhead](../core/src/store/layouts/dictionary/file_backed/cache.rs#L27 "WINDOW_ENTRY_OVERHEAD")
+per window. Compressed code bytes and 32-bit code offsets are slices of
+the mapping; offsets of another width are converted, and the copy is
+charged. A full 65,536-term window costs about 23 KiB of cache space, so
+179 windows fit, those of 11.7 million terms. The value cache
 charges each leaf its decoded values and [256 bytes of overhead](../core/src/store/layouts/dictionary/file_backed/values.rs#L51 "VALUE_ENTRY_OVERHEAD").
 A leaf holds the values of one window at most: 512 KiB of integers or
 doubles, or 1 MiB of decimals.
@@ -1033,8 +1036,8 @@ open rather than being read around.
 | data block target | ~1 MiB (Vortex's default); ~2 MiB for an id column (a term code or a row id) that does not dictionary-encode | [`ONE_MEG`](../core/src/io/container/sources.rs#L113), [`child_strategy`](../core/src/io/container/sources.rs#L168) |
 | `DICT_CHUNK_ROWS` | 65,536 terms per FSST window and leaf | [`storage/mod.rs`](../core/src/store/layouts/dictionary/storage/mod.rs#L42) |
 | `WHOLE_RUN_MIN_ROWS` | 64 rows. Read longer or equal runs as blocks and batch shorter runs as point reads. | [`runs.rs`](../encoded-search/src/runs.rs#L7) |
-| `WINDOW_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's window cache may hold, and a chunk decode hold in place, each window charged its code offsets, the most its search samples may take, and `WINDOW_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L20) |
-| `WINDOW_ENTRY_OVERHEAD` | 4 KiB charged per cached window beyond its chunk's bytes | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L26) |
+| `WINDOW_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's window cache may hold, and a chunk decode hold in place, each window charged the most its search samples may take, its code offsets where they had to be converted, and `WINDOW_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L21) |
+| `WINDOW_ENTRY_OVERHEAD` | 4 KiB charged per cached window beyond its chunk's bytes | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L27) |
 | `VALUE_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's decoded value leaves may hold, each charged its values' bytes and `VALUE_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs#L46) |
 | `VALUE_ENTRY_OVERHEAD` | 256 bytes charged per kept value leaf beyond its values' bytes | [`values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs#L51) |
 | `DICT_VERSION` | 3 | [`container/mod.rs`](../core/src/io/container/mod.rs#L49) |

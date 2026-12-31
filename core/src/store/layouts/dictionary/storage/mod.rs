@@ -107,19 +107,19 @@ impl TermChunk {
         }
     }
 
-    /// What a window cache charges for this chunk. An FSST chunk is charged
-    /// its code offsets (4 bytes per term, plus 4), whether they view the
-    /// leaf's buffer or are a converted copy, and the most its search
-    /// samples may take ([`SearchSamples::reserve`]), whether or not a
-    /// search has made them, but not the code bytes it only references. A canonical chunk is charged its array's `nbytes()`,
-    /// which counts buffers sliced from a map too.
+    /// What a window cache charges for this chunk: the heap it takes. An FSST
+    /// chunk is charged the most its search samples may take
+    /// ([`SearchSamples::reserve`]), whether or not a search has made them,
+    /// and its code offsets where they are a converted copy (4 bytes per
+    /// term, plus 4), but not what it only references: its code bytes, and
+    /// the offsets it views in the leaf's buffer. A canonical chunk is
+    /// charged its array's `nbytes()`, which counts buffers sliced from a map
+    /// too.
     #[cfg(feature = "file-io")]
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
             TermChunk::Canonical(a) => usize::try_from(a.nbytes()).unwrap_or(usize::MAX),
-            TermChunk::Fsst(f) => {
-                f.offsets.len() * size_of::<u32>() + SearchSamples::reserve(f.len())
-            }
+            TermChunk::Fsst(f) => f.offsets_heap_bytes() + SearchSamples::reserve(f.len()),
         }
     }
 
@@ -336,7 +336,8 @@ const FSST_SYMBOL_LEN: usize = 8;
 /// byte-at-a-time loop.
 const FSST_DECODE_HEADROOM: usize = 8 * FSST_SYMBOL_LEN;
 
-/// The code FSST puts before a byte no symbol of the table holds.
+/// The code FSST puts before a byte it writes as it is, where no symbol of
+/// the table matches.
 const FSST_ESCAPE: u8 = 255;
 
 /// How many codes a long term's start is ([`FsstTerms::decode_start_into`]):
@@ -434,6 +435,20 @@ impl FsstTerms {
 
     fn len(&self) -> usize {
         self.array.len()
+    }
+
+    /// The heap the code offsets take: none where they view the stored
+    /// array's buffer, as plain 32-bit ones do ([`fsst_code_offsets`]).
+    #[cfg(feature = "file-io")]
+    fn offsets_heap_bytes(&self) -> usize {
+        use vortex_array::arrays::Primitive;
+        let viewed = (self.array.codes_offsets().as_opt::<Primitive>())
+            .is_some_and(|stored| stored.ptype().byte_width() == size_of::<u32>());
+        if viewed {
+            0
+        } else {
+            size_of_val(self.offsets.as_slice())
+        }
     }
 
     /// The chunk's search samples, made on its first search; `None` when it

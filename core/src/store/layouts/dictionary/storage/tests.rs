@@ -2,6 +2,7 @@ use super::*;
 use crate::store::layouts::dictionary::TypeSectionMap;
 use crate::store::layouts::dictionary::order::cmp_terms;
 use crate::store::schema::TermCode;
+use vortex::encodings::fastlanes::BitPackedData;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::dtype::{DType, NativePType, Nullability, PType};
 use vortex_array::validity::Validity;
@@ -92,8 +93,17 @@ where
             .iter()
             .map(|&o| T::try_from(o as u32).unwrap()),
     );
+    with_offsets(array, narrowed.into_array(), ctx)
+}
+
+/// `array` rebuilt with `offsets` as its code offsets.
+fn with_offsets(
+    array: &FSSTArray,
+    offsets: ArrayRef,
+    ctx: &mut vortex_array::ExecutionCtx,
+) -> FSSTArray {
     let codes = VarBinArray::new(
-        narrowed.into_array(),
+        offsets,
         array.codes_bytes().clone(),
         DType::Binary(Nullability::NonNullable),
         Validity::NonNullable,
@@ -141,11 +151,39 @@ where
         T::PTYPE.byte_width() == 4,
         "{name}: viewed exactly when 32-bit"
     );
+    // A converted copy is charged; a view of the stored offsets is not.
+    let copied = if T::PTYPE.byte_width() == 4 {
+        0
+    } else {
+        4 * original.offsets.len()
+    };
     let chunk = TermChunk::Fsst(chunk);
-    assert_eq!(chunk.heap_bytes(), 4 * original.offsets.len(), "{name}");
+    assert_eq!(chunk.heap_bytes(), copied, "{name}");
     let mut cursor = chunk.cursor();
     for (i, term) in terms.iter().enumerate() {
         assert_eq!(cursor.bytes_at(i), term.as_bytes(), "{name}: term {i}");
+    }
+}
+
+/// Offsets stored in an encoding are unpacked into a copy, which a window
+/// cache is charged even where they are 32 bits wide.
+#[test]
+fn bit_packed_code_offsets_are_charged_as_a_copy() {
+    let terms: Vec<String> = (0..300).map(|i| format!("<http://e.org/{i:03}>")).collect();
+    let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+    let dict = TermDictionary::compress_windowed(plain, usize::MAX).unwrap();
+    let [TermChunk::Fsst(original)] = &dict.terms.chunks[..] else {
+        panic!("a small dictionary is one FSST chunk");
+    };
+    let mut ctx = VORTEX_SESSION.create_execution_ctx();
+    let offsets = PrimitiveArray::from_iter(original.offsets.iter().copied()).into_array();
+    let packed = BitPackedData::encode(&offsets, 16, &mut ctx).unwrap();
+    let chunk = with_offsets(&original.array, packed.into_array(), &mut ctx);
+    let chunk = TermChunk::Fsst(FsstTerms::new(chunk).unwrap());
+    assert_eq!(chunk.heap_bytes(), 4 * original.offsets.len());
+    let mut cursor = chunk.cursor();
+    for (i, term) in terms.iter().enumerate() {
+        assert_eq!(cursor.bytes_at(i), term.as_bytes(), "term {i}");
     }
 }
 
@@ -343,9 +381,8 @@ fn a_long_terms_start_is_what_it_begins_with() {
         // A byte for every two codes at least.
         assert!(start.len() >= START_CODES / 2 - 1, "{term:?}: {start:?}");
         long += 1;
-        // The code after an escape is the byte it escapes.
-        let lacks = codes[..START_CODES].iter().filter(|&&code| code == 255);
-        cut_in_two += usize::from(codes[START_CODES - 1] == 255 && lacks.count() > 1);
+        // An escape is left out with the byte it stands before.
+        cut_in_two += usize::from(codes[START_CODES - 1] == FSST_ESCAPE);
     }
     assert!(
         short > 50 && long > 100 && cut_in_two > 5,
