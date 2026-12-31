@@ -1,9 +1,21 @@
 # Vortex-RDF for Python
 [![PyPI](https://img.shields.io/pypi/v/vortex-rdf.svg)](https://pypi.org/project/vortex-rdf/)
 
-Python bindings for [Vortex-RDF](https://github.com/vortex-rdf/vortex-rdf), a columnar RDF store format built on Vortex. Stores are opened memory-mapped from `.vortex` files and queried in place, without loading the dataset into memory. `serialize_rdf` writes an RDF file as a `.vortex` file, and `VortexRdfStore.from_rdf` builds a store in memory from RDF already in memory, with no file. An open store is read-only: to change a dataset, build its store anew.
+Convert RDF files to [Vortex-RDF](../README.md) stores and query them without loading the whole dataset into memory. `VortexRdfStore.from_rdf` builds a store in memory from RDF already in memory, with no file. An open store is read-only: to change a dataset, build its store anew.
 
-A separate [`vortex-rdflib`](https://pypi.org/project/vortex-rdflib/) package builds an rdflib integration on these bindings; see its own documentation.
+To run SPARQL queries through rdflib, use [`vortex-rdflib`](https://pypi.org/project/vortex-rdflib/), a separate package built on these bindings.
+
+### Contents
+
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Reading quads](#reading-quads)
+- [Building a store](#building-a-store)
+- [Files and memory](#files-and-memory)
+- [Term codes](#term-codes-low-level)
+- [View statistics](#view-statistics)
+- [Cancelling](#cancelling-a-call)
+- [Development](#development)
 
 ## Install
 
@@ -11,137 +23,152 @@ A separate [`vortex-rdflib`](https://pypi.org/project/vortex-rdflib/) package bu
 pip install vortex-rdf
 ```
 
+You need Python 3.11 or later.
+
 ## Quick start
+
+Save this small dataset as `people.ttl`. All the examples on this page use it.
+
+```turtle
+@prefix ex:   <http://ex.org/> .
+@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+
+ex:alice foaf:name "Alice" ; 
+   foaf:age 42 ; 
+   foaf:knows ex:bob .
+
+ex:bob foaf:name "Bob" ;   
+   foaf:age 25 .
+```
+
+Convert it to a store file, then open that file and query it:
 
 ```python
 from vortex_rdf import VortexRdfStore, serialize_rdf
 
-serialize_rdf("data.nt", "data.vortex", layout="dictionary")   # RDF file -> .vortex file
-store = VortexRdfStore("data.vortex")                            # lazy open; layout auto-detected
-store.count_quads(p="<http://xmlns.com/foaf/0.1/name>")          # match count, no terms materialized
-store.get_quads(p="<http://xmlns.com/foaf/0.1/name>")            # [(s, p, o, g), ...]
+serialize_rdf("people.ttl", "people.vortex")
+store = VortexRdfStore("people.vortex")
+
+NAME = "<http://xmlns.com/foaf/0.1/name>"
+for s, p, o, g in store.iter_quads(p=NAME):
+    print(s, o)
+
+# <http://ex.org/alice> "Alice"
+# <http://ex.org/bob> "Bob"
 ```
+
+This page covers the main features. For the exact rules of a method, read its docstring in your editor or run `help(VortexRdfStore)`.
 
 ## Reading quads
 
-Every read takes a pattern as the keyword arguments `s`, `p`, `o`, `g`; an omitted position is a wildcard. Terms cross the boundary as N-Triples strings (`<iri>`, `_:b0`, `"lit"@en`, `"3"^^<http://www.w3.org/2001/XMLSchema#integer>`); the graph of a quad in the default graph is the empty string, which is also how a pattern selects it. A position may instead be an int, the code of a term in the store's dictionary (`store.term_dict().encode(term)`), read as that term would be: a code past the dictionary matches nothing, as does `VortexRdfStore.ABSENT`, the code `encode` answers for a term the dictionary lacks, so its answer can be bound to a position as it is; an int outside 0 to 2\*\*64 - 1 raises `ValueError`, and a position of any other type (a `bool` included) raises `TypeError`. A malformed term or an invalid argument (an unknown format, layout or index name, an unknown predicate kind, a bad option, candidate codes out of order) raises `ValueError`, and a malformed pattern term's message names the position that held it (`Invalid input: pattern subject: invalid IRI "…": …`); an I/O failure raises the `OSError` subclass its kind names; anything else raises `VortexRdfError`: a store that does not read, or an operation the store refuses, such as `keep` or a code position on a non-Dictionary store.
+A pattern has four positions: `s` (subject), `p` (predicate), `o` (object) and `g` (graph). Give the ones you know. The others match anything.
+
+| To match | Write |
+| --- | --- |
+| an IRI | `"<http://ex.org/alice>"` |
+| a blank node | `"_:b0"` |
+| a plain literal | `'"Alice"'` |
+| a literal with a language | `'"Alice"@en'` |
+| a literal with a datatype | `'"42"^^<http://www.w3.org/2001/XMLSchema#integer>'` |
+| the default graph | `""` |
+
+Pick the method that returns what you need:
+
+| Method | Returns |
+| --- | --- |
+| `count_quads` | the number of matches |
+| `get_quads` | a list of `(s, p, o, g)` tuples |
+| `iter_quads` | an iterator over the same tuples |
+| `match_columns` | four lists: subjects, predicates, objects and graphs |
+| `match_column_chunks` | an iterator over shorter lists, for the columns you choose |
+
+All of them accept `limit` and `offset`:
 
 ```python
-len(store)                                                   # number of quads
-store.layout()                                               # "dictionary" | "default" | "typed-object"
-store.indexes()                                              # e.g. ["secondary-by-reference"]
-store.count_quads(p="<http://xmlns.com/foaf/0.1/name>")      # int
-store.get_quads(p="<http://xmlns.com/foaf/0.1/name>")        # [(s, p, o, g), ...]
-store.iter_quads(p="<http://xmlns.com/foaf/0.1/name>")       # iterator of (s, p, o, g), a chunk at a time
-store.match_columns(p="<http://xmlns.com/foaf/0.1/name>")    # (subjects, predicates, objects, graphs)
-store.match_column_chunks(p="<http://xmlns.com/foaf/0.1/name>", columns=("s", "o"))  # iterator of ([s, ...], [o, ...])
+store.count_quads(p=NAME)                      # 2
+store.count_quads(p=NAME, limit=1) > 0         # True: there is at least one match
+store.get_quads(p=NAME, offset=1, limit=10)    # skip one match, then take up to 10
+
+for subjects, names in store.match_column_chunks(p=NAME, columns=("s", "o")):
+    print(subjects, names)
+
+# ['<http://ex.org/alice>', '<http://ex.org/bob>'] ['"Alice"', '"Bob"']
 ```
 
-`get_quads` returns whole quads; `match_columns` returns the same rows transposed into four parallel columns, for callers that work a position at a time. Both, like `iter_quads` and `match_column_chunks`, take the narrowing of `match_codes` (`keep`, `limit` and `offset`, below). Both are served from the term-code columns whenever the store can (Dictionary layout) and from the matched quads otherwise; results are identical. On the code path a term that repeats down a column is usually one shared Python string: a small cache of recently decoded codes serves the repeats, and a code it has dropped is decoded again as an equal, separate string.
+For large results, use one of the two iterators. They read up to 8,192 rows at a time, which you can change with `batch_rows`.
 
-`iter_quads` yields `get_quads`' rows, in its order and spelling, from an iterator (`QuadIterator`) that reads the match `batch_rows` rows at a time (8,192 by default), holding about one chunk's terms: a Dictionary store's chunks are code columns decoded through its dictionary, any other store's rows decoded to terms. The call matches the pattern; a `__next__` that has used up its chunk reads the next with the GIL released, racing a `cancel=` token (below). Several threads may pull one iterator: they take turns, and each quad goes to one of them.
-
-`match_column_chunks` is `match_columns` in chunks: an iterator (`ColumnChunks`) whose `__next__` reads the match's next chunk of at most `batch_rows` rows (8,192 by default) and returns them as a tuple of lists of N-Triples strings, one per name in `columns` (any of `"s"`, `"p"`, `"o"`, `"g"`, in the order given; all four by default), in `match_columns`' order and spelling. It reads the store as `iter_quads` does but builds no tuple per row, and a Dictionary store decodes only the named columns. A chunk's lists keep all of its strings until the chunk is let go, and a loop over the chunks holds one while it reads the next, where `iter_quads` lets each row's strings go as it yields the row: at the same `batch_rows` a read peaks up to about twice as high. A pull runs with the GIL released, racing a `cancel=` token (below); several threads may pull one iterator, and each chunk goes to one of them.
-
-## Term codes (low-level)
-
-For Dictionary-layout stores, `match_codes` returns the matched rows as four **zero-copy** `u64` term-code columns (`U64Column`) — `memoryview(col).cast("Q")` views the Rust memory directly — decodable through a `term_dict()` handle. A dictionary holds at most 2**31 - 1 terms; a code is a Python int from 0 to 2**64 - 1, and anything else is refused (`OverflowError` or `ValueError`), never narrowed:
+A store can also describe itself:
 
 ```python
-cols = store.match_codes(p="<http://xmlns.com/foaf/0.1/name>")  # (s, p, o, g) or None
-dictionary = store.term_dict()                                    # TermDict or None
-subjects = memoryview(cols[0]).cast("Q")
-dictionary.decode(subjects[0])                       # N-Triples string for that code
-dictionary.decode_many(cols[0])                      # bulk-decode a whole column
-dictionary.encode("<http://xmlns.com/foaf/0.1/name>")  # its code, or VortexRdfStore.ABSENT
+len(store)         # 5
+store.layout()     # 'dictionary'
+store.indexes()    # []
 ```
 
-`decode_many` decodes a batch in one GIL-released call. A column straight from `match_codes` is shared, not copied. Other buffer-protocol inputs — `memoryview(col).cast("Q")`, an `array("Q", ...)`, a `uint64` or non-negative `int64` NumPy array — are read in a single bulk copy with no per-element int conversion; a raw-byte buffer whose length is a multiple of 8 (`memoryview(col)` itself, before the `cast`) is read as native-endian `u64`s; a buffer of any other items (a `cast("I")` view, a `uint32` array) raises `ValueError` rather than being read element by element. Any sequence of ints works too. `encode` is the inverse of `decode` and tolerant of spelling: an IRI with or without angle brackets, a literal with an explicit `xsd:string` type or an upper-case language tag, and the default graph as `""`, `default` or `[]` all resolve to the stored form's code (a malformed term raises `ValueError`). `encode_many` encodes a batch, in order: a resident dictionary answers up to 64 terms in place, with the GIL held, as `encode` answers one; a longer batch, and any batch on a file-backed dictionary, is encoded in one GIL-released call. Both `term_dict()` and `match_codes` return `None` when the code path does not apply (a non-Dictionary layout). A file store's dictionary is read from the mapped file on demand — `TermDict.file_backed` says so — with the same calls.
+When something goes wrong:
 
-Consumers can join, count, and de-duplicate entirely in code space and decode each distinct term once, never materializing a term string for a row they discard. The handle and the columns carry the pieces a query layer pushes below a pattern:
+| Exception | Cause |
+| --- | --- |
+| `ValueError` | a malformed term, or an unknown format, layout or index |
+| `TypeError` | a pattern value that is not a string, a term code or `None` |
+| `OSError` | a file that can't be opened, read or written |
+| `VortexRdfError` | RDF that doesn't parse, a file that isn't a store, or a call this store can't answer |
+
+## Building a store
+
+`serialize_rdf` takes three options:
 
 ```python
-from vortex_rdf import TermPredicate
-
-NAME = "<http://xmlns.com/foaf/0.1/name>"
-d = store.term_dict()
-lo, hi = d.prefix_range("<http://xmlns.com/foaf/0.1/")   # codes of one namespace: one range
-literals = d.prefix_range('"')                            # codes of every literal
-
-# A FILTER over the candidates a query produced: sorted, unique codes.
-cols = store.match_codes(p=NAME)
-codes = sorted(memoryview(cols[2].distinct()).cast("Q"))
-passed, undecided = d.filter_codes("num_lt", "42", codes)
-passed, undecided = d.filter_codes("regex", "^ali", codes, flags="i")
-passed, undecided = d.filter_codes("contains", '"bob"', codes, case="lower", as_str=True)
-# A range, ?x > 5 && ?x < 10, in one call that reads each candidate once.
-passed, undecided = d.filter_codes_all([TermPredicate("num_gt", "5"), TermPredicate("num_lt", "10")], codes)
-
-# Narrow inside the store, before a row is gathered: a code set or range per position.
-cols = store.match_codes(p=NAME, keep={"o": range(lo, hi)})
-cols = store.match_codes(p=NAME, keep={"o": passed, "g": [0]}, limit=100, offset=20)
-n = store.count_quads(p=NAME, keep={"o": passed}, limit=1)   # an existence test
-
-# Many probes, answered in input order, at most `lookahead` in flight (and, iterated, `lookahead` answers waiting).
-for answer in store.match_codes_many([(None, NAME, None, None), {"s": "<http://ex.org/bob>", "limit": 5}]):
-    ...                                     # one probe's (s, p, o, g), or None
-counts = store.count_quads_many([{"p": NAME, "keep": {"o": literals}}])
-
-# A match of any size in chunks of at most batch_rows rows: in memory each is sliced or
-# gathered when it is pulled, and a file scan reads a bounded window of splits ahead.
-for subjects, objects in store.match_code_chunks(p=NAME, columns=("s", "o")):
-    ...
-
-# One token per query stops its long calls from any thread.
-from vortex_rdf import CancelToken
-token = CancelToken()
-chunks = store.match_code_chunks(p=NAME, cancel=token)
-n = store.count_quads(p=NAME, cancel=token)
-token.cancel()                              # the next pull with it raises Cancelled
-
-# Column kernels, order-preserving: first-seen distinct values, nested-loop joins.
-s, p, o, g = cols
-s.distinct(); o.value_counts()
-left_idx, right_idx = o.join_indices(s)     # rows where o == s, as index pairs
-o.take(left_idx)                            # gather a joined column
-o.join_count(s)                             # the number of pairs, none built
-s.run_starts(p, o)                          # one row of each run of equal (s, p, o): a union's distinct triples
-o.join_indices(s, max_pairs=1_000_000)      # JoinTooLarge (.pairs is the count) rather than more pairs
-groups = s.groups()                         # the join's right side, built once
-x, z = groups.gather(o, [s], [o])           # rows where o == s: the left s, the right o, no index pairs
-for start in range(0, len(o), 65536):       # a large join, one zero-copy left slice at a time
-    left_idx, right_idx = groups.join(o.slice(start, min(start + 65536, len(o))))
+serialize_rdf(
+    "people.ttl",
+    "people.vortex",
+    format="turtle",
+    layout="dictionary",
+    indexes=["secondary-by-copy"],
+)
 ```
 
-`filter_codes(kind, arg, codes, *, flags="", case=None, as_str=False)` evaluates a FILTER predicate over the candidate `codes` (sorted and unique, else `ValueError`) and answers `(passed, undecided)`, both subsets of `codes`; a candidate in neither fails, and the undecided ones are left to the caller's own evaluator. No verdict is memoized. Kinds: `is_literal`, `is_iri`, `is_blank`; `datatype <iri>`, `lang <tag>`, `lang_matches <range>`; `num_lt`/`num_le`/`num_gt`/`num_ge`/`num_eq`/`num_ne <number>` (SPARQL 1.1: a value comparison after XPath's numeric type promotion, an `xsd:float` being single precision; ordering a literal without a numeric value, or testing it with `=`, fails, and `!=` leaves it undecided; a value an engine may hold apart from the spec, such as one outside its integer type's range, an integer past 64 bits or `NaN`, is undecided; a non-literal fails the orderings and `=`, passes `!=`); and the string kinds `str_prefix <p>`, `contains`/`strstarts`/`strends <constant's N-Triples spelling>`, `regex <pattern>` with `flags`. String kinds follow rdflib 7.6: the text is a string literal's lexical form (with `as_str=True`, SPARQL `STR()`: an IRI's string or a literal's lexical form; a blank node, or a literal whose datatype rdflib normalizes, is undecided), `case="lower"|"upper"` wraps that text (Python's `str.lower()`/`str.upper()`, decided on ASCII text only), a language-tagged constant needs the same tag on the text, and `regex` decides only patterns from an allow-listed subset that agrees with Python's `re`; the stub's docstring has the exact rules.
+| Option | What it sets | Default |
+| --- | --- | --- |
+| `format` | `ntriples`, `nquads`, `turtle`, `trig`, `n3`, `rdfxml` or `jsonld` | taken from the file extension |
+| `layout` | how terms are stored | `dictionary` |
+| `indexes` | extra data that speeds up certain types of lookups | none |
 
-`filter_codes_all(predicates, codes)` is the conjunction of several predicates on one variable, such as the two bounds of a range: each `TermPredicate(kind, arg, *, flags="", case=None, as_str=False)` is built and checked as `filter_codes` takes its arguments (the same `ValueError`) and keeps them, readable as its `kind`, `arg`, `flags`, `case` and `as_str`; the call answers as `filter_codes` would for their SPARQL `&&`: a candidate every predicate passes passes, one a predicate fails fails, the rest are undecided. It reads each candidate once for all the predicates, where a `filter_codes` call per predicate reads the candidates each one passes again.
+### Layouts
 
-`keep` takes a dict from position (`"s"`, `"p"`, `"o"`, `"g"` or 0–3) to a code set or a code range. A set is a `U64Column`, a u64 buffer or a list of ints. A range is a `range` with step 1 (a stepped `range` raises `ValueError`) or a 2-tuple `(lo, hi)`, the half-open codes `lo <= code < hi`. A 2-tuple is always a range, so a set of codes is passed as a list or a `U64Column`, never as `tuple(codes)`. `limit`/`offset` window the rows (`count_quads` counts the same window): a window that cuts rows takes them in the match's order (a `secondary-by-copy` index's for a pattern it serves, else base order, as for a set of subjects kept of such a pattern that the store locates in its base), and a filtered file scan stops at the first block that fills it, while a `limit` that cannot cut a row (no `offset`, and at least the match's row count, or a bound on it, known without reading its rows: an index-served file match of unknown width reads its rows once to know it) returns the match's rows in the order the call without a limit returns. With no `offset`, a `limit` that a filtered file match's rows turn out to fall short of returns the match as it is too, read from the window's evaluation of the filter, which a match whose reads evaluate the filter before reading a row makes even when its bound fits the limit. A probe of the `*_many` calls is an `(s, p, o, g)` tuple or a dict with keys `s`, `p`, `o`, `g`, `keep`, `limit`, `offset`; every probe is parsed before any is evaluated.
+| Layout | How terms are stored |
+| --- | --- |
+| `dictionary` | Each distinct term is stored once, and quads refer to it by number. The most compact and the fastest to query. |
+| `default` | Every quad holds its terms as text. |
+| `typed-object` | Like `default`, but with the object split into kind, value, datatype and language. |
 
-`match_codes_many` returns an iterator whose probes start with the call and keep running between pulls, at most `lookahead` of them in flight (by default twice the CPU count, and at least 64; pass a smaller one for heavy scan probes) and at most `lookahead` answers waiting to be pulled; dropping it aborts the probes still running. `match_code_chunks` takes the narrowing of `match_codes`, plus `columns` (any of `"s"`, `"p"`, `"o"`, `"g"`, in the order the chunks hold them) and `batch_rows` (8,192 by default): in memory each chunk is sliced or gathered when it is pulled, and on file a view whose rows are one run of base rows reads each chunk through the chunk probes when it is pulled, and a scan reads a bounded window of splits ahead of the pulls ([docs/interfaces.md §1](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/interfaces.md#1-rows-as-columns-without-arrow)); chunks cut off one read share its buffers, so a column held keeps them all: `U64Column(memoryview(col))` copies one to keep it on its own. A `CancelToken` passed as `cancel=` to `match_codes`, `count_quads`, the `*_many` calls, `match_code_chunks`, `iter_quads`, `match_column_chunks` or `view_statistics` stops them from any thread: a call or pull waiting when it is cancelled stops at its next wait for data (on file, the next split boundary or block of 65,536 rows) and raises `Cancelled`, a `VortexRdfError`, as does every later call or pull given the token, while a result already complete is returned (`iter_quads` and `match_column_chunks` read a chunk's terms within the raced pull but build its Python strings unraced, so a cancel then is raised by the next pull); without a token the calls run unraced on the calling thread. `join_count` counts a join's pairs without building them, and `join_indices(other, max_pairs=n)` raises `JoinTooLarge` (`.pairs` is the pair count) before building more than `n`. `groups()` builds a column's side of a join once; `CodeGroups.join` of consecutive `slice`s of the other column, each offset by its start, concatenates to the one-shot `join_indices`, and `CodeGroups.gather` returns the joined columns themselves, filled as the pairs are found, with no index pairs written in between.
+### Indexes
 
-## View statistics
+Quads are sorted by subject, so finding a subject is always fast. Add an index if you often search by predicate or object alone:
 
-`view_statistics` takes a pattern and its narrowing as `count_quads` does and answers what the store promises about that view before reading it, for a planner that orders joins or sizes its tables: a `ViewStatistics` whose `rows` is a `CountHint` of the view's rows and whose `distinct_counts` holds one per position, in `(s, p, o, g)` order, of the distinct terms the rows hold there, or `None` where the store knows nothing without reading. A `CountHint` is an `upper_bound` and, where the count is known, an `exact` equal to it (else `None`). Both are immutable and compare and hash by value.
+| Index | What it adds |
+| --- | --- |
+| `secondary-by-reference` | Sorted lists of predicates and objects that point to their quads. |
+| `secondary-by-copy` | Two more copies of the quads, sorted by predicate and by object. Usually faster to read, but larger. |
+
+You choose these only once: a store file remembers its layout and indexes.
+
+### Rebuilding
+
+`serialize_rdf` replaces an existing file only after the new one is complete:
+
+| If | Then |
+| --- | --- |
+| the build fails | the old file stays as it was |
+| the old file is open on Linux or macOS | the open store keeps reading the old data |
+| the old file is open on Windows | you get an `OSError`: first release the store, its dictionary and its columns |
+| the old file is read-only | you get a `PermissionError` |
+
+### Building in memory
 
 ```python
-stats = store.view_statistics(p="<http://xmlns.com/foaf/0.1/name>")
-stats.rows                                  # CountHint(exact=..., upper_bound=...): the quads with that predicate
-s, p, o, g = stats.distinct_counts          # hints of its distinct subjects and objects; p and g are None
-store.view_statistics(p="<http://xmlns.com/foaf/0.1/name>", limit=10).rows.upper_bound  # at most 10
+VortexRdfStore.from_rdf(data, format, *, layout="dictionary", indexes=[])   # RDF in memory -> open store
 ```
-
-The view is the one `count_quads` counts, built as Rust chains `match_pattern`, `keep_many` and `window` (core's `probe_statistics`): its terms are looked up, and each `keep` runs or waits as Rust's `keep` decides. One that waits, such as a keep only a scan over the rows answers, leaves the rows before it as the bound of the count, as a filter still to test them does; a `limit` or `offset` window runs waiting keeps and filters only as far as its last row, and counts the rows it keeps. Building the view is that chain's work, so a keep that runs, or a window over a keep or filter that waits, costs about what `count_quads` does for the same view. A view whose pattern binds a predicate, on a Dictionary store with predicate counts (every one this version builds, and a file that carries them: [file format §3.2](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/file-format.md#32-the-predicate-counts)), holds the hints of its subjects and objects: exact while its row count is exact and is every quad with that predicate (a predicate a `secondary-by-copy` index serves as one run, say), otherwise bounds, the lesser of the predicate's counts and the view's row bound, so a pattern binding the predicate alone has the predicate's own counts as its bounds even where `rows.exact` is `None`. No other view and no other position has one ([docs/interfaces.md §3](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/interfaces.md#3-what-a-view-promises-before-it-is-read)). A `cancel=` token races the call as it does `count_quads`'.
-
-## Build options
-
-```python
-serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])   # RDF file -> .vortex file
-VortexRdfStore.from_rdf(data, format, *, layout="dictionary", indexes=[])                 # RDF in memory -> open store
-```
-
-`serialize_rdf` writes beside `output_path` and renames the finished file into place, so a build that fails (a parse error halfway through the input, say) leaves no partial file and an existing store untouched. A store file the process cannot write (a read-only file) is never replaced: `serialize_rdf` raises `PermissionError`. On Linux and macOS rebuilding a path that an open `VortexRdfStore` has mapped is safe: the open store keeps reading the file it mapped. On Windows the rename is refused while a store has the file mapped, so the rebuild fails with an `OSError` until that store, and every `TermDict` and `U64Column` taken from it, is dropped. Every option after the two paths is keyword-only. Opening auto-detects the layout and indexes — `VortexRdfStore` takes no layout argument; `store.layout()` and `store.indexes()` report the same names.
 
 `from_rdf` builds an open store from an RDF document already in memory, the answer to a `CONSTRUCT` query or a test's data say, with no file in between. It answers as the file `serialize_rdf` writes of the same document does once `VortexRdfStore(path, in_memory=True)` has loaded it, but for the labels of blank nodes the document leaves unnamed (Turtle's `[]`), which every parse draws anew:
 
@@ -152,51 +179,236 @@ store = VortexRdfStore.from_rdf(graph.serialize(format="nt"), "ntriples")   # an
 
 `data` is a `str`, `bytes` or a `bytearray`, and `format` is required. Python keeps a `str` that is not all ASCII a second time, as UTF-8, once it is read: give the bytes where you have them. To keep the store, write `store.to_bytes()` to a file: that is its `.vortex` file.
 
-Build only from documents you trust, with either call: a few kilobytes of JSON-LD or RDF/XML made for it can end the process. A document's IRIs must be absolute, or relative to a base the document names itself; [docs/serialization.md §3.1](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/serialization.md#31-what-a-document-must-be) has what else it must be.
+### Input, memory and disk
 
-Both calls keep a build's memory within a budget of 1 GiB, or of what the environment variable `VORTEX_RDF_BUILD_MEMORY` sets (`512M`, say); a JSON-LD document that is one object, rather than an array of nodes, comes on top of it ([§6.1](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/serialization.md#61-the-memory-budget)). A build of more than 1,048,576 quads, or of more terms than the budget holds, sorts them on disk, in files gone when the call ends: beside `output_path` for `serialize_rdf`, in the system's temporary directory for `from_rdf`, or in the directory `VORTEX_RDF_SPILL_DIR` names. A Ctrl-C during either call is raised only once the build is done.
+Build only from documents you trust, with either call: a few kilobytes of JSON-LD or RDF/XML made for it can end the process. A document's IRIs must be absolute, or relative to a base the document names itself; [docs/serialization.md §3.1](../docs/serialization.md#31-what-a-document-must-be) has what else it must be.
+
+Both calls keep a build's memory within a budget of 1 GiB, or of what the environment variable `VORTEX_RDF_BUILD_MEMORY` sets (`512M`, say); a JSON-LD document that is one object, rather than an array of nodes, comes on top of it ([§6.1](../docs/serialization.md#61-the-memory-budget)). A build of more than 1,048,576 quads, or of more terms than the budget holds, sorts them on disk, in files gone when the call ends: beside `output_path` for `serialize_rdf`, in the system's temporary directory for `from_rdf`, or in the directory `VORTEX_RDF_SPILL_DIR` names. A Ctrl-C during either call is raised only once the build is done.
 
 The budget does not bound the store `from_rdf` leaves. A `"default"` or `"typed-object"` one holds its terms uncompressed, which reads faster and takes many times the memory of the same store loaded from its file; `VortexRdfStore.from_bytes(store.to_bytes())` gives that smaller one.
 
-**`format`** — `"ntriples"`, `"nquads"`, `"turtle"`, `"trig"`, `"n3"`, `"rdfxml"` or `"jsonld"`, or a short alias (`nt`, `nq`, `ttl`, `rdf`, `xml`). `serialize_rdf` detects it from the input file's extension when omitted.
+## Files and memory
 
-**`layout`** — how terms are encoded into columns. `"dictionary"` is the default in every vortex-rdf frontend (Python, JS and the CLI):
+```python
+VortexRdfStore("people.vortex")                    # reads from the file when needed
+VortexRdfStore("people.vortex", in_memory=True)    # loads the whole file first
 
-| Value | Notes |
+data = store.to_bytes()                            # the same content as a .vortex file
+VortexRdfStore.from_bytes(data)                    # a store in memory
+```
+
+- **Never edit a file while it is open.** Replace it with a new one, as `serialize_rdf` does.
+- **Only open data you trust.** The content of a file or of bytes is [not fully checked](../docs/file-format.md#10-what-a-file-must-satisfy).
+- **Use a local disk.** For a file on a network drive, set `in_memory=True`.
+- **Avoid forking.** A process forked after the first call into this module can hang. With `multiprocessing`, use the `spawn` or `forkserver` start method.
+- **Linux memory settings.** Importing the module sets some [glibc allocator defaults](../docs/matching.md#memory-on-linux-with-glibc), unless you already set `GLIBC_TUNABLES` or a `MALLOC_*_` variable.
+
+## Term codes (low-level)
+
+You don't need this section to read quads. It is for query engines and other programs that work through many matches.
+
+A `dictionary` store gives each distinct term a number, its **code**. Its quads hold only codes. This is what `people.vortex` looks like inside:
+
+```text
+Dictionary            Quads (s p o g)
+
+0  default graph      5 7 4 0    ex:alice  foaf:age    42
+1  "Alice"            5 8 6 0    ex:alice  foaf:knows  ex:bob
+2  "Bob"              5 9 1 0    ex:alice  foaf:name   "Alice"
+3  25                 6 7 3 0    ex:bob    foaf:age    25
+4  42                 6 9 2 0    ex:bob    foaf:name   "Bob"
+5  ex:alice
+6  ex:bob
+7  foaf:age
+8  foaf:knows
+9  foaf:name
+```
+
+Numbers are faster to compare than text. You can match, filter and join with codes, and decode only the terms you need at the end.
+
+- Codes are sorted by the type of the term, then by its value. That is why 25 comes before 42.
+- A code only has a meaning in its own store.
+- The other layouts have no codes: `term_dict()` and `match_codes()` return `None`.
+
+### Matching with codes
+
+```python
+KNOWS = "<http://xmlns.com/foaf/0.1/knows>"
+
+terms = store.term_dict()
+knows = terms.encode(KNOWS)                # 8
+terms.decode(knows)                        # '<http://xmlns.com/foaf/0.1/knows>'
+
+s, p, o, g = store.match_codes(p=knows)    # one column of codes per position
+terms.decode_many(o)                       # ['<http://ex.org/bob>']
+```
+
+- Patterns accept a code wherever they accept a term.
+- A term that isn't in the store gets the code `VortexRdfStore.ABSENT`, which matches nothing.
+- To read a column as integers without copying it, use `memoryview(o).cast("Q")` or `numpy.frombuffer(o, dtype="uint64")`.
+- For large results, `match_code_chunks` returns the same columns in chunks.
+
+### Narrowing a match with `keep`
+
+`keep` lists the codes you accept in a position. Use it to let the result of one match narrow the next:
+
+```python
+# Alice's friends, then the names of those friends
+friends = store.match_codes(s="<http://ex.org/alice>", p=KNOWS)[2]
+store.get_quads(p=NAME, keep={"s": friends})
+
+# [('<http://ex.org/bob>', '<http://xmlns.com/foaf/0.1/name>', '"Bob"', '')]
+```
+
+| Value | Accepts |
 | --- | --- |
-| `"dictionary"` (default) | Terms replaced by codes into a term dictionary sorted by type and then by value. Most compact and fastest to query; backs `match_codes`/`term_dict` |
-| `"default"` | All four terms as N-Triples strings |
-| `"typed-object"` | Object split into kind/value/datatype/language columns |
+| a column, or a list such as `[5, 6]` | exactly these codes |
+| `range(5, 7)` or `(5, 7)` | the codes from 5 up to, but not including, 7 |
 
-**`indexes`** — secondary access paths, each costing extra space:
+A pair in parentheses is always a range, so write a set of two codes as a list. `terms.prefix_range("<http://ex.org/")` returns the range of all IRIs in a namespace, here `(5, 7)`.
 
-| Value | Notes |
+### Filtering codes
+
+`filter_codes` tests a condition, like a SPARQL `FILTER`, on a sorted list of codes without duplicates:
+
+```python
+AGE = "<http://xmlns.com/foaf/0.1/age>"
+
+ages = store.match_codes(p=AGE)[2]
+candidates = sorted(memoryview(ages.distinct()).cast("Q"))
+
+passed, undecided = terms.filter_codes("num_gt", "30", candidates)
+store.get_quads(p=AGE, keep={"o": passed})    # only Alice, who is 42
+```
+
+| A code in | Means | So |
+| --- | --- | --- |
+| `passed` | the term meets the condition | keep it |
+| `undecided` | the store can't tell for certain | test the term yourself |
+| neither | the term doesn't meet the condition | drop it |
+
+These are the conditions:
+
+| Condition | Argument |
 | --- | --- |
-| `"secondary-by-reference"` | Sorted predicate/object columns plus row-id back-references, so predicate-only and object-only patterns use a binary search instead of a full scan |
-| `"secondary-by-copy"` | Two complete extra copies of the quad columns — one sorted by `(p, o, s, g)`, one by `(o, s, p, g)` — giving predicate- and object-bound patterns (including predicate+object prefix lookups) the same sorted access path subjects have |
+| `is_iri`, `is_literal`, `is_blank` | none: pass `""` |
+| `datatype` | a datatype IRI |
+| `lang` | a language tag, such as `"en"` |
+| `lang_matches` | a language: `"en"` also matches `en-gb`, and `"*"` matches any |
+| `num_lt`, `num_le`, `num_gt`, `num_ge`, `num_eq`, `num_ne` | a number, such as `"30"` |
+| `contains`, `strstarts`, `strends` | a literal in quotes, such as `'"li"'` |
+| `str_prefix` | plain text, such as `"Al"` |
+| `regex` | a pattern. Add `flags="i"` to ignore case. |
 
-## Bytes & files
+The text conditions (the last three rows) have two more options. `case="lower"`, or `"upper"`, changes the text to that case first. `as_str=True` reads any term as text, like SPARQL's `STR()`.
 
-A file store is **memory-mapped**: opening reads only the footer (and, under the Dictionary layout, the dictionary's window bounds), and every query reads the pages it touches straight from the file. What stays in RAM is the operating system's page cache, which shows up as file-backed RSS (`RssFile`) and is reclaimable, plus at most 4 MiB of rebuilt dictionary windows per memory-mapped store, which every `VortexRdfStore(path)` is — the process's own (anonymous) memory stays small whatever the store's size. The mapping lives as long as the store, or any `TermDict` or `U64Column` taken from it, does. Never truncate or rewrite a store file in place while it is open (`serialize_rdf` replaces it by rename instead); network filesystems are not supported. `VortexRdfStore(path, in_memory=True)` loads the whole store into memory instead, so each subsequent match skips the file. On Linux with glibc, importing the module raises the allocator's trim threshold, top pad and mmap threshold (64 MiB, 16 MiB, 32 MiB), so the buffers one large read frees are kept for the next instead of being returned to the kernel and faulted in again; set `GLIBC_TUNABLES` or any `MALLOC_*_` variable and your own settings stand.
+`filter_codes_all` tests several conditions together, such as both ends of a range, and reads each term only once:
 
-Stores also round-trip through bytes: `store.to_bytes()` serializes to the native container (the same exchange format as the `.vortex` file, the CLI and the JS bindings), and `VortexRdfStore.from_bytes(data)` opens such a buffer — `bytes` or `bytearray` — as a fully in-memory store. `from_bytes` trusts its input as any `.vortex` reader does: it takes stored terms as UTF-8 and their offsets as written, unchecked, so open only bytes a trusted writer produced ([file format §10](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/file-format.md#10-what-a-file-must-satisfy)).
+```python
+from vortex_rdf import TermPredicate
 
-The bindings start their worker threads on first use. A process that forks after calling into them (opening or building a store) leaves the child without them, and a call that needs them hangs there: the `*_many` batch calls, `serialize_rdf`, `to_bytes` of a built store, opening with `in_memory=True`. Call into the bindings only after forking, or use the `spawn` or `forkserver` start method.
+in_twenties = [TermPredicate("num_ge", "20"), TermPredicate("num_lt", "30")]
+passed, undecided = terms.filter_codes_all(in_twenties, candidates)
+terms.decode_many(passed)    # ['"25"^^<http://www.w3.org/2001/XMLSchema#integer>']
+```
+
+### Joining columns
+
+```python
+# Who knows whom, by name
+people, _, friends, _ = store.match_codes(p=KNOWS)
+subjects, _, names, _ = store.match_codes(p=NAME)
+
+left, right = friends.join_indices(subjects)    # the rows where both hold the same code
+terms.decode_many(people.take(left))            # ['<http://ex.org/alice>']
+terms.decode_many(names.take(right))            # ['"Bob"']
+```
+
+| Method | Returns |
+| --- | --- |
+| `a.distinct()` | each code once |
+| `a.value_counts()` | the distinct codes, and how often each occurs |
+| `a.take(rows)` | the codes in these rows |
+| `a.slice(start, stop)` | a part of the column, without copying it |
+| `a.join_indices(b)` | the pairs of rows where `a` and `b` hold the same code |
+| `a.join_count(b)` | the number of those pairs |
+| `b.groups()` | `b` prepared for several joins |
+| `a.run_starts(b, c)` | the first row of each run of equal rows |
+
+A join can be much larger than its inputs. Set `max_pairs` to get a `JoinTooLarge` error instead of running out of memory.
+
+### Many patterns at once
+
+The store can work on several patterns in parallel. Results come back in the order you asked:
+
+```python
+patterns = [{"p": NAME}, {"s": "<http://ex.org/alice>", "limit": 10}]
+
+store.count_quads_many(patterns)                   # [2, 3]
+for s, p, o, g in store.match_codes_many(patterns):
+    print(len(s))                                  # 2, then 3
+```
+
+The API calls a pattern written this way a **probe**.
+
+## View statistics
+
+`view_statistics` tells you how large a result can be before you read it. Query planners use this to decide what to run first:
+
+```python
+stats = store.view_statistics(p=NAME)
+
+stats.rows.upper_bound      # 2: there are at most this many matches
+stats.rows.exact            # 2, or None if only the upper bound is known
+
+subjects = stats.distinct_counts[0]
+subjects.upper_bound        # 2: at most this many different subjects
+```
+
+`distinct_counts` has one entry per position. An entry is `None` when the store knows nothing without reading. See [what a view promises](../docs/interfaces.md#3-what-a-view-promises-before-it-is-read) for the details.
+
+## Cancelling a call
+
+A `CancelToken` stops a call from another thread. This stops a count that takes longer than five seconds:
+
+```python
+import threading
+from vortex_rdf import CancelToken, Cancelled
+
+token = CancelToken()
+timer = threading.Timer(5, token.cancel)
+timer.start()
+try:
+    print(store.count_quads(p=NAME, cancel=token))    # 2
+except Cancelled:
+    print("took too long")
+finally:
+    timer.cancel()
+```
+
+One token can stop any number of calls. All reads accept one, except `get_quads` and `match_columns`: use `iter_quads` or `match_column_chunks` instead.
 
 ## Development
 
-Managed with [uv](https://docs.astral.sh/uv/); maturin runs under the hood as the build backend:
+The bindings are managed with [uv](https://docs.astral.sh/uv/) and built with maturin:
 
 ```bash
 cd python
-uv sync                      # creates .venv, builds + installs the extension
-uv run pytest tests          # run the test suite
-uv run maturin develop --uv  # fast rebuild while iterating on Rust code
+uv sync                      # creates .venv, builds and installs the extension
+uv run pytest tests          # runs the tests
+uv run maturin develop --uv  # rebuilds quickly after a change in the Rust code
 ```
 
-Rust source changes are picked up by `uv sync` automatically (see `[tool.uv] cache-keys` in pyproject.toml). Without uv: `python -m venv .venv && pip install maturin pytest "rdflib>=7.6,<8" "pyoxigraph>=0.5,<0.6" && maturin develop && pytest tests` (rdflib and pyoxigraph are the oracles of `tests/test_filter_codes_differential.py`).
+`uv sync` also rebuilds when the Rust sources have changed. Without uv:
 
-Benchmarks live in [bench/](https://github.com/vortex-rdf/vortex-rdf/blob/main/python/bench/README.md).
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install maturin pytest "rdflib>=7.6,<8" "pyoxigraph>=0.5,<0.6"
+maturin develop
+pytest tests
+```
+
+Benchmarks live in [bench/](bench/README.md).
 
 ## License
 

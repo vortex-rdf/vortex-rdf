@@ -310,8 +310,8 @@ fn spawned_in_flight(rec: &mut Recorder) -> (usize, usize) {
 /// run at once, then twice as many after each piece that leaves its rows
 /// short, up to a whole pass's window: over a file of 1,024-row splits, ten
 /// of `p0`'s rows kept to the dense objects, which the first split holds,
-/// spawn only the first ones, and a window its kept rows never fill reaches
-/// a whole pass's window.
+/// spawn only the first ones. A window that never fills can reach the
+/// full concurrency limit only if enough splits remain.
 #[tokio::test]
 async fn a_kept_window_on_file_widens_its_evaluations_in_flight_until_it_fills() {
     use crate::io::read::available_parallelism;
@@ -330,9 +330,16 @@ async fn a_kept_window_on_file_widens_its_evaluations_in_flight_until_it_fills()
     assert_eq!(spawned_in_flight(&mut rec), (first, first), "ten rows");
     let past = probe.window(0, Some(whole.len() + 1));
     assert_eq!(probe_rows(store, &past).await, whole, "past the last row");
+    // Each doubling follows a consumed split, which is no longer in flight.
+    let mut peak = first;
+    let mut capacity = first;
+    for remaining in (1..splits).rev() {
+        capacity = (capacity * 2).min(split_window());
+        peak = peak.max(capacity.min(remaining));
+    }
     assert_eq!(
         spawned_in_flight(&mut rec),
-        (first, split_window().min(splits)),
+        (first, peak),
         "past the last row"
     );
 }

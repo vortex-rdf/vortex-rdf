@@ -94,6 +94,8 @@ impl VortexRdfStore {
             return Ok(None);
         }
         observe!(Window);
+        // An empty window needs no preceding matches, even on a filtered file.
+        let offset = if limit == 0 { 0 } else { offset };
         // Keeps that wait on the view run only as far as the window reaches.
         if let Some(windowed) = self.pending_window(offset, limit).await? {
             debug::step!(t, "[window] offset {offset} limit {limit} of waiting keeps");

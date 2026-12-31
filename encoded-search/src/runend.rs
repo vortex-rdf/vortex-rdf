@@ -9,22 +9,11 @@ use crate::search::{EqSink, partition, search_ascending};
 use std::ops::Range;
 use std::sync::OnceLock;
 
-/// A batched read whose ends append as they read
-/// ([`Node::extends_unzeroed`]) buffers the ends of the runs its indices
-/// span, and walks them, when they number at most this many per index
-/// ([`RunEndNode::read_indices_into`]). Past that, reading every end costs
-/// more than galloping to each index's run. A gallop's step reads one end
-/// alone, a walk reads each end once, in bulk, and gallops through them:
-/// over 3,278 runs of plain ends, a row every 8 runs cost 168,000
-/// instructions galloped and 66,000 walked, and the two met at 128 runs a
-/// row; over 60,000 runs of bit-packed ends with patches they met between
-/// 256 and 512 (callgrind).
+/// Maximum runs per index to buffer when ends append directly. For sparser
+/// reads, gallop to each requested run instead of reading all the ends.
 const BUFFERED_RUNS_PER_INDEX: usize = 128;
 
-/// The runs per index a batched read buffers where its ends read into a
-/// zeroed tail, each end written twice: the rule measured before ends
-/// appended as they read, which no end kind of that sort was measured
-/// against since.
+/// Use a smaller budget when the buffer must be zeroed before filling it.
 const ZEROED_RUNS_PER_INDEX: usize = 4;
 
 /// The runs a batched read whose ends read into a zeroed tail buffers

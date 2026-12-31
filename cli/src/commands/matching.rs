@@ -82,17 +82,20 @@ pub async fn run(args: MatchArgs) -> Result<()> {
 
     let output_format = output_format(explicit_format, output.as_deref());
 
-    let is_vortex = input.extension().map(|e| e == "vortex").unwrap_or(false);
+    let mapped = input
+        .extension()
+        .is_some_and(|ext| ext == "vortex")
+        .then_some(input.as_path());
 
     let load_start = Instant::now();
-    let store = if is_vortex {
-        let store = VortexRdfStore::from_file(&input).await?;
+    let store = if let Some(path) = mapped {
+        let store = VortexRdfStore::from_file(path).await?;
         debug!("Opened Vortex file in {:?}", load_start.elapsed());
         store
     } else {
         let input_format = input_format(explicit_input, Some(input.as_path()), "--input-format")?;
 
-        let reader = Box::new(File::open(&input).context("Failed to open input file")?);
+        let reader = File::open(&input).context("Failed to open input file")?;
         let quads_stream = parse_quads_from_reader(reader, input_format);
 
         let store =
@@ -110,7 +113,7 @@ pub async fn run(args: MatchArgs) -> Result<()> {
             .await
             .context("Failed to count matches")?;
         debug!("Counting the matches took {:?}", match_start.elapsed());
-        let mut output = create_output(output.as_deref())?;
+        let mut output = create_output(output.as_deref(), mapped)?;
         writeln!(output, "{matches}")
             .and_then(|()| output.flush())
             .context("Failed to write the count")?;
@@ -123,6 +126,7 @@ pub async fn run(args: MatchArgs) -> Result<()> {
         export_to_output(
             filtered,
             output.as_deref(),
+            mapped,
             output_format,
             "Failed to export filtered results",
         )

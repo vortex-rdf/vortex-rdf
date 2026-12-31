@@ -34,9 +34,7 @@ use crate::store::view::selection::point_sized;
 /// A table's `(s, p, o, g)` columns.
 pub(super) type Columns = [Column; 4];
 
-/// How many searches of a reference run's `rid`s cost about as much as
-/// reaching one more quad-table leaf to read a slot there (about 250 ns
-/// against 4 µs per leaf on WatDiv 100M's reference store, warm).
+/// Estimated cost of reading one more quad-table leaf, in row-id searches.
 #[cfg(feature = "file-io")]
 const SEARCHES_PER_LEAF: usize = 16;
 

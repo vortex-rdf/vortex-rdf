@@ -87,11 +87,7 @@ impl From<VortexRdfError> for VortexError {
 /// and message, an I/O error's kind); any other is
 /// [`Vortex`](VortexRdfError::Vortex).
 impl From<VortexError> for VortexRdfError {
-    // Inlined, so that a `?` on a vortex error wraps it in place, as a
-    // derived conversion does, and calls out only to look for a carried
-    // crate error. Called whole, the conversion made the located column's
-    // read on file move its codes through the stack: up to 66 instructions,
-    // 0.8% of a small search through the Java binding (callgrind).
+    // Wrap Vortex errors in place; only the search for a nested error needs a call.
     #[inline]
     fn from(e: VortexError) -> Self {
         match carried(&e) {

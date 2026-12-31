@@ -529,9 +529,7 @@ impl PieceRows<'_> {
     /// `first` on, the test's kind matched once
     /// ([`KeepTest::admit_into`]).
     ///
-    /// Never inlined: inlined into [`keep_by_pieces`], as a change to the
-    /// crate's other modules once had the compiler do, the pass ran 66,000
-    /// more instructions a call (`narrow_keep_object_set`, resident).
+    /// Keep the inner loop separate from the piece selection in [`keep_by_pieces`].
     #[inline(never)]
     fn admit_decoded(
         &self,

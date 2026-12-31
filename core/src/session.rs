@@ -280,10 +280,8 @@ mod tests {
         assert!(ids(ComponentKind::Aggregate).contains(&"vortexrdf.value_counts".to_string()));
     }
 
-    /// 100 quads over `graphs` graphs (`g{i % graphs}`), written to a store
-    /// file and read whole in a session that doesn't register the aggregate
-    /// (vortex-rdf 0.14's): the rows it read, or the error opening or reading
-    /// the file.
+    /// Write 100 quads across `graphs` graphs. Read the file in a session
+    /// without the aggregate and return the row count or error.
     async fn read_without_value_counts(graphs: usize) -> std::result::Result<usize, String> {
         use oxrdf::{GraphName, NamedNode, Quad};
         use vortex_file::OpenOptionsSessionExt as _;
@@ -326,7 +324,7 @@ mod tests {
         Ok(rows.len())
     }
 
-    /// A session that doesn't register the aggregate (vortex-rdf 0.14's)
+    /// A session that doesn't register the aggregate
     /// can't read a store file carrying it, and says which aggregate.
     #[tokio::test]
     async fn a_session_without_value_counts_refuses_a_new_file() {
@@ -339,7 +337,7 @@ mod tests {
     /// A store whose every graph zone holds more than 16 graphs records no
     /// value counts: each zone's state is null, the zone maps carry no
     /// `vortexrdf.value_counts` column, and a session that doesn't register
-    /// the aggregate (vortex-rdf 0.14's) reads the file.
+    /// the aggregate reads the file.
     #[tokio::test]
     async fn a_store_of_wide_graph_zones_reads_without_value_counts() {
         assert_eq!(read_without_value_counts(40).await, Ok(100));

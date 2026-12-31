@@ -38,6 +38,7 @@ pub async fn run(args: DeserializeArgs) -> Result<()> {
     export_to_output(
         store,
         output.as_deref(),
+        input.as_deref(),
         format,
         "Failed to export RDF from Vortex",
     )

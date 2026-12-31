@@ -22,10 +22,8 @@ fn a_batched_read_walks_up_to_128_runs_a_row() {
     );
 }
 
-/// Ends that append only through a zeroed tail
-/// ([`Node::extends_unzeroed`]) keep the rule measured before the walk
-/// appended its ends unzeroed: up to 4 runs a row, 64 runs whatever the
-/// rows, and at most 65,536 runs.
+/// Ends that need a zeroed buffer use a smaller budget, with a minimum
+/// for short spans and the same overall cap.
 #[test]
 fn ends_read_through_a_zeroed_tail_walk_up_to_4_runs_a_row() {
     assert!(walks_ends(4 * 410, 410, false), "4 runs a row");

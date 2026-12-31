@@ -93,11 +93,8 @@ impl PushedFilter {
     }
 }
 
-/// Point reads of fewer rows than this read every column, pinned or not:
-/// filling the pinned ones costs a fixed few thousand instructions, more than
-/// the values so few rows skip. On the bench store a pinned point read of
-/// two rows cost 1.6 % more than reading all four columns (4 % for a quad or
-/// chunk read), and one of 114 rows over two pinned columns 15 % less.
+/// Small point reads take every column to avoid the fixed cost of
+/// filling pinned columns with their known values.
 pub(crate) const PIN_POINT_MIN_ROWS: usize = 64;
 
 /// The `(column, literal)` pairs of a conjunction of `column == literal`
