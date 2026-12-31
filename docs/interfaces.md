@@ -130,7 +130,7 @@ are, each leaf's in one read, where a whole read of more than 1,024 takes
 them by Vortex, decoding each chunk they touch; any other probe streams
 its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L393) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L444) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
@@ -396,6 +396,20 @@ kept to the section's range of codes on that column, which gives that
 section's bounds. A store whose rows are not all in its term dictionary
 refuses the read.
 
+A `COUNT` by value, or an exact `SUM`, needs no fold either.
+[`probe_value_counts`](../core/src/store/query/batch.rs#L381)`(probe, column)`
+answers the distinct codes of the column over the same rows, ascending, each
+beside the number of rows holding it, two empty columns where there is no
+row; a sorted run of many rows a code is read at the boundaries between its
+codes, and any other probe's rows are passed over
+([matching.md §15.6](./matching.md#156-a-columns-bounds-and-value-counts)).
+A sum of integers or decimals is then each code's value
+(`values_of_codes`) times its count, added up; floats added so round
+otherwise than row by row. The counts are of rows, which are quads: a
+triple in two graphs counts twice unless the pattern binds the graph. The
+counts of a section are those whose codes lie in its range, and the read
+refuses the stores `probe_code_bounds` does.
+
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the ranges a
 predicate's `filter_ranges` passes or the codes its `filter_codes` does, a
@@ -450,8 +464,8 @@ their order). A graph is never bound so. Only a probe of a view that
 selects every row binds (a store, or a view whose match on file left every
 row to a filter), and only in the reads that answer a probe from a run:
 `count_probe`, `count_many`, `probe_codes`, `probe_code_chunks`,
-`probe_code_bounds`, and `probe_rows` and `probe_row_chunks` on a store
-whose rows are all in its dictionary. `run_probe` and `probe_statistics`,
+`probe_code_bounds`, `probe_value_counts`, and `probe_rows` and
+`probe_row_chunks` on a store whose rows are all in its dictionary. `run_probe` and `probe_statistics`,
 which build the probe's view, bind none. A probe's keeps apply to its run:
 a keep on a slot the pattern binds keeps the run or none of it, by the
 bound code; one on the slot the run is sorted by
@@ -688,7 +702,7 @@ integration can register the file through vortex's own data source over it
 
 | Concern | File |
 |---|---|
-| `Probe`, `count_probe`, `probe_statistics`, `probe_codes`, `probe_code_chunks`, `probe_code_bounds`, `probe_rows`, `probe_row_chunks`, `QuadRows` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs), [`batch/probe.rs`](../core/src/store/query/batch/probe.rs), [`batch/column_pass.rs`](../core/src/store/query/batch/column_pass.rs), [`located/aggregate.rs`](../core/src/store/query/located/aggregate.rs) |
+| `Probe`, `count_probe`, `probe_statistics`, `probe_codes`, `probe_code_chunks`, `probe_code_bounds`, `probe_value_counts`, `probe_rows`, `probe_row_chunks`, `QuadRows` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs), [`batch/probe.rs`](../core/src/store/query/batch/probe.rs), [`batch/column_pass.rs`](../core/src/store/query/batch/column_pass.rs), [`located/aggregate.rs`](../core/src/store/query/located/aggregate.rs) |
 | `locate_codes`, `CodePattern`, `LocatedCodes` | [`core/src/store/query/located/mod.rs`](../core/src/store/query/located/mod.rs) |
 | `row_chunks`, `code_chunks`, `decode_row_chunk` | [`core/src/store/read/chunks.rs`](../core/src/store/read/chunks.rs) |
 | `view_statistics`, `index_components`, `generation` | [`core/src/store/read/metadata.rs`](../core/src/store/read/metadata.rs) |

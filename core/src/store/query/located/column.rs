@@ -202,6 +202,28 @@ impl Column {
         }
     }
 
+    /// The row past those of `within`, which the column sorts, holding
+    /// `code`: `within`'s end where no later code follows. Searched here for
+    /// the reason [`bounds_of`](Self::bounds_of) is. `None` declines: a file
+    /// chunk the search crosses has no probe.
+    pub(super) async fn end_in(&self, within: Range<u64>, code: TermCode) -> Result<Option<u64>> {
+        match &*self.0 {
+            #[cfg(feature = "file-io")]
+            Probes::File {
+                chunks,
+                source,
+                session,
+            } => {
+                let found = chunks.bounds_in(within, code, source, session).await?;
+                Ok(found.map(|rows| rows.end))
+            }
+            Probes::Memory(probe) => {
+                let within = within.start as usize..within.end as usize;
+                Ok(Some(rows(probe.probe().bounds_in(within, code)).end))
+            }
+        }
+    }
+
     /// The codes at `rows`: on file a run of any length, read through the
     /// probes of the leaves it spans ([`read_codes`]); in memory a short run
     /// ([`point_sized`]) read through the column's probe, and any other

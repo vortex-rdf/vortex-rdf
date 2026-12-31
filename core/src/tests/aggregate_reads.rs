@@ -4,11 +4,14 @@
 //! of the rows [`probe_codes`](VortexRdfStore::probe_codes) reads whole, on
 //! every index set and residency, and reads a sorted run at its two ends
 //! alone, any other probe's rows by a pass over the column.
+//! [`probe_value_counts`](VortexRdfStore::probe_value_counts) answers the
+//! distinct codes of the same column with the rows of each, and reads a
+//! sorted run of many rows a code at its boundaries, any other by a pass.
 
 use super::*;
 use crate::store::query::located::locate_enabled;
-use crate::store::test_hooks::ForcedZones;
-use crate::{CodePattern, Keep, Probe, QuadColumn};
+use crate::store::test_hooks::{ForcedRowsPerSearchedCode, ForcedZones};
+use crate::{CodePattern, Keep, Probe, QuadColumn, columns};
 
 /// The codes of [`aggregate_quads`]' predicates `p0` and `p1`, and of its
 /// first subject, `s000`.
@@ -67,7 +70,7 @@ async fn code_bounds(
 /// Every column's bounds over `probe` on `store` are the least and the
 /// greatest code of that column of the rows read whole, `None` without a
 /// row.
-async fn assert_bounds_of_rows(store: &VortexRdfStore, probe: &Probe, tag: &str) {
+pub(super) async fn assert_bounds_of_rows(store: &VortexRdfStore, probe: &Probe, tag: &str) {
     let rows = probe_rows(store, probe).await;
     for column in QuadColumn::ALL {
         let codes = || rows.iter().map(|row| row[column.index()]);
@@ -75,6 +78,193 @@ async fn assert_bounds_of_rows(store: &VortexRdfStore, probe: &Probe, tag: &str)
         let got = code_bounds(store, probe, column).await;
         assert_eq!(got, want, "{tag}: {column:?} of {probe:?}");
     }
+}
+
+/// `store`'s distinct codes of `column` over `probe`'s rows, each beside its
+/// rows, in the order answered.
+pub(super) async fn code_counts(
+    store: &VortexRdfStore,
+    probe: &Probe,
+    column: QuadColumn,
+) -> Vec<(TermCode, u64)> {
+    let (codes, counts) = store.probe_value_counts(probe, column).await.unwrap();
+    assert_eq!(codes.len(), counts.len(), "{column:?} of {probe:?}");
+    codes.iter().copied().zip(counts.iter().copied()).collect()
+}
+
+/// Every column's value counts over `probe` on `store` are
+/// [`columns::value_counts`] of that column of the rows read whole, sorted
+/// by code, whether a sorted run is searched for its codes wherever its rows
+/// are as many as they (`ROWS_PER_SEARCHED_CODE` forced to 1) or as the
+/// constant itself decides.
+pub(super) async fn assert_counts_of_rows(store: &VortexRdfStore, probe: &Probe, tag: &str) {
+    let rows = probe_rows(store, probe).await;
+    for column in QuadColumn::ALL {
+        let codes: Vec<TermCode> = rows.iter().map(|row| row[column.index()]).collect();
+        let (codes, counts) = columns::value_counts(&codes);
+        let mut want: Vec<_> = codes.iter().copied().zip(counts.iter().copied()).collect();
+        want.sort_unstable();
+        for rows_a_code in [None, Some(1)] {
+            let _forced = rows_a_code.map(ForcedRowsPerSearchedCode::set);
+            let got = code_counts(store, probe, column).await;
+            assert_eq!(
+                got, want,
+                "{tag}: {column:?} of {probe:?}, {rows_a_code:?} rows a code"
+            );
+        }
+    }
+}
+
+/// A receiver of the reads, what it is, and the probes asked of it.
+type Asked = (String, VortexRdfStore, Vec<Probe>);
+
+/// What the differential tests ask over [`aggregate_quads`] under `indexes`,
+/// each residency's store and two views of it as the receivers. Of a store:
+/// patterns binding no slot, each slot, five sets of them and a code past
+/// the dictionary; as they are, windowed (inside the match, to no row and
+/// past its end), kept on `o` and `s`, and both. Of the views, a predicate's
+/// match and that match kept to a range of objects, which no located run
+/// answers: probes of codes, of a term and of a keep. Keep the `TempDir`
+/// alive while the stores are used.
+async fn asked_under(indexes: Indexes) -> (tempfile::TempDir, Vec<Asked>) {
+    const MASKS: [u8; 10] = [
+        0b0000, 0b0001, 0b0010, 0b0100, 0b1000, 0b0011, 0b0110, 0b1010, 0b0101, 0b1111,
+    ];
+    let (dir, stores) = residencies(
+        &aggregate_quads(),
+        LayoutStrategy::Dictionary,
+        indexes.clone(),
+    )
+    .await;
+    let mut asked = Vec::new();
+    for (residency, store) in stores {
+        let tag = format!("{indexes:?}, {residency}");
+        let all = row_list(&store).await;
+        let past = store.dict_reader().unwrap().len() as TermCode + 7;
+        let mut patterns = vec![[None, None, Some(past), None]];
+        for quad in [all[0], all[2 * all.len() / 3]] {
+            patterns
+                .extend(MASKS.map(|mask| {
+                    std::array::from_fn(|i| (mask & (1 << i) != 0).then_some(quad[i]))
+                }));
+        }
+        let probes = patterns.into_iter().flat_map(narrowings).collect();
+        let matched = matched_view(&store, None, Some(&iri("p0")), None, None).await;
+        let kept = matched
+            .keep(QuadColumn::O, &Keep::range(1..3))
+            .await
+            .unwrap();
+        asked.push((tag.clone(), store, probes));
+        for (view, what) in [(matched, "a match"), (kept, "a kept match")] {
+            let first = row_list(&view).await[0][0];
+            let probes = vec![
+                Probe::default(),
+                probe_of([Some(first), None, None, None]),
+                Probe::new(Some(iri_subject("s000")), None, None, None),
+                Probe::default().keep(QuadColumn::S, Keep::range(150..400)),
+            ];
+            asked.push((format!("{tag}, {what}"), view, probes));
+        }
+    }
+    (dir, asked)
+}
+
+/// The probe of `pattern` as it is, windowed, kept, and both.
+fn narrowings(pattern: [Option<TermCode>; 4]) -> [Probe; 10] {
+    let probe = || probe_of(pattern);
+    [
+        probe(),
+        probe().window(3, Some(100)),
+        probe().window(0, Some(0)),
+        probe().window(5_000, None),
+        probe().window(usize::MAX, Some(1)),
+        probe().keep(QuadColumn::O, Keep::ranges([1..3, 60..70])),
+        probe().keep(QuadColumn::O, Keep::set([2])),
+        probe().keep(QuadColumn::S, Keep::range(150..400)),
+        probe()
+            .keep(QuadColumn::O, Keep::range(2..4))
+            .window(3, Some(100)),
+        probe()
+            .keep(QuadColumn::S, Keep::range(150..400))
+            .window(2, Some(5)),
+    ]
+}
+
+/// A column of a probe's rows with its bounds and its value counts, written
+/// by hand.
+struct Written {
+    probe: Probe,
+    column: QuadColumn,
+    bounds: (TermCode, TermCode),
+    counts: Vec<(TermCode, u64)>,
+}
+
+/// The answers worked out by hand from [`aggregate_quads`].
+fn written() -> Vec<Written> {
+    let each = |codes: std::ops::RangeInclusive<TermCode>, rows: u64| -> Vec<(TermCode, u64)> {
+        codes.map(|code| (code, rows)).collect()
+    };
+    let of = |probe, column, bounds, counts| Written {
+        probe,
+        column,
+        bounds,
+        counts,
+    };
+    let of_s000 = probe_of([Some(S000), None, None, None]);
+    let of_pair = probe_of([Some(S000), Some(P0), None, None]);
+    let (p0, p1) = (of_predicate(P0), of_predicate(P1));
+    vec![
+        of(p0.clone(), QuadColumn::O, (1, 4), each(1..=4, 500)),
+        of(p0.clone(), QuadColumn::S, (109, 608), each(109..=608, 4)),
+        of(
+            p0.clone(),
+            QuadColumn::G,
+            (0, 106),
+            vec![(0, 667), (105, 667), (106, 666)],
+        ),
+        of(p1, QuadColumn::O, (5, 104), each(5..=104, 3)),
+        of(of_s000, QuadColumn::P, (107, 108), vec![(107, 4), (108, 1)]),
+        of(of_pair, QuadColumn::O, (1, 4), each(1..=4, 1)),
+        of(
+            Probe::default(),
+            QuadColumn::G,
+            (0, 106),
+            vec![(0, 817), (105, 817), (106, 666)],
+        ),
+        of(p0, QuadColumn::P, (107, 107), vec![(107, 2000)]),
+    ]
+}
+
+/// A by-reference store of [`aggregate_quads`] over a base not sorted by
+/// subject, on file and read into memory: an unstamped file of the quads
+/// rotated by 7 rows, so that a predicate's first row and its last hold
+/// neither its least nor its greatest subject. Keep the `TempDir` alive
+/// while the stores are used.
+async fn unsorted_reference_stores() -> (tempfile::TempDir, [(&'static str, VortexRdfStore); 2]) {
+    let (dir, path) = write_unsorted_reference_store_file(&aggregate_quads(), 7).await;
+    let stores = [
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+        (
+            "read into memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+    ];
+    (dir, stores)
+}
+
+/// The probe of predicate `p0`, whole and in two windows.
+fn windows_of_p0() -> [Probe; 3] {
+    let whole = of_predicate(P0);
+    [
+        whole.clone(),
+        whole.clone().window(3, Some(100)),
+        whole.window(450, Some(900)),
+    ]
+}
+
+/// The probe of the predicate term `p` alone.
+fn of_term(p: &str) -> Probe {
+    Probe::new(None, Some(iri(p)), None, None)
 }
 
 /// The ends each `RunEndsRead` of `rec` names, in order.
@@ -89,6 +279,14 @@ fn ends_read(rec: &Recorder) -> Vec<(u64, u64)> {
 fn passes(rec: &Recorder) -> Vec<bool> {
     rec.picked(|event| match event {
         Event::ColumnPassed { hashed } => Some(*hashed),
+        _ => None,
+    })
+}
+
+/// The codes each `RunCodesSearched` of `rec` counts, in order.
+fn codes_searched(rec: &Recorder) -> Vec<u64> {
+    rec.picked(|event| match event {
+        Event::RunCodesSearched(codes) => Some(*codes),
         _ => None,
     })
 }
@@ -120,69 +318,15 @@ fn rows_read(rec: &Recorder) -> Vec<Event> {
     })
 }
 
-/// The bounds of every column are those of the rows read whole: each index
-/// set, built in memory, read into memory and on file; patterns binding no
-/// slot, each slot, five sets of them and a code past the dictionary; as
-/// they are, windowed (inside the match, to no row and past its end), kept
-/// on `o` and `s`, and both. So are those of a view as the receiver, a
-/// predicate's match and that match kept to a range of objects, which no
-/// located run answers, so a probe of it that binds a term keeps the term.
+/// The bounds of every column are those of the rows read whole, for every
+/// probe and receiver of [`asked_under`] each index set.
 #[tokio::test]
 async fn test_code_bounds_equal_the_rows_read_whole() {
-    const MASKS: [u8; 10] = [
-        0b0000, 0b0001, 0b0010, 0b0100, 0b1000, 0b0011, 0b0110, 0b1010, 0b0101, 0b1111,
-    ];
-    let quads = aggregate_quads();
-    let p0 = iri("p0");
     for indexes in index_sets() {
-        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes.clone()).await;
-        for (residency, store) in &stores {
-            let tag = format!("{indexes:?}, {residency}");
-            let all = row_list(store).await;
-            let past = store.dict_reader().unwrap().len() as TermCode + 7;
-            let mut patterns = vec![[None, None, Some(past), None]];
-            for quad in [all[0], all[2 * all.len() / 3]] {
-                patterns.extend(MASKS.map(|mask| {
-                    std::array::from_fn(|i| (mask & (1 << i) != 0).then_some(quad[i]))
-                }));
-            }
-            for pattern in patterns {
-                let probe = || probe_of(pattern);
-                for narrowed in [
-                    probe(),
-                    probe().window(3, Some(100)),
-                    probe().window(0, Some(0)),
-                    probe().window(5_000, None),
-                    probe().window(usize::MAX, Some(1)),
-                    probe().keep(QuadColumn::O, Keep::ranges([1..3, 60..70])),
-                    probe().keep(QuadColumn::O, Keep::set([2])),
-                    probe().keep(QuadColumn::S, Keep::range(150..400)),
-                    probe()
-                        .keep(QuadColumn::O, Keep::range(2..4))
-                        .window(3, Some(100)),
-                    probe()
-                        .keep(QuadColumn::S, Keep::range(150..400))
-                        .window(2, Some(5)),
-                ] {
-                    assert_bounds_of_rows(store, &narrowed, &tag).await;
-                }
-            }
-            let matched = matched_view(store, None, Some(&p0), None, None).await;
-            let kept = matched
-                .keep(QuadColumn::O, &Keep::range(1..3))
-                .await
-                .unwrap();
-            for (view, what) in [(matched, "a match"), (kept, "a kept match")] {
-                let tag = format!("{tag}, {what}");
-                let first = row_list(&view).await[0][0];
-                for probe in [
-                    Probe::default(),
-                    probe_of([Some(first), None, None, None]),
-                    Probe::new(Some(iri_subject("s000")), None, None, None),
-                    Probe::default().keep(QuadColumn::S, Keep::range(150..400)),
-                ] {
-                    assert_bounds_of_rows(&view, &probe, &tag).await;
-                }
+        let (_dir, asked) = asked_under(indexes).await;
+        for (tag, store, probes) in &asked {
+            for probe in probes {
+                assert_bounds_of_rows(store, probe, tag).await;
             }
         }
     }
@@ -193,32 +337,17 @@ async fn test_code_bounds_equal_the_rows_read_whole() {
 #[tokio::test]
 async fn test_code_bounds_are_those_written() {
     let quads = aggregate_quads();
-    let written = [
-        (of_predicate(P0), QuadColumn::O, (1, 4)),
-        (of_predicate(P0), QuadColumn::S, (109, 608)),
-        (of_predicate(P0), QuadColumn::G, (0, 106)),
-        (of_predicate(P1), QuadColumn::O, (5, 104)),
-        (
-            probe_of([Some(S000), None, None, None]),
-            QuadColumn::P,
-            (107, 108),
-        ),
-        (
-            probe_of([Some(S000), Some(P0), None, None]),
-            QuadColumn::O,
-            (1, 4),
-        ),
-        (Probe::default(), QuadColumn::G, (0, 106)),
-        (of_predicate(P0), QuadColumn::P, (107, 107)),
-    ];
+    let written = written();
     for indexes in index_sets() {
         let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes.clone()).await;
         for (residency, store) in &stores {
-            for (probe, column, want) in &written {
+            for case in &written {
                 assert_eq!(
-                    code_bounds(store, probe, *column).await,
-                    Some(*want),
-                    "{indexes:?}, {residency}: {column:?} of {probe:?}"
+                    code_bounds(store, &case.probe, case.column).await,
+                    Some(case.bounds),
+                    "{indexes:?}, {residency}: {:?} of {:?}",
+                    case.column,
+                    case.probe
                 );
             }
         }
@@ -314,28 +443,15 @@ async fn test_a_reference_run_ends_only_its_subjects() {
     }
 }
 
-/// A by-reference run over a base not sorted by subject (an unstamped file
-/// of the quads rotated by 7 rows, so that a predicate's first row and its
-/// last hold neither its least nor its greatest subject) has no ends, not
-/// even for its subjects: they take a pass, and every column's bounds are
-/// those of the rows read whole.
+/// A by-reference run over a base not sorted by subject
+/// ([`unsorted_reference_stores`]) has no ends, not even for its subjects:
+/// they take a pass, and every column's bounds are those of the rows read
+/// whole.
 #[tokio::test]
 async fn test_a_reference_run_over_an_unsorted_base_has_no_ends() {
-    let (_dir, path) = write_unsorted_reference_store_file(&aggregate_quads(), 7).await;
-    let stores = [
-        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
-        (
-            "read into memory",
-            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
-        ),
-    ];
-    let whole = of_predicate(P0);
+    let (_dir, stores) = unsorted_reference_stores().await;
     for (residency, store) in &stores {
-        for probe in [
-            whole.clone(),
-            whole.clone().window(3, Some(100)),
-            whole.clone().window(450, Some(900)),
-        ] {
+        for probe in windows_of_p0() {
             assert_bounds_of_rows(store, &probe, residency).await;
             let rec = Recorder::start();
             code_bounds(store, &probe, QuadColumn::S).await.unwrap();
@@ -343,7 +459,7 @@ async fn test_a_reference_run_over_an_unsorted_base_has_no_ends() {
             assert_eq!(passes(&rec), [false], "{residency}: {probe:?}");
         }
         assert_eq!(
-            code_bounds(store, &whole, QuadColumn::S).await,
+            code_bounds(store, &of_predicate(P0), QuadColumn::S).await,
             Some((109, 608)),
             "{residency}"
         );
@@ -357,7 +473,6 @@ async fn test_a_reference_run_over_an_unsorted_base_has_no_ends() {
 #[tokio::test]
 async fn test_a_probe_of_terms_is_read_as_its_codes_are() {
     let quads = aggregate_quads();
-    let of_term = |p: &str| Probe::new(None, Some(iri(p)), None, None);
     let (terms, lacking) = (of_term("p0"), of_term("p9"));
     for indexes in index_sets() {
         let copied = indexes.contains(&IndexType::SecondaryByCopy);
@@ -514,6 +629,271 @@ async fn test_code_bounds_need_a_dictionary() {
         .to_string();
     assert!(
         refused.contains("probe_code_bounds needs the Dictionary layout"),
+        "{refused}"
+    );
+}
+
+/// The value counts of every column are those of the rows read whole, a
+/// sorted run searched for its codes or passed over: for every probe and
+/// receiver of [`asked_under`] each index set, for a by-reference run over a
+/// base not sorted by subject, whole and windowed, and for a probe of a term
+/// the dictionary holds and of one it lacks, which has no code.
+#[tokio::test]
+async fn test_value_counts_equal_the_rows_read_whole() {
+    for indexes in index_sets() {
+        let (_dir, asked) = asked_under(indexes).await;
+        for (tag, store, probes) in &asked {
+            for probe in probes.iter().chain(&[of_term("p0"), of_term("p9")]) {
+                assert_counts_of_rows(store, probe, tag).await;
+            }
+            for column in QuadColumn::ALL {
+                let lacking = code_counts(store, &of_term("p9"), column).await;
+                assert_eq!(lacking, [], "{tag}: {column:?} of a term it lacks");
+            }
+        }
+    }
+    let (_dir, stores) = unsorted_reference_stores().await;
+    for (residency, store) in &stores {
+        for probe in windows_of_p0() {
+            assert_counts_of_rows(store, &probe, residency).await;
+        }
+    }
+}
+
+/// The value counts worked out by hand from the quads, on each index set and
+/// residency.
+#[tokio::test]
+async fn test_value_counts_are_those_written() {
+    let quads = aggregate_quads();
+    let written = written();
+    for indexes in index_sets() {
+        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes.clone()).await;
+        for (residency, store) in &stores {
+            for case in &written {
+                assert_eq!(
+                    code_counts(store, &case.probe, case.column).await,
+                    case.counts,
+                    "{indexes:?}, {residency}: {:?} of {:?}",
+                    case.column,
+                    case.probe
+                );
+            }
+        }
+    }
+}
+
+/// The rows a run has for each code it may hold choose how its codes are
+/// counted: 2,000 rows of 4 objects by copy at the boundaries, up to 500
+/// rows a searched code, and by a pass past it; 300 rows of 100 objects by a
+/// pass. A column no two ends bound takes a pass without them, hashed where
+/// its codes descend: by copy the subjects, which start again with each
+/// object, by reference the objects, which start again with each subject. A
+/// reference run's subjects ascend, so their pass hashes nothing.
+#[tokio::test]
+async fn test_the_rows_a_code_choose_boundaries_or_a_pass() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = aggregate_quads();
+    let (p0, p1) = (of_predicate(P0), of_predicate(P1));
+    // What is forced, the probe and its column, and the ends read, the codes
+    // searched and the passes made.
+    let by_copy = [
+        (None, &p0, QuadColumn::O, vec![(0, 1999)], vec![4], vec![]),
+        (
+            Some(500),
+            &p0,
+            QuadColumn::O,
+            vec![(0, 1999)],
+            vec![4],
+            vec![],
+        ),
+        (
+            Some(501),
+            &p0,
+            QuadColumn::O,
+            vec![(0, 1999)],
+            vec![],
+            vec![false],
+        ),
+        (
+            None,
+            &p1,
+            QuadColumn::O,
+            vec![(2000, 2299)],
+            vec![],
+            vec![false],
+        ),
+        (None, &p0, QuadColumn::S, vec![], vec![], vec![true]),
+    ];
+    let by_reference = [
+        (None, &p0, QuadColumn::S, vec![], vec![], vec![false]),
+        (None, &p0, QuadColumn::O, vec![], vec![], vec![true]),
+    ];
+    for (config, cases) in [
+        (IndexConfig::Copy, &by_copy[..]),
+        (IndexConfig::Reference, &by_reference[..]),
+    ] {
+        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, config.types()).await;
+        for (residency, store) in &stores {
+            for (rows_a_code, probe, column, ends, searched, passed) in cases {
+                let name = config.name();
+                let tag = format!("{name}, {residency}: {column:?} of {probe:?}, {rows_a_code:?}");
+                let _forced = rows_a_code.map(ForcedRowsPerSearchedCode::set);
+                let rec = Recorder::start();
+                code_counts(store, probe, *column).await;
+                assert_eq!(ends_read(&rec), *ends, "{tag}");
+                assert_eq!(codes_searched(&rec), *searched, "{tag}");
+                assert_eq!(passes(&rec), *passed, "{tag}");
+                if !searched.is_empty() {
+                    assert_eq!(rows_read(&rec), Vec::<Event>::new(), "{tag}");
+                }
+            }
+        }
+    }
+}
+
+/// The codes a run may hold are at most the objects its predicate is counted
+/// to have, however far apart their codes: 1,000 rows of `"a"` and `"z"`,
+/// between whose codes lie the 100 objects of another predicate, are counted
+/// at their two boundaries.
+#[tokio::test]
+async fn test_a_predicates_counted_objects_bound_its_codes() {
+    if !locate_enabled() {
+        return;
+    }
+    let quad = |i: usize, p: &str, o: &str| {
+        let s = format!("http://example.org/s{i:03}");
+        let p = format!("http://example.org/{p}");
+        make_quad(&s, &p, o, GraphName::DefaultGraph)
+    };
+    let ends = (0..500).flat_map(|i| ["a", "z"].map(|o| quad(i, "p0", o)));
+    let between = (0..100).map(|i| quad(i, "p1", &format!("b{i:02}")));
+    let quads: Vec<Quad> = ends.chain(between).collect();
+    let copy = IndexConfig::Copy.types();
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, copy).await;
+    for (residency, store) in &stores {
+        let rec = Recorder::start();
+        let counts = code_counts(store, &of_term("p0"), QuadColumn::O).await;
+        assert_eq!(counts, [(1, 500), (102, 500)], "{residency}");
+        assert_eq!(codes_searched(&rec), [2], "{residency}");
+        assert!(passes(&rec).is_empty(), "{residency}: a pass");
+    }
+}
+
+/// A window cuts the first and the last code's rows of a run read at its
+/// boundaries; one that keeps no row, by its limit or past the run's end,
+/// has no code and reads no end.
+#[tokio::test]
+async fn test_a_window_cuts_the_runs_boundaries() {
+    let _forced = ForcedRowsPerSearchedCode::set(1);
+    let copy = IndexConfig::Copy.types();
+    let (_dir, stores) = residencies(&aggregate_quads(), LayoutStrategy::Dictionary, copy).await;
+    let whole = of_predicate(P0);
+    for (residency, store) in &stores {
+        for (offset, limit, want, searched) in [
+            (450, Some(100), vec![(1, 50), (2, 50)], vec![2]),
+            (0, Some(0), vec![], vec![]),
+            (2_000, None, vec![], vec![]),
+        ] {
+            let tag = format!("{residency}: {offset}, {limit:?}");
+            let window = whole.clone().window(offset, limit);
+            let rec = Recorder::start();
+            let counts = code_counts(store, &window, QuadColumn::O).await;
+            assert_eq!(counts, want, "{tag}");
+            if locate_enabled() {
+                assert_eq!(codes_searched(&rec), searched, "{tag}");
+                assert_eq!(ends_read(&rec).len(), searched.len(), "{tag}");
+            }
+        }
+    }
+}
+
+/// A search that reaches a leaf without a probe leaves the run to a pass,
+/// what the searches before it found dropped: a pair's 12 rows of 4 objects,
+/// the last 6 in such a leaf.
+#[tokio::test]
+async fn test_a_leaf_that_declines_a_search_leaves_the_pass() {
+    let _forced = ForcedRowsPerSearchedCode::set(1);
+    let mut quads = Vec::new();
+    for s in ["s0", "s1"] {
+        for o in 0..4 {
+            quads.extend((0..3).map(|g| {
+                make_quad(
+                    &format!("http://example.org/{s}"),
+                    "http://example.org/p0",
+                    &format!("a{o}"),
+                    numbered_graph(g),
+                )
+            }));
+        }
+    }
+    let unprobed = Some(Unprobed::LastChunk("o"));
+    let (_dir, path) = write_chunked_store(&quads, 6, None, false, unprobed).await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let pair = Probe::new(Some(iri_subject("s1")), Some(iri("p0")), None, None);
+    let rec = Recorder::start();
+    let counts = code_counts(&store, &pair, QuadColumn::O).await;
+    assert_eq!(counts, [(1, 3), (2, 3), (3, 3), (4, 3)]);
+    if !locate_enabled() {
+        return;
+    }
+    // Its ends read, the run was to be searched: only a search turned it to
+    // the pass.
+    assert_eq!(ends_read(&rec), [(12, 23)]);
+    assert_eq!(passes(&rec), [false]);
+    assert_eq!(codes_searched(&rec), Vec::<u64>::new());
+}
+
+/// The statistics are asked only where a run's rows are enough for its
+/// boundaries: 100 of a checked run are passed over without them, where all
+/// 9,000, of 9 objects, ask them once, which settles the check and leaves
+/// the boundaries. A window of no row asks and reads nothing at all, not the
+/// code of its term.
+#[tokio::test]
+async fn test_statistics_are_asked_only_for_a_runs_boundaries() {
+    if !locate_enabled() {
+        return;
+    }
+    let _zones = ForcedZones::set(true);
+    let copy = IndexConfig::Copy.types();
+    let (_dir, stores) = residencies(&one_graph_quads(), LayoutStrategy::Dictionary, copy).await;
+    for (residency, store) in &stores {
+        let [_, p, _, g] = row_list(store).await[0];
+        let whole = probe_of([None, Some(p), None, Some(g)]);
+        let few = whole.clone().window(0, Some(100));
+        for (probe, asked, searched, passed) in
+            [(&few, 0, vec![], vec![false]), (&whole, 1, vec![9], vec![])]
+        {
+            let tag = format!("{residency}: {probe:?}");
+            let rec = Recorder::start();
+            code_counts(store, probe, QuadColumn::O).await;
+            assert_eq!(rec.count(&Event::StatisticsAsked), asked, "{tag}");
+            assert_eq!(ends_read(&rec).len(), asked, "{tag}");
+            assert_eq!(codes_searched(&rec), searched, "{tag}");
+            assert_eq!(passes(&rec), passed, "{tag}");
+        }
+        for none in [whole.window(0, Some(0)), of_term("p0").window(3, Some(0))] {
+            for column in QuadColumn::ALL {
+                let rec = Recorder::start();
+                assert_eq!(code_counts(store, &none, column).await, []);
+                assert_eq!(rec.events(), [], "{residency}: {column:?} of {none:?}");
+            }
+        }
+    }
+}
+
+/// A store whose terms are no codes refuses the read, naming it.
+#[tokio::test]
+async fn test_value_counts_need_a_dictionary() {
+    let store = built_store(aggregate_quads(), LayoutStrategy::Default, vec![]).await;
+    let refused = store
+        .probe_value_counts(&Probe::default(), QuadColumn::O)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("probe_value_counts needs the Dictionary layout"),
         "{refused}"
     );
 }

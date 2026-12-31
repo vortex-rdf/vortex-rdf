@@ -11,7 +11,8 @@
 //! ([`count_probe`](VortexRdfStore::count_probe),
 //! [`probe_codes`](VortexRdfStore::probe_codes),
 //! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks),
-//! [`probe_code_bounds`](VortexRdfStore::probe_code_bounds)) and applies its
+//! [`probe_code_bounds`](VortexRdfStore::probe_code_bounds),
+//! [`probe_value_counts`](VortexRdfStore::probe_value_counts)) and applies its
 //! keeps: by a bound slot's code, by a search of the slot the run sorts, by
 //! the rows a set or range lists in its slot's own index, or by a test
 //! of the run's rows, at most [`GAP_ROWS`](statistics::GAP_ROWS) of them.
@@ -34,9 +35,10 @@
 //! base's whole-column bounds and zone maps which of its rows its checks and
 //! keeps leave, [`view`] reads a view's rows as one, where they are one run of
 //! base rows that no filter waits on, and [`aggregate`] reads one column of a
-//! run for an aggregate over it, at the run's two ends where its table sorts
-//! the column. Only their file variants need the `file-io` feature: without it
-//! (wasm) an in-memory store locates runs as a native one does.
+//! run for an aggregate over it, at the run's two ends or its boundaries where
+//! its table sorts the column. Only their file variants need the `file-io`
+//! feature: without it (wasm) an in-memory store locates runs as a native one
+//! does.
 
 use std::ops::Range;
 

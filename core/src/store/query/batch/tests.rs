@@ -1,8 +1,9 @@
 use super::*;
 
 /// The batch future (`count_many`) and the one-probe futures the
-/// bindings spawn (`count_probe`, `probe_codes`, `probe_code_bounds`)
-/// are `Send`, so a binding layer can spawn probes onto its runtime's workers.
+/// bindings spawn (`count_probe`, `probe_codes`, `probe_code_bounds`,
+/// `probe_value_counts`) are `Send`, so a binding layer can spawn probes
+/// onto its runtime's workers.
 #[test]
 fn batch_and_probe_futures_are_send() {
     fn assert_send<T: Send>(_: &T) {}
@@ -14,6 +15,8 @@ fn batch_and_probe_futures_are_send() {
         let fut = store.probe_codes(&probes[0]);
         assert_send(&fut);
         let fut = store.probe_code_bounds(&probes[0], QuadColumn::O);
+        assert_send(&fut);
+        let fut = store.probe_value_counts(&probes[0], QuadColumn::O);
         assert_send(&fut);
     }
     let _ = check;

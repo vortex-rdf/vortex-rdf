@@ -418,9 +418,13 @@ pub(crate) enum Event {
     /// A located run's rows read at a checked column to check them, this
     /// many rows.
     CheckRead(u64),
-    /// The two ends of a sorted run read for one column's bounds: the first
-    /// and the last position of the probe's window of it, equal for one row.
+    /// The two ends of a sorted run read for one column's bounds, or to
+    /// choose how its value counts are taken: the first and the last position
+    /// of the probe's window of it, equal for one row.
     RunEndsRead { first: u64, last: u64 },
+    /// A sorted run's value counts taken from its boundaries, a search a
+    /// code: this many codes.
+    RunCodesSearched(u64),
     /// One column of a probe's rows passed over for its bounds or its value
     /// counts; `hashed` where the codes descended and a map counted them.
     ColumnPassed { hashed: bool },
