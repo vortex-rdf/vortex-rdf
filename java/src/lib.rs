@@ -1,6 +1,6 @@
 //! JNI entry points for `org.vortexrdf.Native`, the package-private native methods behind the public
-//! `org.vortexrdf` classes. Thin: every function converts its arguments, calls [`engine::Store`] inside
-//! [`call`], and returns its answer; an error or a panic becomes a Java exception
+//! `org.vortexrdf` classes. Thin: every function converts its arguments, calls [`engine::Store`] (or [`serialize`],
+//! to build one from RDF) inside [`call`], and returns its answer; an error or a panic becomes a Java exception
 //! ([`ThrowJavaException`](exceptions::ThrowJavaException)) and never unwinds into the JVM. The calls a query makes
 //! most attach no `Env` ([`call_without_env`]): a search or count by codes, a stream's next codes, and a term's
 //! encode or decode.
@@ -8,7 +8,7 @@
 //! Conventions: a store handle is the address of a boxed [`engine::Store`] (the Java side owns it and never calls
 //! after `close`); a stream handle is the address of a boxed [`Stream`], which the Java side frees once, through
 //! its `NativeStream`; a cancel token handle is the address of a boxed [`Token`], which the Java side frees once,
-//! through its `CancelToken`'s cleaner, and a read takes `0` for no token; a term code is a non-negative `long`, a
+//! through its `CancelToken`'s cleaner, and a call takes `0` for no token; a term code is a non-negative `long`, a
 //! negative one is no code (a free position), and [`ABSENT`] is the code of a term the dictionary lacks; a `null`
 //! string is a free position, while `""` is the default graph; a single term is encoded from and decoded to a `byte[]`
 //! of its UTF-8.
@@ -28,23 +28,25 @@ pub mod payload;
 mod predicates;
 mod probes;
 mod sections;
+pub mod serialize;
 pub mod streams;
 mod values;
 
 use std::sync::atomic::Ordering;
 
 use convert::{
-    bytes, code, direct_rows, java_bytes, java_codes, java_longs, java_payload, java_ranges,
-    java_strings, limits, size,
+    ArrayReader, bytes, code, direct_rows, java_bytes, java_codes, java_longs, java_payload,
+    java_ranges, java_strings, limits, nullable, size,
 };
 use engine::Store;
 use exceptions::{call, call_without_env};
 use handles::{OPEN_HANDLES, Stream, cancel_token, store, token_of};
-use jni::EnvUnowned;
 use jni::objects::{JByteArray, JByteBuffer, JClass, JLongArray, JObject, JObjectArray, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong};
+use jni::{Env, EnvUnowned};
 use payload::Pace;
-use probes::{call_with_probe, java_probe, java_probes};
+use probes::{call_with_probe, java_probe, java_probes, java_terms};
+use serialize::{from_rdf, serialize_rdf};
 use vortex_rdf_core::blocking::Token;
 use vortex_rdf_core::default_lookahead;
 
@@ -56,6 +58,69 @@ const ABSENT: jlong = jlong::MAX;
 
 /// The most rows a read hands over: what a Java `ArrayList` holds.
 const MAX_JAVA_LIST: usize = i32::MAX as usize - 8;
+
+/// Writes an RDF file as a store file ([`serialize_rdf`]): `format` is `null` for the one the input's extension names.
+/// A cancel of the token ([`token_of`]) stops the build.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_serializeRdf<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    input: JString<'local>,
+    output: JString<'local>,
+    format: JString<'local>,
+    layout: JString<'local>,
+    indexes: JObjectArray<'local, JString<'local>>,
+    token: jlong,
+) {
+    call(&mut env, |env| {
+        let input = input.try_to_string(env)?;
+        let output = output.try_to_string(env)?;
+        let format = nullable(env, &format)?;
+        let layout = layout.try_to_string(env)?;
+        let indexes = index_names(env, &indexes)?;
+        let token = token_of(token)?;
+        Ok(serialize_rdf(
+            input.as_ref(),
+            output.as_ref(),
+            format.as_deref(),
+            &layout,
+            &indexes,
+            token.as_ref(),
+        )?)
+    })
+}
+
+/// Builds the RDF document `data` into a store in memory ([`from_rdf`]), and returns its handle. The array is read as
+/// the build goes ([`ArrayReader`]). A cancel of the token ([`token_of`]) stops the build.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_fromRdf<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    data: JByteArray<'local>,
+    format: JString<'local>,
+    layout: JString<'local>,
+    indexes: JObjectArray<'local, JString<'local>>,
+    token: jlong,
+) -> jlong {
+    call(&mut env, |env| {
+        let format = format.try_to_string(env)?;
+        let layout = layout.try_to_string(env)?;
+        let indexes = index_names(env, &indexes)?;
+        let token = token_of(token)?;
+        let document = ArrayReader::new(env, &data)?;
+        let store = from_rdf(document, &format, &layout, &indexes, token.as_ref())?;
+        Ok(Box::into_raw(Box::new(store)) as jlong)
+    })
+}
+
+/// The index names a build is given.
+fn index_names(
+    env: &mut Env<'_>,
+    names: &JObjectArray<'_, JString<'_>>,
+) -> Result<Vec<String>, Failure> {
+    let names: Option<Vec<String>> = java_terms(env, names)?.into_iter().collect();
+    Ok(names.ok_or("a null index name")?)
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_open<'local>(
@@ -683,7 +748,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_tokenOpen<'local>(
     })
 }
 
-/// Cancels a token: every read racing it stops at its next await, and a read given it later refuses to start.
+/// Cancels a token: every call racing it stops at its next await, and a call given it later refuses to start.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_tokenCancel<'local>(
     mut env: EnvUnowned<'local>,
@@ -708,7 +773,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_tokenCancelled<'local>(
     call(&mut env, |_| Ok(unsafe { cancel_token(h) }.is_cancelled()))
 }
 
-/// Frees a token's handle; the reads and streams that took the token keep their own clone of it.
+/// Frees a token's handle; the calls and streams that took the token keep their own clone of it.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_tokenClose<'local>(
     mut env: EnvUnowned<'local>,

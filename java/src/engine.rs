@@ -43,6 +43,11 @@ impl Store {
                 VortexRdfStore::from_file(path).await
             }
         })?;
+        Store::new(store)
+    }
+
+    /// `store` as the bindings read it, what they ask of it once taken now.
+    pub(crate) fn new(store: VortexRdfStore) -> Result<Store> {
         let size = runtime().block_on(store.size())? as u64;
         let dict = store.dict_reader();
         let resident = dict.as_ref().and_then(DictReader::snapshot);
@@ -64,7 +69,7 @@ impl Store {
         self.store.layout().to_string()
     }
 
-    /// The secondary indexes the file carries, by name (`"secondary-by-copy"`, `"secondary-by-reference"`).
+    /// The secondary indexes the store carries, by name (`"secondary-by-copy"`, `"secondary-by-reference"`).
     pub fn indexes(&self) -> Vec<String> {
         self.store
             .indexes()

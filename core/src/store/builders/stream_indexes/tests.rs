@@ -1,15 +1,24 @@
 use super::*;
 use crate::error::VortexRdfError;
+use crate::store::builders::spill::make_run_dir;
 use crate::store::schema::TermCode;
 use crate::tests::heap::peak_growth;
+
+/// A run directory as the quad runs of a build that spills leave it to the
+/// entry runs: made.
+fn run_dir() -> Arc<TempRunsGuard> {
+    let guard = TempRunsGuard::new(None, None);
+    make_run_dir(guard.path()).unwrap();
+    Arc::new(guard)
+}
 
 /// The spillers of a width-four build hold four-byte ranks: a quad with
 /// a rank past `u32::MAX` is refused as it is pushed, never truncated.
 #[test]
 fn width_four_spillers_refuse_a_rank_past_u32() {
-    let guard = TempRunsGuard::create(None, None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let indexes = [IndexType::SecondaryByReference, IndexType::SecondaryByCopy];
-    let mut spillers = IndexSpillers::<u32>::new(&indexes, guard.path(), 4).unwrap();
+    let mut spillers = IndexSpillers::<u32>::new(&indexes, dir.path(), 4).unwrap();
     spillers.push([0, 1, 2, 3], 0).unwrap();
     let pushed = spillers.push([0, 0, 1 << 32, 0], 1);
     assert!(
@@ -25,7 +34,7 @@ fn width_four_spillers_refuse_a_rank_past_u32() {
 #[test]
 fn entry_runs_take_the_build_width() {
     for (width, record) in [(RankWidth::Four, 12), (RankWidth::Eight, 20)] {
-        let guard = Arc::new(TempRunsGuard::create(None, None).unwrap());
+        let guard = run_dir();
         let quads: Arc<[[u32; 4]]> = (0..4u32).map(|i| [i; 4]).collect();
         let sizes = BuildSizes {
             chunk_rows: 2,
@@ -53,7 +62,7 @@ fn entry_runs_take_the_build_width() {
 #[test]
 fn a_short_spelling_fails_the_chunk() {
     for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
-        let guard = Arc::new(TempRunsGuard::create(None, None).unwrap());
+        let guard = run_dir();
         let quads: Arc<[[u32; 4]]> = (0..4u32).map(|i| [i, i + 1, i + 2, 0]).collect();
         let sizes = BuildSizes {
             chunk_rows: 2,

@@ -1,11 +1,12 @@
 //! `cargo run -p vortex-rdf-java --example fixtures -- <dir>`: the stores the Java tests open, one per layout
 //! and index set (`dictionary.vortex`, `copy.vortex`, `reference.vortex`, `default.vortex`, `typed.vortex`), and
 //! `oracle.tsv`, their quads as four tab-separated N-Triples spellings per line (the default graph is an empty
-//! field), sorted by spelling, the row order of the stores without a dictionary; `long.vortex`, 10,000 quads of
-//! one predicate in the default graph, longer than a default batch; and the filter tests' stores
-//! (`numbers.vortex`, `people.vortex`, `texts.vortex`) with `filters.tsv`, what their dictionaries answer for
-//! every filter case over every code ([`common::FilterCase::line`]); and `typed-terms.vortex`, core's typed terms
-//! ([`common::typed_terms`]), whose sections and code ranges the Java tests hold written out.
+//! field), sorted by spelling, the row order of the stores without a dictionary; `quads.nq`, the same quads as an
+//! N-Quads file; `long.vortex`, 10,000 quads of one predicate in the default graph, longer than a default batch;
+//! the filter tests' stores (`numbers.vortex`, `people.vortex`, `texts.vortex`) with `filters.tsv`, what their
+//! dictionaries answer for every filter case over every code ([`common::FilterCase::line`]); and
+//! `typed-terms.vortex`, core's typed terms ([`common::typed_terms`]), whose sections and code ranges the Java
+//! tests hold written out.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -19,6 +20,7 @@ fn main() {
     }
     let oracle: String = quads.iter().map(|q| q.join("\t") + "\n").collect();
     std::fs::write(dir.join("oracle.tsv"), oracle).expect("write the oracle");
+    std::fs::write(dir.join("quads.nq"), common::nquads(&quads)).expect("write the quads");
     // `without-counts.vortex`: a Dictionary store written without the optional per-predicate counts (core's
     // fixture of one), whose views have no distinct-count hints.
     std::fs::copy(
