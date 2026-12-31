@@ -89,6 +89,15 @@ also_passed, left_to_you = d.filter_codes("num_lt", "42", to_test)
 for section in d.sections():
     section.term_class, section.label, section.codes      # "numeric", "http://...#integer", (lo, hi)
 
+# The values of codes, read without a term: a row a code, null where the code has no value in the column.
+values = d.values_of_codes("int", cols[2])
+values.to_list()                            # [None, 42, ...]
+raw = memoryview(values).cast(values.format)              # zero-copy, 0 at a null row
+is_set = values.validity                    # one byte a row, 1 where the row holds a value
+for section in d.sections():
+    if section.column is not None:
+        d.values_of_range(section.column, section.valued)     # a whole section's values, in value order
+
 # Narrow inside the store, before a row is gathered: a code set, a range or a list of ranges per position.
 cols = store.match_codes(p=NAME, keep={"o": range(lo, hi)})
 cols = store.match_codes(p=NAME, keep={"o": passed, "g": [0]}, limit=100, offset=20)
@@ -132,6 +141,19 @@ for start in range(0, len(o), 65536):       # a large join, one zero-copy left s
 `filter_ranges(kind, arg, *, flags="", case=None, as_str=False)` and `filter_ranges_all(predicates)` decide the same predicates for the whole dictionary with no candidate list, from the order of its codes: `(passed, undecided)`, two ascending lists of half-open code ranges `(lo, hi)`. Every code of a passed range passes and every code in neither list fails, so `passed` goes into `keep` as it is, an empty list keeping nothing. An undecided code is one whose term or value has to be read, or that a full SPARQL engine must judge: test the undecided codes your rows hold with `filter_codes`, and those it leaves undecided with your own evaluator.
 
 `sections()` answers the dictionary's `TypeSections`: its codes ordered by type, a `TypeSection` per term class and language tag or datatype, each with its `index`, `term_class`, `label` (the tag or the datatype IRI), `codes`, the `valued` part of them in value order and the `tail` of terms without a value, the value `column` and `columns` they fill, and `has_long_fractions`. It is sized and iterable, and finds a section by code (`section_of_code`), by class and label (`find`), by class (`sections_of_class`) and by language range (`lang_range`, which answers `(passed, undecided)` as `langMatches` does). It is held in memory under either residency, so no lookup reads the file.
+
+`values_of_codes(column, codes)` and `values_of_range(column, codes)` read a value column by code with no term decoded, GIL released: a `CodeValues` with a row per code, in the order of the list (which may repeat and need not ascend) or ascending over a range (a `range` with step 1 or a 2-tuple `(lo, hi)`). An unknown column, a code outside the dictionary or a reversed range raises `ValueError`. A row is null where the code has no value in the column. `memoryview(v).cast(v.format)` views the raw values without a copy, 0 or `False` at a null row, and `v.validity` is one byte a row, 1 where the row holds a value; `v.to_list()` gives Python objects, `None` at a null row. With NumPy, `numpy.frombuffer(v, dtype)` with the dtype below is the same view, and `numpy.frombuffer(v.validity, "?")` its mask. The view keeps the values alive after the `CodeValues` and the store are gone.
+
+| Column | `format` | NumPy dtype | Value |
+|---|---|---|---|
+| `boolean` | `?` | `bool` | the truth value |
+| `int` | `q` | `int64` | the integer |
+| `decimal` | `q`, two items a row | `int64`, two items a row | a signed 128-bit whole number of 10^-`v.scale`, in the host's byte order (the low word first on a little-endian host); `to_list()` gives exact `decimal.Decimal`s, and `v.precision` is the most digits one has |
+| `float` | `f` | `float32` | the number |
+| `double`, `number` | `d` | `float64` | the number; `number` is the one another datatype's text spells |
+| `datetime` | `q` | `int64` | microseconds from 1970, in UTC where the dateTime has a timezone, else in local time |
+| `date` | `i` | `int32` | days from 1970, the day as written |
+| `tz_offset` | `h` | `int16` | the timezone, in minutes east of UTC |
 
 `keep` takes a dict from position (`"s"`, `"p"`, `"o"`, `"g"` or 0–3) to a code set, a code range or a list of code ranges. A set is a `U64Column`, a u64 buffer or a list of ints. A range is a `range` with step 1 (a stepped `range` raises `ValueError`) or a 2-tuple `(lo, hi)`, the half-open codes `lo <= code < hi`. A 2-tuple is always a range, so a set of codes is passed as a list or a `U64Column`, never as `tuple(codes)`. A list of ranges, such as `filter_ranges` answers, may hold them in any order and overlapping; a list holds codes or ranges, not both (`ValueError`). `limit`/`offset` window the rows (`count_quads` counts the same window): a window that cuts rows takes them in the match's order (a `secondary-by-copy` index's for a pattern it serves, else base order, as for a set of subjects kept of such a pattern that the store locates in its base), and a filtered file scan stops at the first block that fills it, while a `limit` that cannot cut a row (no `offset`, and at least the match's row count, or a bound on it, known without reading its rows: an index-served file match of unknown width reads its rows once to know it) returns the match's rows in the order the call without a limit returns. With no `offset`, a `limit` that a filtered file match's rows turn out to fall short of returns the match as it is too, read from the window's evaluation of the filter, which a match whose reads evaluate the filter before reading a row makes even when its bound fits the limit. A probe of the `*_many` calls is an `(s, p, o, g)` tuple or a dict with keys `s`, `p`, `o`, `g`, `keep`, `limit`, `offset`; every probe is parsed before any is evaluated.
 

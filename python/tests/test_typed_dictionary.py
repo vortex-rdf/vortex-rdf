@@ -1,12 +1,18 @@
 """The dictionary's order read through `TermDict`: its type sections, a
-predicate's verdicts as code ranges, and those ranges as a keep. Every
-literal is worked out by hand from the typed terms (`conftest.TYPED_TERMS`)
-and docs/file-format.md section 5.1; core's `dictionary_handle` tests hold
-the Rust handle to the same ones."""
+predicate's verdicts as code ranges, those ranges as a keep, and the value
+columns by code. Every literal is worked out by hand from the typed terms
+(`conftest.TYPED_TERMS`) and docs/file-format.md section 5.1; core's
+`dictionary_handle` tests hold the Rust handle to the same ones."""
+
+import decimal
+import gc
+import sys
+from array import array
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from vortex_rdf import TermPredicate, VortexRdfStore
+from vortex_rdf import TermPredicate, U64Column, VortexRdfStore
 
 from conftest import u64s
 
@@ -51,6 +57,19 @@ SECTIONS = [
     (14, "datatype", "http://ex.org/USD", ("number",), (25, 26), (25, 26), (26, 26), False),
     (15, "iri", "", (), (26, 53), (26, 53), (53, 53), False),
     (16, "blank", "", (), (53, 54), (53, 54), (54, 54), False),
+]
+
+#: Ranges of codes read from each value column of plain numbers: the column,
+#: the codes, the buffer's format, the raw values and which rows hold one.
+VALUES = [
+    ("boolean", (5, 8), "?", [False, True, False], [1, 1, 0]),
+    ("int", (14, 20), "q", [-7, 9, 10, 10, 9007199254740993, 0], [1, 1, 1, 1, 1, 0]),
+    ("double", (11, 13), "d", [15.0, 0.0], [1, 0]),
+    ("float", (13, 14), "f", [2.5], [1]),
+    ("number", (25, 26), "d", [12.5], [1]),
+    ("date", (20, 25), "i", [14050, 0, 14049, 14050, 0], [1, 0, 1, 1, 0]),
+    ("datetime", (20, 25), "q", [0, 1213920000000000, 0, 0, 1213920000000000], [0, 1, 0, 0, 1]),
+    ("tz_offset", (20, 25), "h", [0, 0, -600, 840, 120], [0, 0, 1, 1, 1]),
 ]
 
 
@@ -222,3 +241,155 @@ def test_a_keep_takes_ranges_in_any_order(typed_store):
         ((8, 10), 2),
     ]:
         assert typed_store.count_quads(p=V, keep={"o": keep}) == count, keep
+
+
+def raw(values):
+    """The raw values of a `CodeValues`, a null row's 0 or `False` included."""
+    return memoryview(values).cast(values.format).tolist()
+
+
+@pytest.mark.parametrize(
+    ("column", "codes", "fmt", "items", "validity"), VALUES, ids=[row[0] for row in VALUES]
+)
+def test_values_of_a_range_are_the_columns(typed_store, column, codes, fmt, items, validity):
+    d = typed_store.term_dict()
+    for spelled in (codes, range(*codes)):
+        v = d.values_of_range(column, spelled)
+        assert v.column == column
+        assert v.format == fmt
+        assert raw(v) == items
+        assert list(map(type, raw(v))) == list(map(type, items))
+        assert isinstance(v.validity, bytes)
+        assert list(v.validity) == validity
+        assert len(v) == len(items)
+        listed = [item if valid else None for item, valid in zip(items, validity)]
+        assert v.to_list() == listed
+        assert list(map(type, v.to_list())) == list(map(type, listed))
+        assert v.precision is None
+        assert v.scale is None
+        assert repr(v) == f'CodeValues(column="{column}", len={len(items)})'
+        with memoryview(v) as view:
+            assert view.readonly
+
+
+def test_values_of_codes_follow_the_list(typed_store):
+    d = typed_store.term_dict()
+    codes = [18, 14, 18, 19, 0]
+    for form in (codes, U64Column(codes), array("Q", codes)):
+        v = d.values_of_codes("int", form)
+        assert v.to_list() == [9007199254740993, -7, 9007199254740993, None, None]
+        assert raw(v) == [9007199254740993, -7, 9007199254740993, 0, 0]
+        assert list(v.validity) == [1, 1, 1, 0, 0]
+
+    none = d.values_of_codes("int", [])
+    assert len(none) == 0
+    assert (none.to_list(), raw(none), none.validity) == ([], [], b"")
+
+
+def test_a_decimal_is_exact(typed_store):
+    """A decimal past 64 bits crosses whole, as two words a row and as a
+    `Decimal`, whatever the precision of the caller's decimal context."""
+    v = typed_store.term_dict().values_of_range("decimal", (8, 11))
+    assert (v.column, v.format, len(v)) == ("decimal", "q", 3)
+    assert (v.precision, v.scale) == (22, 2)
+    assert list(v.validity) == [1, 1, 1]
+    spelled = ["-0.50", "1.25", "99999999999999999999.50"]
+    assert [str(x) for x in v.to_list()] == spelled
+    with decimal.localcontext() as context:
+        context.prec = 3
+        assert [str(x) for x in v.to_list()] == spelled
+    assert len(bytes(v)) == 48
+    assert int.from_bytes(bytes(v)[32:48], sys.byteorder, signed=True) == 9999999999999999999950
+
+
+@pytest.mark.skipif(sys.byteorder == "big", reason="the words are in the host's byte order")
+def test_a_decimal_is_two_words_low_first(typed_store):
+    v = typed_store.term_dict().values_of_range("decimal", (8, 11))
+    assert raw(v) == [-50, -1, 125, 0, 1864712049423024078, 542]
+
+
+def test_a_column_no_term_fills_is_all_null(dictionary_store):
+    d = dictionary_store.term_dict()
+    v = d.values_of_range("decimal", (0, len(d)))
+    assert v.to_list() == [None] * len(d)
+    assert (v.precision, v.scale) == (1, 0)
+    assert raw(v) == [0, 0] * len(d)
+
+    v = d.values_of_range("tz_offset", (0, len(d)))
+    assert v.to_list() == [None] * len(d)
+    assert (v.precision, v.scale) == (None, None)
+
+
+def test_values_refuse_what_the_dictionary_refuses(typed_store):
+    d = typed_store.term_dict()
+    # Core's own messages, under the prefix its `InvalidInput` prints.
+    outside = "Invalid input: code 54 is outside the dictionary (54 terms)"
+    reversed_range = "Invalid input: the code range 5..3 ends before it starts"
+    shape = "codes is a code range: a range with step 1, or a 2-tuple (lo, hi)"
+    # Every column core has: the stub's `CodeValues` lists them too.
+    unknown = (
+        'unknown value column "ints": expected boolean, int, decimal, float, double, number, '
+        "datetime, date or tz_offset"
+    )
+    for read, message in [
+        (lambda: d.values_of_codes("int", [54]), outside),
+        (lambda: d.values_of_range("int", (0, 55)), outside),
+        (lambda: d.values_of_range("int", (5, 3)), reversed_range),
+        (lambda: d.values_of_codes("ints", []), unknown),
+        (lambda: d.values_of_range("ints", (0, 0)), unknown),
+        (lambda: d.values_of_range("int", [1, 2]), shape),
+        (lambda: d.values_of_range("int", "12"), shape),
+        (lambda: d.values_of_range("int", (1, 2, 3)), shape),
+        (lambda: d.values_of_range("int", range(0, 4, 2)), "a code range must have step 1"),
+    ]:
+        with pytest.raises(ValueError) as refusal:
+            read()
+        assert str(refusal.value) == message
+    with pytest.raises(ValueError, match="codes is a U64Column"):
+        d.values_of_codes("int", [-1])
+
+    past = d.values_of_range("int", (54, 54))
+    assert (len(past), past.to_list()) == (0, [])
+
+
+def test_values_outlive_their_store(typed_file):
+    """The dictionary, its sections, the values and a view of them each keep
+    what they read alive."""
+    for in_memory in (False, True):
+        store = VortexRdfStore(typed_file, in_memory=in_memory)
+        d = store.term_dict()
+        sections = d.sections()
+        del store
+        gc.collect()
+        assert [fields(s) for s in sections] == SECTIONS
+        assert sections.section_of_code(18).index == 9
+        assert d.filter_ranges("date_ge", "2008-06-20") == ([(20, 21)], [(0, 1), (22, 24)])
+
+        numbers = d.values_of_range("int", (14, 20))
+        flags = d.values_of_range("boolean", (5, 8))
+        del d, sections
+        gc.collect()
+        assert numbers.to_list() == [-7, 9, 10, 10, 9007199254740993, None]
+        views = [memoryview(v).cast(v.format) for v in (numbers, flags)]
+        del numbers, flags
+        gc.collect()
+        assert views[0].tolist() == [-7, 9, 10, 10, 9007199254740993, 0]
+        assert views[1].tolist() == [False, True, False]
+
+
+def test_threads_share_a_dictionary(typed_store):
+    d = typed_store.term_dict()
+
+    def rounds(_):
+        return [
+            (d.values_of_range("int", (14, 20)).to_list(), d.filter_ranges("num_lt", "10"))
+            for _ in range(50)
+        ]
+
+    expected = (
+        [-7, 9, 10, 10, 9007199254740993, None],
+        ([(8, 10), (13, 16)], [(0, 1), (12, 13), (19, 20)]),
+    )
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for answers in pool.map(rounds, range(8)):
+            assert answers == [expected] * 50

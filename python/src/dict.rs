@@ -9,6 +9,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::PyString;
+use vortex_buffer::Buffer;
 use vortex_rdf_core::VortexRdfError as CoreError;
 use vortex_rdf_core::{
     CaseMap, DictReader, TermCode, TermPredicate as CorePredicate, TextOptions, distinct_codes,
@@ -16,8 +17,10 @@ use vortex_rdf_core::{
 
 use crate::decode::PackedTerms;
 use crate::kernels::U64Column;
+use crate::probes::code_range;
 use crate::sections::TypeSections;
 use crate::u64s::extract_u64s;
+use crate::values::{CodeValues, parse_column};
 use crate::{detached, py_err};
 
 /// The code [`TermDict::encode`] answers for a term the dictionary lacks,
@@ -42,8 +45,8 @@ const ENCODE_IN_PLACE_MAX: usize = 64;
 /// bindings' runtime. A resident one answers from memory: `decode`,
 /// `encode` and an `encode_many` of up to 64 terms in place, the GIL held;
 /// `decode_many`, `filter_codes`, `filter_ranges`, `prefix_range`,
-/// `lower_bound` and a longer `encode_many` GIL-released. `sections` answers
-/// from memory, in place, on either.
+/// `lower_bound`, the reads of values and a longer `encode_many`
+/// GIL-released. `sections` answers from memory, in place, on either.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct TermDict {
     pub(crate) reader: DictReader,
@@ -279,6 +282,44 @@ impl TermDict {
         self.ranges(py, &conjunction(predicates, "filter_ranges_all")?)
     }
 
+    /// The values the value column named `column` holds for `codes` (a
+    /// `U64Column`, a u64 buffer or any int sequence), a row a code in the
+    /// list's order, in any order and with repeats: null at a code with no
+    /// value in the column. An unknown column name, or a code outside the
+    /// dictionary, is a `ValueError`. No term is read; on file, only the
+    /// column's leaves that hold the codes' values are, GIL released.
+    fn values_of_codes(
+        &self,
+        py: Python<'_>,
+        column: &str,
+        codes: &Bound<'_, PyAny>,
+    ) -> PyResult<CodeValues> {
+        let column = parse_column(column)?;
+        let codes = code_list(codes)?;
+        CodeValues::read(py, column, || {
+            self.reader.values_of_codes(column, codes.as_slice())
+        })
+    }
+
+    /// The values the value column named `column` holds for the code range
+    /// `codes` (a `range` with step 1, or a 2-tuple `(lo, hi)`), a row for
+    /// every code, ascending, as `values_of_codes` answers a list. A range
+    /// that is reversed or leaves the dictionary is a `ValueError`.
+    fn values_of_range(
+        &self,
+        py: Python<'_>,
+        column: &str,
+        codes: &Bound<'_, PyAny>,
+    ) -> PyResult<CodeValues> {
+        let column = parse_column(column)?;
+        let codes = code_range(codes)?.ok_or_else(|| {
+            PyValueError::new_err(
+                "codes is a code range: a range with step 1, or a 2-tuple (lo, hi)",
+            )
+        })?;
+        CodeValues::read(py, column, || self.reader.values_of_range(column, codes))
+    }
+
     /// The half-open code range `(lo, hi)` of the terms whose N-Triples
     /// spelling starts with `prefix`: a term kind (`"` for literals, `<`
     /// for IRIs, `_:` for blank nodes), or the IRIs or the blank nodes
@@ -354,13 +395,7 @@ impl TermDict {
         predicate: &CorePredicate,
         codes: &Bound<'_, PyAny>,
     ) -> PyResult<(U64Column, U64Column)> {
-        // Like a keep's code set: whatever is no u64 code list is a bad value.
-        let codes = extract_u64s(codes).map_err(|e| {
-            PyValueError::new_err(format!(
-                "codes is a U64Column, a u64 buffer or a sequence of non-negative ints below \
-                 2**64: {e}"
-            ))
-        })?;
+        let codes = code_list(codes)?;
         let (passed, undecided) =
             detached(py, || self.reader.filter_codes(predicate, codes.as_slice()))?;
         Ok((U64Column::from(passed), U64Column::from(undecided)))
@@ -382,6 +417,17 @@ impl TermDict {
         };
         Ok((pairs(ranges.passed), pairs(ranges.undecided)))
     }
+}
+
+/// The codes of a `codes` argument, as [`extract_u64s`] reads them. Like a
+/// keep's code set, whatever is no u64 code list is a bad value: `ValueError`.
+fn code_list(codes: &Bound<'_, PyAny>) -> PyResult<Buffer<TermCode>> {
+    extract_u64s(codes).map_err(|e| {
+        PyValueError::new_err(format!(
+            "codes is a U64Column, a u64 buffer or a sequence of non-negative ints below 2**64: \
+             {e}"
+        ))
+    })
 }
 
 /// Half-open code ranges as the `(lo, hi)` pairs Python takes and gives.

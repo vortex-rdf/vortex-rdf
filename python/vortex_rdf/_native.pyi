@@ -2,6 +2,7 @@
 
 import os
 import sys
+from decimal import Decimal
 from typing import Any, ClassVar, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 if sys.version_info >= (3, 12):
@@ -272,6 +273,27 @@ class TermDict:
         raises ``ValueError``, and a str, or anything in it that is no
         `TermPredicate`, ``TypeError``."""
         ...
+    def values_of_codes(self, column: str, codes: _U64s) -> "CodeValues":
+        """The values `column` holds for `codes`, a row a code in the list's
+        order, with no term decoded. `codes` may come in any order and
+        repeat, and is taken as `filter_codes` takes it; a code outside the
+        dictionary raises ``ValueError``, as an unknown column name does
+        (`CodeValues` lists the columns).
+
+        A row is null where the code has no value in the column: a code in a
+        section's `TypeSection.tail`, one in a section of another column or
+        of none, and every code for a column no term fills. The call
+        releases the GIL; on a file-backed dictionary it reads only the
+        parts of the column that hold the codes' values."""
+        ...
+    def values_of_range(self, column: str, codes: _CodeRange) -> "CodeValues":
+        """The values `column` holds for the code range `codes`
+        (``range(lo, hi)`` or ``(lo, hi)``, as `TypeSection.codes` and
+        `TypeSection.valued` give it), a row for every code, ascending, as
+        `values_of_codes` answers a list. A range that is reversed or leaves
+        the dictionary raises ``ValueError``, as does anything that is no
+        code range; an empty range has no row."""
+        ...
     def prefix_range(self, prefix: str) -> Tuple[int, int]:
         """The half-open code range ``(lo, hi)`` of the terms whose
         N-Triples spelling starts with `prefix`: a term kind (``"``,
@@ -437,6 +459,72 @@ class TypeSection:
         of more than 15 significant digits, which no double holds exactly."""
         ...
     def __repr__(self) -> str: ...
+
+class CodeValues:
+    """The values one value column holds for a list or a range of codes
+    (`TermDict.values_of_codes`, `TermDict.values_of_range`), a row a code.
+    Supports the buffer protocol: ``memoryview(v).cast(v.format)`` is a
+    zero-copy, read-only view of the raw values, one item a row and two for a
+    decimal. A null row's raw value is 0 (``False`` in ``boolean``);
+    `validity` tells it from a value. It holds its own memory, so it outlives
+    the store.
+
+    The columns, with the unit of their values:
+
+    - ``boolean``: a truth value (format ``?``);
+    - ``int``: an integer (``q``);
+    - ``decimal``: a whole number of 10**-`scale`, as a signed 128-bit
+      integer in two 64-bit words a row, in the host's byte order: the low
+      word first on a little-endian host (``q``);
+    - ``float``: a single-precision number (``f``);
+    - ``double``: a double-precision number (``d``);
+    - ``number``: the number another datatype's text spells, as a double
+      (``d``);
+    - ``datetime``: microseconds from 1970, in UTC for a dateTime with a
+      timezone, in local time for one without (``q``);
+    - ``date``: days from 1970, the day as written (``i``);
+    - ``tz_offset``: the timezone of a date or a dateTime, in minutes east of
+      UTC (``h``).
+
+    A date with a timezone starts at ``date * 1440 - tz_offset`` minutes from
+    1970."""
+
+    @property
+    def column(self) -> str:
+        """The name of the column the values are read from."""
+        ...
+    @property
+    def format(self) -> str:
+        """The `struct` format of the buffer's items, for
+        ``memoryview(v).cast(v.format)``."""
+        ...
+    @property
+    def validity(self) -> bytes:
+        """One byte a row, 1 where the row holds a value and 0 where it is
+        null."""
+        ...
+    @property
+    def precision(self) -> Optional[int]:
+        """The most digits an unscaled value of the ``decimal`` column has;
+        ``None`` for another column."""
+        ...
+    @property
+    def scale(self) -> Optional[int]:
+        """The digits of a decimal's fraction: a value is its unscaled
+        integer times 10**-`scale`. ``None`` for another column."""
+        ...
+    def to_list(self) -> List[Union[None, bool, int, float, Decimal]]:
+        """The rows as Python objects, ``None`` at a null row: a ``bool`` for
+        ``boolean``, a ``float`` for ``float``, ``double`` and ``number``, an
+        exact ``decimal.Decimal`` for ``decimal``, and an ``int``, in the
+        column's unit, for the others."""
+        ...
+    def __len__(self) -> int:
+        """The number of rows."""
+        ...
+    def __repr__(self) -> str: ...
+    # Implemented natively, as `U64Column.__buffer__` is.
+    def __buffer__(self, flags: int, /) -> memoryview: ...
 
 class U64Column:
     """Read-only u64 column of term codes, row indices or counts; supports

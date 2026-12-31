@@ -16,6 +16,7 @@ mod serialize;
 mod statistics;
 mod store;
 mod u64s;
+mod values;
 
 use std::future::Future;
 use std::pin::pin;
@@ -164,6 +165,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<dict::TermPredicate>()?;
     m.add_class::<sections::TypeSections>()?;
     m.add_class::<sections::TypeSection>()?;
+    m.add_class::<values::CodeValues>()?;
     m.add_class::<kernels::U64Column>()?;
     m.add_class::<kernels::CodeGroups>()?;
     m.add_class::<statistics::ViewStatistics>()?;

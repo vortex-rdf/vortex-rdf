@@ -191,8 +191,9 @@ of which type off the type section map (`DictReader::sections`,
 without reading a term, and must not take the order of two codes for the byte
 order of their spellings.
 
-**In the bindings.** The section map, its lookups, a predicate's code ranges
-and a keep of several go by these names. Term classes and value columns cross
+**In the bindings.** The section map, its lookups, a predicate's code ranges,
+a value column's values by code and a keep of several ranges go by these
+names. Term classes and value columns cross
 by core's names (`TermClass::name`, `ValueColumn::name`), and every lookup
 answers sections, each of which has its `index`.
 
@@ -204,6 +205,8 @@ answers sections, each of which has its `index`.
 | `TypeSectionMap::sections_of_class` | `TypeSections.sections_of_class(term_class)` |
 | `TypeSectionMap::lang_range` | `TypeSections.lang_range(range)` |
 | `DictReader::filter_ranges` | `TermDict.filter_ranges(kind, arg, …)`, `TermDict.filter_ranges_all(predicates)` |
+| `DictReader::values_of_codes` | `TermDict.values_of_codes(column, codes)` → `CodeValues` (a buffer, `validity`, `to_list()`) |
+| `DictReader::values_of_range` | `TermDict.values_of_range(column, codes)` → `CodeValues` |
 | `Keep::ranges` | a list of ranges in `keep` |
 
 ## 2. Which runtime a read needs

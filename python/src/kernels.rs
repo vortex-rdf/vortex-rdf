@@ -179,23 +179,43 @@ impl U64Column {
         view: *mut ffi::Py_buffer,
         flags: c_int,
     ) -> PyResult<()> {
-        let data = slf.get().codes.as_slice();
-        let ret = unsafe {
-            ffi::PyBuffer_FillInfo(
-                view,
-                slf.as_ptr(),
-                data.as_ptr() as *mut c_void,
-                std::mem::size_of_val(data) as ffi::Py_ssize_t,
-                1, // read-only
-                flags,
-            )
-        };
-        if ret != 0 {
-            return Err(PyErr::take(slf.py())
-                .unwrap_or_else(|| PySystemError::new_err("PyBuffer_FillInfo failed")));
-        }
-        Ok(())
+        // SAFETY: `view` is the interpreter's, and `slf` is frozen and owns
+        // the codes, which it neither moves nor frees before it is dropped.
+        unsafe { fill_view(slf.as_any(), slf.get().codes.as_slice(), view, flags) }
     }
+}
+
+/// Fills `view` with the read-only bytes of `data`, which `owner` holds: the
+/// view keeps a reference to `owner`, and with it the memory, until it is
+/// released.
+///
+/// # Safety
+///
+/// `view` and `flags` are those `__getbuffer__` was called with, `data` stays
+/// where it is, unchanged, for as long as `owner` lives, and `T` has no
+/// padding bytes.
+pub(crate) unsafe fn fill_view<T>(
+    owner: &Bound<'_, PyAny>,
+    data: &[T],
+    view: *mut ffi::Py_buffer,
+    flags: c_int,
+) -> PyResult<()> {
+    // SAFETY: the caller's.
+    let ret = unsafe {
+        ffi::PyBuffer_FillInfo(
+            view,
+            owner.as_ptr(),
+            data.as_ptr() as *mut c_void,
+            std::mem::size_of_val(data) as ffi::Py_ssize_t,
+            1, // read-only
+            flags,
+        )
+    };
+    if ret != 0 {
+        return Err(PyErr::take(owner.py())
+            .unwrap_or_else(|| PySystemError::new_err("PyBuffer_FillInfo failed")));
+    }
+    Ok(())
 }
 
 /// `JoinTooLarge` for a join of `pairs` pairs refused by its `max_pairs`

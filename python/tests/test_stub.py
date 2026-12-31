@@ -83,6 +83,7 @@ def _runtime_methods(cls):
         "TermPredicate",
         "TypeSections",
         "TypeSection",
+        "CodeValues",
         "U64Column",
         "CodeGroups",
         "ProbeAnswers",
