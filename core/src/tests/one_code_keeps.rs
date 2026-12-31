@@ -6,11 +6,14 @@
 //! stays a keep on a store a copy reads, whose bound predicate reads
 //! `(o, s)` order, and so does every keep over a base not sorted by subject
 //! that a copy reads. A probe of a view no located run may read, and the
-//! reads that build a probe's view, bind nothing.
+//! reads that build a probe's view, bind nothing. With `VORTEX_RDF_LOCATE=0`
+//! no probe binds a keep, and each reads the same rows by its keeps' own
+//! reads.
 
 use super::*;
 use crate::observe::Recorder;
 use crate::store::indexes::IndexType;
+use crate::store::query::located::locate_enabled;
 use crate::store::test_hooks::{ForcedGapRows, ForcedKeepsBound};
 use crate::{Keep, Probe, QuadColumn, Slot, ViewStatistics};
 use vortex_buffer::Buffer;
@@ -158,9 +161,9 @@ async fn view_reads(store: &VortexRdfStore, probe: &Probe) -> (Vec<[TermCode; 4]
 }
 
 /// Asserts that `kept` reads on `store` as `binding` does, by the same
-/// events, to the same rows, and as it reads with every keep a keep, and
-/// that its view's reads bind nothing; whether the keeps' own reads take
-/// other events.
+/// events where locating is on, to the same rows, and as it reads with every
+/// keep a keep, and that its view's reads bind nothing; whether the keeps'
+/// own reads take other events.
 async fn assert_reads_as(
     store: &VortexRdfStore,
     kept: &Probe,
@@ -181,7 +184,9 @@ async fn assert_reads_as(
     let unbound_events = rec.take();
     assert_eq!(kept_reads, binding_reads, "{what}: the reads");
     assert!(!kept_reads.rows.is_empty(), "{what}: rows");
-    assert_eq!(kept_events, binding_events, "{what}: the events");
+    if locate_enabled() {
+        assert_eq!(kept_events, binding_events, "{what}: the events");
+    }
     assert_eq!(unbound, kept_reads, "{what}: the reads, every keep a keep");
     let view = view_reads(store, kept).await;
     let view_events = rec.take();
@@ -221,7 +226,8 @@ const BINDS_WITHOUT_COPY: &[(&[QuadColumn], u8)] = &[(&[QuadColumn::P], 0), (&[Q
 
 /// Asserts each of `shapes` on `store`: a probe with keeps of one code reads
 /// as the probe binding them, by the same events, to the same rows
-/// ([`assert_reads_as`]), where its keeps' own reads take other events.
+/// ([`assert_reads_as`]), where its keeps' own reads take other events. With
+/// locating off, it takes those own reads, to the same rows.
 async fn assert_binds(store: &VortexRdfStore, what: &str, shapes: &[(&[QuadColumn], u8)]) {
     let mut apart = 0;
     for (n, row) in sample_rows(store).await.into_iter().enumerate() {
@@ -232,8 +238,9 @@ async fn assert_binds(store: &VortexRdfStore, what: &str, shapes: &[(&[QuadColum
             apart += usize::from(assert_reads_as(store, &kept, &binding, &what).await);
         }
     }
-    assert!(
+    assert_eq!(
         apart > 0,
+        locate_enabled(),
         "{what}: the keeps read as their binding, unbound too"
     );
 }
@@ -460,7 +467,11 @@ async fn a_one_code_keep_beside_a_term_reads_as_the_probe_binding_its_code() {
                     apart += usize::from(assert_reads_as(store, &kept, &binding, &what).await);
                 }
             }
-            assert!(apart > 0, "{indexes:?} {residency}: unbound, as bound");
+            assert_eq!(
+                apart > 0,
+                locate_enabled(),
+                "{indexes:?} {residency}: unbound, as bound"
+            );
         }
     }
 }
@@ -532,10 +543,12 @@ async fn one_code_keeps_on_views_read_as_their_keeps_do() {
             for (name, view) in derived_views(store).await {
                 let what = format!("{indexes:?} {residency}, view {name}");
                 let apart = assert_reads_unbound_alike(&view, &what).await;
-                // Only a view of every row binds: on file, a graph's, and a
-                // predicate's no index serves, each left to a filter. Any
-                // other view here selects some rows or waits on them.
-                let binds = *residency == "on file"
+                // Only a view of every row binds, and only with locating on:
+                // on file, a graph's, and a predicate's no index serves, each
+                // left to a filter. Any other view here selects some rows or
+                // waits on them.
+                let binds = locate_enabled()
+                    && *residency == "on file"
                     && (name == "g1" || (name == "big" && indexes.is_empty()));
                 assert_eq!(apart > 0, binds, "{what}: {apart} probes bound");
             }
