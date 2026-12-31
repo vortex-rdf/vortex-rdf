@@ -11,7 +11,7 @@
 
 use std::ops::Range;
 
-use js_sys::{Array, ArrayBuffer, Float64Array, Object, Reflect};
+use js_sys::{Array, ArrayBuffer, DataView, Float64Array, Object, Reflect};
 use vortex_rdf_core::{Keep, Probe, QuadColumn, TermCode};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -211,13 +211,9 @@ fn keep_ranges(spec: &JsValue) -> Result<Option<Vec<Range<TermCode>>>, JsValue> 
     }
     let range = |item: JsValue| {
         code_range(&item, "a keep")?.ok_or_else(|| {
-            let got = if Array::is_array(&item) {
-                "an array".to_owned()
-            } else {
-                type_of(&item)
-            };
             js_type_err(format!(
-                "a keep of several code ranges holds ranges only, each {{ start, end }}, got {got}"
+                "a keep of several code ranges holds ranges only, each {{ start, end }}, got {}",
+                shape_of(&item)
             ))
         })
     };
@@ -361,6 +357,31 @@ fn signal<const N: usize>(options: &mut Fields<N>) -> Result<Signal, JsValue> {
 /// The `typeof` of `value`, for an error message.
 pub(crate) fn type_of(value: &JsValue) -> String {
     value.js_typeof().as_string().unwrap_or_default()
+}
+
+/// What `value` is, for an error message: its `typeof`, or `null`, an array
+/// or the kind of `ArrayBuffer` view where that would say `object`.
+pub(crate) fn shape_of(value: &JsValue) -> String {
+    if value.is_null() {
+        "null".to_owned()
+    } else if Array::is_array(value) {
+        "an array".to_owned()
+    } else if value.is_instance_of::<DataView>() {
+        "a DataView".to_owned()
+    } else if ArrayBuffer::is_view(value) {
+        "a typed array".to_owned()
+    } else {
+        type_of(value)
+    }
+}
+
+/// The string `value` holds, uncoerced: a `TypeError` for a value that is
+/// none, naming it by `what`, a singular noun phrase with its article ("a
+/// value column").
+pub(crate) fn string_arg(value: &JsValue, what: &str) -> Result<String, JsValue> {
+    value
+        .as_string()
+        .ok_or_else(|| js_type_err(format!("{what} is a string, got {}", shape_of(value))))
 }
 
 /// The values of an object's own enumerable keys, read in one pass: options,

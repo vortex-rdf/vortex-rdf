@@ -264,6 +264,23 @@ describe('matchCodes / termDict gates', () => {
         }
     });
 
+    test('a keep of several ranges names an item that is no range', async () => {
+        const store = await nquadsStore({ layout: 'dictionary' });
+        const bad: [unknown, string][] = [
+            [3, 'number'],
+            [null, 'null'],
+            [[1, 2], 'an array'],
+            [new Float64Array(2), 'a typed array'],
+            [new DataView(new ArrayBuffer(8)), 'a DataView'],
+        ];
+        for (const [item, shape] of bad) {
+            const options = { keep: { p: [{ start: 1, end: 2 }, item] } } as ReadOptions;
+            const message = `a keep of several code ranges holds ranges only, each { start, end }, got ${shape}`;
+            expect(() => store.countQuads(null, null, null, null, options), shape).toThrow(TypeError);
+            expect(() => store.countQuads(null, null, null, null, options), shape).toThrow(new TypeError(message));
+        }
+    });
+
     test('matchCodeChunks yields the columns asked for, narrowed as matchCodes narrows', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
         const o1c = store.termDict()!.encode('<http://example.org/o1>');

@@ -10,12 +10,13 @@ use wasm_bindgen::JsValue;
 use crate::codes::range_object;
 use crate::error::js_type_err;
 use crate::predicates::split_object;
-use crate::probes::one_of;
+use crate::probes::{one_of, string_arg};
 
-/// The class `name` spells; a `TypeError` listing core's names for any other
-/// text.
-pub(crate) fn parse_class(name: &str) -> Result<TermClass, JsValue> {
-    TermClass::from_name(name).ok_or_else(|| {
+/// The class `name` spells; a `TypeError` for a value that is no string, and
+/// one listing core's names for any other text.
+pub(crate) fn parse_class(name: &JsValue) -> Result<TermClass, JsValue> {
+    let name = string_arg(name, "a term class")?;
+    TermClass::from_name(&name).ok_or_else(|| {
         js_type_err(format!(
             "unknown term class {name:?}: expected {}",
             one_of(&TermClass::ALL.map(TermClass::name))

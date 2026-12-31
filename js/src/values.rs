@@ -6,14 +6,13 @@
 use std::ops::Range;
 
 use js_sys::{
-    Array, ArrayBuffer, BigInt64Array, Float32Array, Float64Array, Int16Array, Int32Array, Object,
-    Reflect, Uint8Array,
+    BigInt64Array, Float32Array, Float64Array, Int16Array, Int32Array, Object, Reflect, Uint8Array,
 };
 use vortex_rdf_core::{CodeValues, TermCode, ValueBuffer, ValueColumn, VortexRdfError};
 use wasm_bindgen::JsValue;
 
 use crate::error::{core_err, js_type_err};
-use crate::probes::{code_list, code_range, one_of, type_of};
+use crate::probes::{code_list, code_range, one_of, shape_of, string_arg};
 
 /// How the messages of [`code_list`] and [`code_range`] name what a value
 /// read is given.
@@ -22,12 +21,7 @@ const READ: &str = "a value read's";
 /// The column `name` spells; a `TypeError` for a value that is no string,
 /// and one listing core's names for any other text.
 pub(crate) fn parse_column(name: &JsValue) -> Result<ValueColumn, JsValue> {
-    let Some(name) = name.as_string() else {
-        return Err(js_type_err(format!(
-            "a value column is a string, got {}",
-            type_of(name)
-        )));
-    };
+    let name = string_arg(name, "a value column")?;
     ValueColumn::from_name(&name).ok_or_else(|| {
         js_type_err(format!(
             "unknown value column {name:?}: expected {}",
@@ -56,20 +50,6 @@ pub(crate) fn parse_range(codes: &JsValue) -> Result<Range<TermCode>, JsValue> {
             shape_of(codes)
         ))
     })
-}
-
-/// What `value` is, for an error message: its `typeof`, or `null` or the kind
-/// of array where that would say `object`.
-fn shape_of(value: &JsValue) -> String {
-    if value.is_null() {
-        "null".to_owned()
-    } else if Array::is_array(value) {
-        "an array".to_owned()
-    } else if ArrayBuffer::is_view(value) {
-        "a typed array".to_owned()
-    } else {
-        type_of(value)
-    }
 }
 
 /// What a read of `column` answered as a `CodeValues` object: the values in

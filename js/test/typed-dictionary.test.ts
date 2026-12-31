@@ -1,9 +1,10 @@
 // The dictionary's order and values read through TermDict: its type sections,
 // a predicate's verdicts as code ranges, those ranges as a keep, and a value
-// column's values by code. Every literal is worked out by hand from the typed terms' file and
-// docs/file-format.md section 5.1; core's `dictionary_handle` tests hold the
-// Rust handle to the same ones. A store in JS is always resident, so each
-// test reads one built from text and one read back from its bytes.
+// column's values by code. Every literal is worked out by hand from the typed
+// terms' file and docs/file-format.md section 5.1; core's `dictionary_handle`
+// tests hold the Rust handle to the same ones. A store in JS is always
+// resident, so each test reads one built from text and one read back from its
+// bytes.
 import { beforeAll, describe, test, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
@@ -219,6 +220,22 @@ describe.each(['built from text', 'read back from bytes'])('the typed dictionary
         expect(dict.langRange('en').passed).toEqual(SECTIONS.slice(2, 4));
     });
 
+    test('a section lookup refuses an argument that is no string', () => {
+        const typeErrors: [() => unknown, string][] = [
+            [() => dict.findSection(5 as any, ''), 'a term class is a string, got number'],
+            [() => dict.findSection('iri', null as any), "a section's label is a string, got null"],
+            [() => dict.findSection('iri', {} as any), "a section's label is a string, got object"],
+            [() => dict.sectionsOfClass(null as any), 'a term class is a string, got null'],
+            [() => dict.sectionsOfClass(undefined as any), 'a term class is a string, got undefined'],
+            [() => dict.langRange(5 as any), 'a language range is a string, got number'],
+            [() => dict.langRange([] as any), 'a language range is a string, got an array'],
+        ];
+        for (const [lookup, message] of typeErrors) {
+            expect(lookup, message).toThrow(TypeError);
+            expect(lookup, message).toThrow(new TypeError(message));
+        }
+    });
+
     test("filterRanges answers the dictionary's ranges", () => {
         for (const [predicate, ranges] of RANGES) {
             expect(dict.filterRanges(predicate), JSON.stringify(predicate)).toEqual(ranges);
@@ -354,8 +371,10 @@ describe.each(['built from text', 'read back from bytes'])('the typed dictionary
             [() => dict.valuesOfRange('ints' as any, range(14, 20)), `unknown value column "ints": expected ${columns}`],
             [() => dict.valuesOfCodes(5 as any, [18]), 'a value column is a string, got number'],
             [() => dict.valuesOfRange(undefined as any, range(14, 20)), 'a value column is a string, got undefined'],
+            [() => dict.valuesOfCodes(null as any, [18]), 'a value column is a string, got null'],
             [() => dict.valuesOfCodes('int', ['1'] as any), "a value read's code is a number, got string"],
             [() => dict.valuesOfCodes('int', Uint32Array.of(18) as any), `${listExpected}, got a typed array`],
+            [() => dict.valuesOfCodes('int', new DataView(new ArrayBuffer(8)) as any), `${listExpected}, got a DataView`],
             [() => dict.valuesOfCodes('int', '18' as any), `${listExpected}, got string`],
             [() => dict.valuesOfCodes('int', null as any), `${listExpected}, got null`],
             [() => dict.valuesOfCodes('int', range(14, 20) as any), `${listExpected}, got object`],

@@ -26,7 +26,7 @@ use crate::error::{core_err, core_err_ctx, js_err, js_range_err, js_type_err};
 use crate::ingest::{js_array_to_dictionary_array, js_array_to_raw_quads, rdfjs_stream_to_quads};
 use crate::options::{BuildConfig, parse_build_options};
 use crate::predicates::{filter_ranges_object, parse_predicate};
-use crate::probes::{batch_signal, chunk_probe, parse_probes, read_probe, type_of};
+use crate::probes::{batch_signal, chunk_probe, parse_probes, read_probe, string_arg, type_of};
 use crate::resolve_now;
 use crate::sections::{lang_sections, parse_class, section_array, section_object};
 use crate::terms::{pattern_probe, quad_arg};
@@ -160,28 +160,35 @@ impl TermDict {
         }
     }
 
+    /// Takes the class and the label as `JsValue`s, uncoerced, as
+    /// [`decode`](Self::decode) takes its code.
     #[wasm_bindgen(js_name = findSection)]
-    pub fn find_section(&self, term_class: &str, label: &str) -> Result<JsValue, JsValue> {
+    pub fn find_section(&self, term_class: JsValue, label: JsValue) -> Result<JsValue, JsValue> {
+        let class = parse_class(&term_class)?;
+        let label = string_arg(&label, "a section's label")?;
         let sections = self.snapshot.sections();
-        match sections.find(parse_class(term_class)?, label) {
+        match sections.find(class, &label) {
             Some(index) => section_object(sections.section(index)),
             None => Ok(JsValue::UNDEFINED),
         }
     }
 
+    /// Takes the class uncoerced, as [`find_section`](Self::find_section)
+    /// does.
     #[wasm_bindgen(js_name = sectionsOfClass)]
-    pub fn sections_of_class(&self, term_class: &str) -> Result<Array, JsValue> {
+    pub fn sections_of_class(&self, term_class: JsValue) -> Result<Array, JsValue> {
+        let class = parse_class(&term_class)?;
         let sections = self.snapshot.sections();
-        section_array(
-            sections,
-            sections.sections_of_class(parse_class(term_class)?),
-        )
+        section_array(sections, sections.sections_of_class(class))
     }
 
+    /// Takes the range uncoerced, as [`find_section`](Self::find_section)
+    /// takes its label.
     #[wasm_bindgen(js_name = langRange)]
-    pub fn lang_range(&self, range: &str) -> Result<JsValue, JsValue> {
+    pub fn lang_range(&self, range: JsValue) -> Result<JsValue, JsValue> {
+        let range = string_arg(&range, "a language range")?;
         let sections = self.snapshot.sections();
-        lang_sections(sections, sections.lang_range(range))
+        lang_sections(sections, sections.lang_range(&range))
     }
 
     #[wasm_bindgen(js_name = filterRanges)]
