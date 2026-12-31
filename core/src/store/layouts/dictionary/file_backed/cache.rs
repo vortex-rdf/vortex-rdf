@@ -11,12 +11,13 @@ use rustc_hash::FxHashMap;
 
 use super::super::storage::TermChunk;
 
-/// The charge one open file's window cache may hold: its windows' bytes
-/// ([`TermChunk::heap_bytes`]) plus [`WINDOW_ENTRY_OVERHEAD`] each, the least
-/// recently used evicted first. A 65,536-term FSST window is charged about
-/// 280 KiB (4 bytes of code offsets per term, the room of its search samples
-/// and the overhead), so 14 fit. Over a mapped file (every `from_file` store) a window's code bytes are
-/// slices of the map, so the charge bounds the heap the cache holds.
+/// The charge one open file's window cache may hold: the heap its windows
+/// take ([`TermChunk::heap_bytes`]) plus [`WINDOW_ENTRY_OVERHEAD`] each, the
+/// least recently used evicted first. Over a mapped file (every `from_file`
+/// store) a window's code bytes and code offsets are slices of the map, so a
+/// 65,536-term FSST window is charged about 23 KiB (the room of its search
+/// samples and the overhead), and 179 fit: every window of a dictionary of up
+/// to 11.7 million terms.
 pub(super) const WINDOW_CACHE_BYTES: usize = 4 << 20;
 
 /// What each cached window is charged beyond its chunk's bytes: its symbol
@@ -136,16 +137,18 @@ impl WindowCache {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::storage::DICT_CHUNK_ROWS;
     use super::super::super::window_search::SearchSamples;
     use super::super::FileBackedDict;
-    use super::super::fixtures::{windowed_handle, windowed_native};
+    use super::super::fixtures::{native_over, windowed_handle, windowed_native};
     use super::*;
     use crate::store::schema::TermCode;
     use vortex_array::arrays::VarBinViewArray;
 
-    /// What one 100-term FSST window costs the cache: its code offsets, one
-    /// `u32` per term plus one, and the per-entry overhead.
-    const WINDOW_BYTES: usize = 101 * size_of::<u32>() + WINDOW_ENTRY_OVERHEAD;
+    /// What one 100-term FSST window costs the cache: the per-entry overhead
+    /// alone. Its code offsets view the file's, and it is too short for
+    /// search samples.
+    const WINDOW_BYTES: usize = WINDOW_ENTRY_OVERHEAD;
 
     /// Probe an interior term of window `w` of a handle over 100-term
     /// windows.
@@ -267,9 +270,9 @@ mod tests {
         assert_eq!(cache.bytes, first.heap_bytes() + WINDOW_ENTRY_OVERHEAD);
     }
 
-    /// A cached window costs its chunk's bytes (an FSST window its code
-    /// offsets, a canonical chunk its array) and the per-entry overhead; the
-    /// cache totals them.
+    /// A cached window costs its chunk's bytes (a canonical chunk its array,
+    /// an FSST window of a file this crate wrote none but its samples') and
+    /// the per-entry overhead; the cache totals them.
     #[tokio::test]
     async fn cached_windows_are_charged_their_bytes_and_an_overhead() {
         let (fbd, terms) = windowed_handle(600, 100).await;
@@ -293,7 +296,7 @@ mod tests {
         let (fbd, terms) = windowed_handle(4096, 2048).await;
         let reserve = SearchSamples::reserve(2048);
         assert!(reserve > 0);
-        let window = 2049 * size_of::<u32>() + WINDOW_ENTRY_OVERHEAD + reserve;
+        let window = WINDOW_ENTRY_OVERHEAD + reserve;
         assert_eq!(fbd.encode_exact(&terms[37]).await.unwrap(), Some(37));
         assert_eq!(fbd.debug_cached_bytes(), window);
         let got = fbd.decode_many(&[2048 + 37]).await.unwrap();
@@ -301,12 +304,26 @@ mod tests {
         assert_eq!(fbd.debug_cached_bytes(), 2 * window);
     }
 
-    /// Windows whose offsets cost far less than the per-entry overhead are
-    /// bounded by the overhead: a budget admits `budget / overhead` of them,
-    /// not one per few bytes.
+    /// The default budget holds 179 full windows, those of a dictionary of
+    /// 11.7 million terms: a window is charged the room of its samples and
+    /// the overhead, not what it views in the file.
+    #[tokio::test]
+    async fn the_default_budget_holds_179_full_windows() {
+        let terms: Vec<String> = (0..DICT_CHUNK_ROWS)
+            .map(|i| format!("<http://example.org/term/{i:05}>"))
+            .collect();
+        let (native, _) = native_over(&terms, DICT_CHUNK_ROWS).await;
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        assert_eq!(fbd.encode_exact(&terms[4321]).await.unwrap(), Some(4321));
+        assert_eq!(fbd.debug_cached_windows(), [0]);
+        assert_eq!(WINDOW_CACHE_BYTES / fbd.debug_cached_bytes(), 179);
+    }
+
+    /// Windows that take next to no heap are bounded by the per-entry
+    /// overhead: a budget admits `budget / overhead` of them.
     #[tokio::test]
     async fn tiny_windows_are_bounded_by_the_entry_overhead() {
-        // 60 windows of four terms: 20 bytes of offsets each.
+        // 60 windows of four terms.
         let (native, _, terms) = windowed_native(240, 4).await;
         let budget = 3 * WINDOW_ENTRY_OVERHEAD;
         let fbd = FileBackedDict::open_with_budget(&native, budget)
@@ -314,9 +331,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(fbd.debug_window_count(), 60);
-        // The offsets of all sixty fit in the budget many times over, so
-        // only the overhead can bound the cache.
-        assert!(60 * 5 * size_of::<u32>() < budget / 2);
         for w in 0..60 {
             let i = w * 4 + 1;
             assert_eq!(
