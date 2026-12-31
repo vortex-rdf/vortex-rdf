@@ -6,7 +6,9 @@ columns by code. Every literal is worked out by hand from the typed terms
 
 import decimal
 import gc
+import io
 import sys
+import threading
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 
@@ -236,6 +238,7 @@ def test_a_keep_takes_ranges_in_any_order(typed_store):
         ([range(13, 16), (8, 10)], 5),
         ([(8, 9), (8, 10), (13, 16), (20, 20)], 5),
         ([(13, 16), (8, 10)], 5),
+        ([(10, 8), (13, 16)], 3),
         ([], 0),
         ([(5, 5)], 0),
         ((8, 10), 2),
@@ -270,6 +273,9 @@ def test_values_of_a_range_are_the_columns(typed_store, column, codes, fmt, item
         assert repr(v) == f'CodeValues(column="{column}", len={len(items)})'
         with memoryview(v) as view:
             assert view.readonly
+        with pytest.raises(TypeError, match="read-write bytes-like object"):
+            io.BytesIO(bytes(64)).readinto(v)
+        assert raw(v) == items
 
 
 def test_values_of_codes_follow_the_list(typed_store):
@@ -379,8 +385,10 @@ def test_values_outlive_their_store(typed_file):
 
 def test_threads_share_a_dictionary(typed_store):
     d = typed_store.term_dict()
+    start = threading.Barrier(8)
 
     def rounds(_):
+        start.wait()
         return [
             (d.values_of_range("int", (14, 20)).to_list(), d.filter_ranges("num_lt", "10"))
             for _ in range(50)

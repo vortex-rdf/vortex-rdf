@@ -1420,7 +1420,7 @@ async fn test_the_typed_terms_fixture_answers_as_written() {
     let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, vec![]).await;
     for (tag, store) in &stores {
         let reader = store.dict_reader().unwrap();
-        assert_eq!(reader.is_file_backed(), *tag == "on file");
+        assert_eq!(reader.is_file_backed(), *tag == "on file", "{tag}");
         assert_eq!(reader.len(), 54, "{tag}");
         assert_typed_sections(reader.sections(), tag);
         assert_typed_ranges(store, &reader, tag).await;
