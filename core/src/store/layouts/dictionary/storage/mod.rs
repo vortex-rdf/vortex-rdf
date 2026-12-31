@@ -336,6 +336,13 @@ const FSST_SYMBOL_LEN: usize = 8;
 /// byte-at-a-time loop.
 const FSST_DECODE_HEADROOM: usize = 8 * FSST_SYMBOL_LEN;
 
+/// The code FSST puts before a byte no symbol of the table holds.
+const FSST_ESCAPE: u8 = 255;
+
+/// How many codes a long term's start is ([`FsstTerms::decode_start_into`]):
+/// some 40 bytes of a usual text, which tell most texts apart.
+const START_CODES: usize = 16;
+
 /// The room a decode first allocates a scratch with: a term of up to 120 FSST
 /// codes, so the probes of a search over usual terms never grow it.
 const SCRATCH_SEED_BYTES: usize = 1024;
@@ -450,12 +457,39 @@ impl FsstTerms {
             .then(|| self.samples.get_or_init(|| SearchSamples::new(self.len())))
     }
 
-    /// Term `i` decoded into `scratch`, whose bytes it returns
-    /// ([`fsst_decode_into`]).
+    /// Term `i`'s codes.
+    #[inline]
+    fn codes(&self, i: usize) -> &[u8] {
+        let (start, end) = (self.offsets[i] as usize, self.offsets[i + 1] as usize);
+        &self.array.codes_bytes()[start..end]
+    }
+
+    /// Term `i` decoded into `scratch`, whose bytes it returns.
     fn decode_into<'a>(&self, i: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
         observe!(TermDecompressed);
-        let (start, end) = (self.offsets[i] as usize, self.offsets[i + 1] as usize);
-        let codes = &self.array.codes_bytes()[start..end];
+        self.decode_codes(self.codes(i), scratch)
+    }
+
+    /// The bytes term `i` starts with, those its first [`START_CODES`] codes
+    /// decode to, decoded into `scratch`; `None` for a term of fewer than
+    /// twice as many codes, which is as well decoded whole.
+    fn decode_start_into<'a>(&self, i: usize, scratch: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+        let codes = self.codes(i);
+        if codes.len() < 2 * START_CODES {
+            return None;
+        }
+        observe!(TermStartDecompressed);
+        // An escape is not cut from the byte after it, which is never one
+        // itself: no byte of UTF-8 is 255.
+        let escaped = codes[START_CODES - 1] == FSST_ESCAPE;
+        let end = START_CODES - usize::from(escaped);
+        Some(self.decode_codes(&codes[..end], scratch))
+    }
+
+    /// `codes`, some of one term's, decoded into `scratch`, whose bytes it
+    /// returns ([`fsst_decode_into`]).
+    #[inline]
+    fn decode_codes<'a>(&self, codes: &[u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
         observe!(
             when scratch.capacity() < decoded_room(codes.len()),
             ScratchGrown {
@@ -520,6 +554,17 @@ impl<'a> ChunkCursor<'a> {
         match self {
             ChunkCursor::Canonical { terms, .. } => terms.bytes_at(local),
             ChunkCursor::Fsst { terms, scratch } => terms.decode_into(local, scratch),
+        }
+    }
+
+    /// The bytes term `local` starts with, borrowed likewise, where they
+    /// take less to read than the term: `None` for one of few codes
+    /// ([`FsstTerms::decode_start_into`]) and for a plaintext one.
+    #[inline]
+    pub(super) fn start_at(&mut self, local: usize) -> Option<&[u8]> {
+        match self {
+            ChunkCursor::Canonical { .. } => None,
+            ChunkCursor::Fsst { terms, scratch } => terms.decode_start_into(local, scratch),
         }
     }
 

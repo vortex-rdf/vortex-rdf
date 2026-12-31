@@ -11,11 +11,10 @@ mod search;
 
 pub(super) use self::candidates::{check_candidates, outside_dictionary, split_verdicts};
 pub(super) use self::search::{
-    Batch, Needle, PrefixRange, TextPrefix, closed_iri_range, gallops, lower_bound_by,
+    Batch, Needle, NeedleOrder, PrefixRange, TextPrefix, closed_iri_range, gallops, lower_bound_by,
     lower_bound_from, search_by, tolerant_fallback, underscore_range,
 };
 
-use std::cmp::Ordering;
 use std::ops::Range;
 
 use vortex_buffer::Buffer;
@@ -31,7 +30,8 @@ use super::values::by_code::{CodeValuesBuilder, check_range, valued_positions, v
 use super::values::{CodeValues, ValueColumns, ValueStarts, ZonedDates};
 use super::verdicts::{FilterRanges, VerdictReads, decide, order_of, ranges};
 use super::window_search::{
-    Bounded, WindowBounds as _, find_many_inside, group_by_window, search_bounds, search_inside,
+    Bounded, Sought, WindowBounds as _, find_many_inside, group_by_window, search_bounds,
+    search_inside,
 };
 
 /// The frozen term dictionary, its terms in the dictionary's order: term →
@@ -322,7 +322,7 @@ impl TermDictionary {
         Some(trusted_str(self.terms.bytes_into(rank, &mut scratch)).to_owned())
     }
 
-    /// A search of `ranks`, a run of the terms that ascend against `cmp`
+    /// A search of `ranks`, a run of the terms that ascend against `needle`
     /// ([`window_search`](super::window_search)): the rank of the term the
     /// needle is (`Ok`), or of the first of the run not below it (`Err`).
     /// The chunks' bounds answer what they can; else one chunk's terms are
@@ -332,13 +332,13 @@ impl TermDictionary {
     fn search(
         &self,
         ranks: Range<usize>,
-        cmp: impl Fn(&[u8]) -> Ordering,
+        needle: impl Sought + Copy,
     ) -> std::result::Result<usize, usize> {
-        match search_bounds(&self.terms, ranks, &cmp) {
+        match search_bounds(&self.terms, ranks, needle) {
             Bounded::Answered(answer) => answer,
             Bounded::Inside { w, rows } => {
                 let (start, _) = self.terms.extent(w);
-                search_inside(&mut self.terms.chunk(w).cursor(), rows, &cmp)
+                search_inside(&mut self.terms.chunk(w).cursor(), rows, needle)
                     .map(|row| start + row)
                     .map_err(|row| start + row)
             }
@@ -386,8 +386,12 @@ impl TermDictionary {
     /// ([`ranks_of`](Self::ranks_of)): its code (`Ok`), or that of the
     /// first term above it in the order (`Err`).
     fn search_needle(&self, needle: &Needle<'_>) -> std::result::Result<TermCode, TermCode> {
-        let (ranks, order) = (self.ranks_of(needle), needle.order());
-        self.search(ranks, |term| order.cmp(term))
+        let ranks = self.ranks_of(needle);
+        let found = match needle.order() {
+            NeedleOrder::Text(text) => self.search(ranks, text),
+            NeedleOrder::Part(part) => self.search(ranks, part),
+        };
+        found
             .map(|rank| self.code_at(rank))
             .map_err(|rank| self.code_at(rank))
     }
@@ -414,8 +418,8 @@ impl TermDictionary {
     /// its prefix: two searches of the section.
     fn text_range(&self, texts: &TextPrefix<'_>) -> Range<TermCode> {
         let ranks = self.code_space.ranks_of(texts.codes.clone());
-        let (Ok(lo) | Err(lo)) = self.search(ranks.clone(), |term| texts.start(term));
-        let (Ok(hi) | Err(hi)) = self.search(lo..ranks.end, |term| texts.end(term));
+        let (Ok(lo) | Err(lo)) = self.search(ranks.clone(), |term: &[u8]| texts.start(term));
+        let (Ok(hi) | Err(hi)) = self.search(lo..ranks.end, |term: &[u8]| texts.end(term));
         self.code_at(lo)..self.code_at(hi)
     }
 

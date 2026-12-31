@@ -84,6 +84,9 @@ pub(crate) enum Event {
     ScratchGrown { fresh: bool },
     /// A term decompressed from an FSST chunk of a dictionary.
     TermDecompressed,
+    /// The bytes a long term starts with, and no more of it, decompressed
+    /// from an FSST chunk of a dictionary.
+    TermStartDecompressed,
     /// A file-backed decode found every window it reads cached, this many,
     /// and read them in place, with no read in flight.
     CachedWindowsRead(usize),

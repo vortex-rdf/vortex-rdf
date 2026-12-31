@@ -3,7 +3,9 @@
 use std::cmp::Ordering;
 
 use super::*;
-use crate::store::layouts::dictionary::order::testing::{generated_terms, in_order, mixed_terms};
+use crate::store::layouts::dictionary::order::testing::{
+    generated_terms, in_order, long_texts, mixed_terms,
+};
 use crate::store::layouts::dictionary::order::{TermKey, cmp_terms};
 use crate::store::test_hooks::CodeBase;
 
@@ -19,9 +21,16 @@ fn rank_of(terms: &[String], needle: &str) -> usize {
 }
 
 /// The dictionaries the lookups are checked over: terms of every class and
-/// of both parts of a section, in windows that cut their sections anywhere.
+/// of both parts of a section, in windows that cut their sections anywhere,
+/// and some among long texts, which a search reads by their starts.
 fn pools() -> Vec<Vec<String>> {
-    vec![in_order(mixed_terms()), in_order(generated_terms(1_500, 5))]
+    let mut long = generated_terms(500, 9);
+    long.extend(long_texts(1_500));
+    vec![
+        in_order(mixed_terms()),
+        in_order(generated_terms(1_500, 5)),
+        in_order(long),
+    ]
 }
 
 /// A term's code is its rank in the order, from the dictionary's first
