@@ -7,7 +7,8 @@
 use std::ops::Range;
 
 use jni::objects::{
-    JByteArray, JByteBuffer, JIntArray, JLongArray, JObject, JObjectArray, JString,
+    JByteArray, JByteBuffer, JIntArray, JLongArray, JObject, JObjectArray, JPrimitiveArray,
+    JString, TypeArray,
 };
 use jni::sys::{jbyteArray, jint, jlong, jsize};
 use jni::{Env, EnvUnowned};
@@ -52,14 +53,22 @@ pub(crate) fn java_payload<'local>(
     Ok(array)
 }
 
+/// A Java array of `values`.
+pub(crate) fn java_array<'local, T: TypeArray>(
+    env: &mut Env<'local>,
+    values: &[T],
+) -> Result<JPrimitiveArray<'local, T>, Failure> {
+    let array = JPrimitiveArray::new(env, values.len())?;
+    array.set_region(env, 0, values)?;
+    Ok(array)
+}
+
 /// A `long[]` of `values`.
 pub(crate) fn java_longs<'local>(
     env: &mut Env<'local>,
     values: &[i64],
 ) -> Result<JLongArray<'local>, Failure> {
-    let array = JLongArray::new(env, values.len())?;
-    array.set_region(env, 0, values)?;
-    Ok(array)
+    java_array(env, values)
 }
 
 /// `{long[] passed, long[] undecided}`, each range's start then its end.

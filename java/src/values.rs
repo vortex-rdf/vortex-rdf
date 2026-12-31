@@ -2,10 +2,11 @@
 //! read names. Columns cross by core's names, which `ValueColumn.java` spells.
 
 use jni::Env;
-use jni::objects::{JObject, JObjectArray, JPrimitiveArray, TypeArray};
+use jni::objects::{JObject, JObjectArray};
 use vortex_rdf_core::{CodeValues, ValueBuffer, ValueColumn, VortexRdfError};
 
 use crate::Failure;
+use crate::convert::java_array;
 
 /// The refusal of a column name `ValueColumn.java` never sends: a fault of the binding, not of the caller.
 const MALFORMED: &str = "an unknown value column";
@@ -58,16 +59,6 @@ pub(crate) fn java_values<'local>(
         answer.set_element(env, 2, &shape)?;
     }
     Ok(answer)
-}
-
-/// A Java array of `values`.
-fn java_array<'local, T: TypeArray>(
-    env: &mut Env<'local>,
-    values: &[T],
-) -> Result<JPrimitiveArray<'local, T>, Failure> {
-    let array = JPrimitiveArray::new(env, values.len())?;
-    array.set_region(env, 0, values)?;
-    Ok(array)
 }
 
 /// Each value's two 64-bit words, the low one first.
