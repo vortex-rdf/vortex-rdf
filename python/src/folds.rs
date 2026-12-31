@@ -185,9 +185,9 @@ pub fn fold_by_group(
 
 /// Sums `values` over row selections: selection `i` lists
 /// `rows[offsets[i]:offsets[i + 1]]`, and is those rows or, with `all_but`,
-/// every row but those, which then ascend. `values` and `validity` are those
-/// of [`fold_by_group`]. What core refuses raises `ValueError` (see
-/// `columns::sum_selections`).
+/// every row but those, which then strictly ascend. `values` and `validity`
+/// are those of [`fold_by_group`]. What core refuses raises `ValueError`
+/// (see `columns::sum_selections`).
 #[pyfunction]
 #[pyo3(signature = (values, rows, offsets, *, all_but=false, validity=None))]
 pub fn sum_selections(

@@ -720,8 +720,8 @@ pub extern "system" fn Java_org_vortexrdf_Native_groupIds<'local>(
 }
 
 /// The partials of each of `groups` groups of `values`, an array of the type `kind` names, as
-/// [`folds::java_fold_by_group`] lays them out: `groupIds` holds each row's group, and `validity`, unless `null`, is
-/// false for each null row.
+/// [`folds::java_fold_by_group`] lays them out: `groupIds` holds each row's group, and a row is null where `validity`,
+/// unless `null`, is false or its value is NaN.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_foldByGroup<'local>(
     mut env: EnvUnowned<'local>,
