@@ -4,13 +4,14 @@
 //! hold, and every path that takes or returns a code — the build's code map,
 //! the written code columns, matches through each index, keeps, batched
 //! probes, the dictionary handles under both residencies, the view
-//! statistics' code bounds, the chunk exports and the column kernels — has
-//! to carry them unchanged.
+//! statistics' code bounds, a column's bounds and value counts, the chunk
+//! exports and the column kernels — has to carry them unchanged.
 //! A code narrowed anywhere on the way lands below the base, where no term
 //! is, so a truncation fails loudly instead of answering with another term.
 
 use std::collections::BTreeSet;
 
+use super::aggregate_reads::{assert_bounds_of_rows, assert_counts_of_rows, code_counts};
 use super::*;
 use crate::store::test_hooks::CodeBase;
 use crate::store::{Keep, Probe, QuadColumn, TermCode, TermPredicate};
@@ -404,6 +405,17 @@ async fn check_store(store: &VortexRdfStore, quads: &[Quad], label: &str) {
     );
     assert_eq!(views[2].size().await.unwrap(), 0, "{label}: run_probe");
     assert_eq!(views[3].size().await.unwrap(), 2, "{label}: run_probe");
+
+    // ── a column's bounds and value counts ──────────────────────────────
+    for predicate in ["name", "age", "knows"] {
+        let tag = format!("{label}: {predicate}");
+        let probe = Probe::new(None, Some(iri(predicate)), None, None);
+        assert_bounds_of_rows(store, &probe, &tag).await;
+        assert_counts_of_rows(store, &probe, &tag).await;
+        let counts = code_counts(store, &probe, QuadColumn::O).await;
+        assert!(!counts.is_empty(), "{tag}: no object");
+        assert!(counts.iter().all(|&(code, _)| code >= BASE), "{tag}");
+    }
 
     // ── the column kernels over wide codes ──────────────────────────────
     let [s, p, _, _] = store.code_columns_gathered().await.unwrap();

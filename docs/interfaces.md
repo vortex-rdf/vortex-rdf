@@ -90,7 +90,7 @@ window. Convert a `CodePattern` for codes alone, or use
 [`Probe::from_slots`](../core/src/store/query/batch/probe.rs#L95) for
 mixed terms and codes.
 
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L275) streams selected
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L279) streams selected
 columns in `probe_codes` order. If the probe resolves to a contiguous run,
 the stream walks it once, applying [keeps](#4-narrowing-natively) block by
 block up to the end of the requested window. It buffers unused matches
@@ -98,7 +98,7 @@ between pulls. For sparse results it can return a partial chunk after
 examining at least `max(batch_rows, 4096)` rows rather than scanning the
 entire run. Other probes use the view's `code_chunks`.
 
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L332) works on every
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L453) works on every
 layout. It returns `QuadRows`: code columns with a `DictReader` if all
 rows use the dictionary, or `SharedQuad`s otherwise.
 [`decode_row_chunk`](../core/src/store/read/chunks.rs#L155) decodes each
@@ -115,6 +115,16 @@ If the read finishes before it observes cancellation, it returns its result.
 Otherwise it raises `Cancelled` in Python or `CancellationException` in
 Java. Core's `blocking` module checks for cancellation before the read,
 while waiting for data and between blocks of 65,536 rows for file probes.
+
+Python's `match_code_bounds` and `match_value_counts`, and Java's
+`matchCodeBounds` and `matchValueCounts`, given a token raise `Cancelled`
+(Java: `CancellationException`) when it is cancelled before the call, while
+the call waits for data, or, on file, between blocks of 65,536 matching rows
+of a pass, or of the codes whose searches cost as much (the value counts
+alone search)
+([matching.md §15.6](./matching.md#156-a-columns-bounds-and-value-counts)).
+On a store in memory the read runs in one step, so a cancel stops it only
+before it starts.
 
 ### Converting to Arrow
 
@@ -161,10 +171,10 @@ tells an engine which codes are of which type without reading a term. See
 [dictionary predicates](matching.md#154-predicates-and-the-dictionary-handle).
 
 **In the bindings.** The section map, its lookups, a predicate's code ranges,
-a value column's values by code and a keep of several ranges go by these
-names. Term classes and value columns cross by core's names
-(`TermClass::name`, `ValueColumn::name`), and every lookup answers sections,
-each of which has its `index`.
+a value column's values by code, a keep of several ranges and the kernels of
+a grouped aggregate go by these names. Term classes and value columns cross
+by core's names (`TermClass::name`, `ValueColumn::name`), and every lookup
+answers sections, each of which has its `index`.
 
 | Rust | Python | Java | JavaScript |
 |---|---|---|---|
@@ -177,6 +187,11 @@ each of which has its `index`.
 | `DictReader::values_of_codes` | `TermDict.values_of_codes(column, codes)` → `CodeValues` (a buffer, `validity`, `to_list()`) | `TermDictionary.valuesOfCodes(column, codes)` → `CodeValues` (an array by the column's type, `validity()`, `decimal(row)`) | `TermDict.valuesOfCodes(column, codes)` → `CodeValues` (a typed array by the column's type, `validity`) |
 | `DictReader::values_of_range` | `TermDict.values_of_range(column, codes)` → `CodeValues` | `TermDictionary.valuesOfRange(column, range)` → `CodeValues` | `TermDict.valuesOfRange(column, range)` → `CodeValues` |
 | `Keep::ranges` | a list of ranges in `keep` | `Probe.keepRanges(position, ranges)` | an array of ranges in `keep` |
+| `columns::group_ids` | `U64Column.group_ids(*others)` → `(ids, first_rows)` | `Columns.groupIds(columns...)` → `GroupIds` (`ids()`, `firstRows()`, `groups()`) | `groupIds(columns)` → `{ ids, firstRows }` |
+| `columns::fold_by_group` | `fold_by_group(values, group_ids, groups, *, validity=None)` → `GroupFold` (`sums` a `ValueSums`, or `None`) | `Columns.foldByGroup(values, groupIds, groups)`, of an array `(values, validity, groupIds, groups)` → `GroupFold` (`sums()` an `Optional<ValueSums>`) | `foldByGroup(values, groupIds, groups, validity?)` → `GroupFold` (`sums` a typed array, or `null`) |
+| `columns::sum_selections` | `sum_selections(values, rows, offsets, *, all_but=False, validity=None)` → `SelectionSums` | `Columns.sumSelections(values, rows, offsets, allBut)`, of an array `(values, validity, rows, offsets, allBut)` → `SelectionSums` | `sumSelections(values, rows, offsets, { allBut, validity })` → `SelectionSums` |
+| `VortexRdfStore::probe_code_bounds` | `match_code_bounds(s, p, o, g, *, column, …)` → `(least, greatest)`, or `None` | `matchCodeBounds(probe, position)` → `Optional<CodeBounds>` | `matchCodeBounds(column, s, p, o, g, options)` → `{ least, greatest }`, or `null` |
+| `VortexRdfStore::probe_value_counts` | `match_value_counts(s, p, o, g, *, column, …)` → `(codes, counts)` | `matchValueCounts(probe, position)` → `ValueCounts` (`codes()`, `counts()`, `length()`) | `matchValueCounts(column, s, p, o, g, options)` → `{ codes, counts, length }` |
 
 ## 2. Which runtime a read needs
 
@@ -257,6 +272,8 @@ past a join or an unresolved filter if doing so could change the answer.
 | Test `ASK` or stop counting at a threshold | `exists` or `size_capped` |
 | Count one probe or a batch in input order | `count_probe` or `count_many` |
 | Read a join's matching ids without building RDF terms | `probe_codes` or `probe_code_chunks` |
+| Take the least and the greatest code of a column | `probe_code_bounds` ([aggregates](#aggregates)) |
+| Count the rows of each code of a column | `probe_value_counts` ([aggregates](#aggregates)) |
 
 ### Evaluating a term filter
 
@@ -338,6 +355,61 @@ datatype's, or its two for `xsd:date` and `xsd:dateTime`, without and with a
 timezone), apply `window` for `LIMIT`/`OFFSET` (the keeps a pass answers wait
 for it, and run only as far as its last row), and read the resulting view's
 chunks ([§1](#1-rows-as-columns-without-arrow)), filtering only what is left.
+
+### Aggregates
+
+Three kernels of `vortex_rdf_core::columns` turn the values
+`values_of_codes` and `values_of_range` read into the partials of a grouped
+aggregate. `group_ids(columns)` numbers the rows of one or more key columns
+of codes by group, in first-seen order, and gives each group's first row,
+where the key columns hold its key.
+`fold_by_group(values, validity, group_ids, groups)` answers, a row a group,
+the count of values and of nulls, the rows of the least and the greatest
+value (the first of equal ones, `u64::MAX` for a group with no value) and the
+sum. A row is null where its validity is false or its value is NaN, and
+counts in the nulls alone. `f32` and `f64` sums start at `+0` and add in row
+order in their own type, rounding at each addition; `i64` and `i128` sums
+wrap, and `overflowed` says where the exact sum does not fit; booleans, `i16`
+and `i32` have no sum. A least or a greatest value's term is that of the code
+its row holds. `sum_selections(values, validity, rows, offsets, all_but)`
+answers the counts and the sum, by the same rules, of row selections, which
+may overlap where groups do not. Each is a list of rows, added in the order
+listed, or, with `all_but`, every row but a strictly ascending list (each listed
+row is above the one before it), added in row order. A list costs its length.
+With `all_but` that holds after one pass over the values, except for `f32` and
+`f64`, where a selection costs the rows it keeps, since a rounded sum cannot be
+taken back. These are partials: numeric promotion between a group's datatypes,
+the division of an `AVG`, what an unbound or ill-typed operand does to its
+group, and `DISTINCT` are the engine's.
+
+A `MIN` or a `MAX` over a pattern's column needs no fold.
+[`probe_code_bounds`](../core/src/store/query/batch.rs#L326)`(probe, column)`
+answers the least and the greatest code of one column over a probe's rows, its
+keeps and window applied, or `None` where it has no row; a sorted run with
+nothing left to check that ascends in the column is read at its two ends alone,
+whatever its length, and any other probe's rows are passed over, that column
+alone
+([matching.md §15.6](./matching.md#156-a-columns-bounds-and-value-counts)).
+Codes rank the terms by type first, so the two codes bound values where both lie
+inside one section's `valued` codes: there they are its least and its greatest
+value among the rows (a date with a timezone by its first moment). A column
+whose rows hold several sections is asked a section at a time, the probe kept to
+the section's range of codes on that column, which gives that section's bounds.
+A store whose rows are not all in its term dictionary refuses the read.
+
+A `COUNT` by value, or an exact `SUM`, needs no fold either.
+[`probe_value_counts`](../core/src/store/query/batch.rs#L378)`(probe, column)`
+answers the distinct codes of the column over the same rows, ascending, each
+beside the number of rows holding it, two empty columns where there is no
+row; a sorted run with nothing left to check that ascends in the column and
+holds many rows a code is read at the boundaries between its codes, and any
+other probe's rows are passed over
+([matching.md §15.6](./matching.md#156-a-columns-bounds-and-value-counts)). A
+sum of integers or decimals is then each code's value (`values_of_codes`) times
+its count, added up; floats added so round otherwise than row by row. The counts
+are of rows, which are quads: a triple in two graphs counts twice unless the
+pattern binds the graph. The counts of a section are those whose codes lie in
+its range, and the read refuses the stores `probe_code_bounds` does.
 
 ### How a probe finds rows
 
@@ -421,7 +493,7 @@ cover opening and scanning the file, not the DataFusion integration.
 
 | Concern | File |
 |---|---|
-| `Probe`, `count_probe`, `probe_statistics`, `probe_codes`, `probe_code_chunks`, `probe_rows`, `probe_row_chunks`, `QuadRows` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs), [`batch/probe.rs`](../core/src/store/query/batch/probe.rs) |
+| `Probe`, `count_probe`, `probe_statistics`, `probe_codes`, `probe_code_chunks`, `probe_code_bounds`, `probe_value_counts`, `probe_rows`, `probe_row_chunks`, `QuadRows` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs), [`batch/probe.rs`](../core/src/store/query/batch/probe.rs), [`batch/column_pass.rs`](../core/src/store/query/batch/column_pass.rs), [`located/aggregate.rs`](../core/src/store/query/located/aggregate.rs) |
 | `locate_codes`, `CodePattern`, `LocatedCodes` | [`core/src/store/query/located/mod.rs`](../core/src/store/query/located/mod.rs) |
 | `row_chunks`, `code_chunks`, `decode_row_chunk` | [`core/src/store/read/chunks.rs`](../core/src/store/read/chunks.rs) |
 | `view_statistics`, `index_components`, `generation` | [`core/src/store/read/metadata.rs`](../core/src/store/read/metadata.rs) |

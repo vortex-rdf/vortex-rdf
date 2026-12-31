@@ -379,6 +379,45 @@ for section in terms.sections():
 | `date` | `i` | `int32` | days from 1970, the day as written |
 | `tz_offset` | `h` | `int16` | the timezone, in minutes east of UTC |
 
+### Aggregates
+
+`U64Column.group_ids(*others)` numbers the rows of one or more key columns by group, as first seen, and `fold_by_group(values, group_ids, groups, *, validity=None)` folds a value a row into the partials of each group, a `GroupFold`: `counts` and `nulls`, `least` and `greatest`, `sums` and `overflowed`. This is `SELECT ?s (SUM(?o) AS ?sum) (MIN(?o) AS ?min) ... GROUP BY ?s` over integers:
+
+```python
+from vortex_rdf import fold_by_group, sum_selections
+
+s, _, o, g = store.match_codes()
+ids, first_rows = s.group_ids()                     # the group of each row; s.group_ids(g) groups by (s, g)
+keys = s.take(first_rows)                           # each group's key: the codes of Alice and Bob
+values = terms.values_of_codes("int", o)
+fold = fold_by_group(values, ids, len(first_rows))
+fold.counts, fold.nulls, fold.least, fold.greatest  # a U64Column each, a row a group
+fold.sums.to_list(), fold.overflowed                # [42, 25], and one byte a group, 1 where the sum does not fit
+
+# Sums over lists of rows, which may overlap, or over every row but each list
+all_but_first = sum_selections(values, first_rows, range(len(first_rows) + 1), all_but=True)
+all_but_first.sums.to_list()                        # [25, 42]
+```
+
+- `values` is a `CodeValues`, whose own validity applies, or a buffer of the formats above or of `l` (an `array`, a NumPy array, a cast `memoryview`), with a `validity` of one byte a row, 0 at a null, if some rows hold no value; a `CodeValues` is passed itself, as its uncast view raises `ValueError`. A decimal is folded only as its `CodeValues`: a cast view of one is its 64-bit words, which a fold would take for integers.
+- A row is null where its validity is 0 or its value is NaN, and counts in `nulls` alone. `least` and `greatest` are rows, the first of equal values, so `o.take` of them gives the codes of a `MIN` and a `MAX`; a group with no value has `2**64 - 1` in both, which `take` refuses, so leave out the groups whose count is 0 first.
+- `sums` is a `ValueSums`, or `None` for booleans and for integers of 2 or 4 bytes: a view as `CodeValues` is one, `memoryview(sums).cast(sums.format)`, with a decimal's `scale` and `to_list()`. A float sum adds in row order in the values' own type; an integer sum wraps, and `overflowed` is 1 where the exact sum does not fit, so sum that group again in Python's integers.
+- `sum_selections(values, rows, offsets, *, all_but=False, validity=None)` answers the counts, nulls and sums, by the same rules, of selections of rows: selection `i` is the rows `rows[offsets[i]:offsets[i + 1]]`, or with `all_but` every row but those, which then strictly ascend (each listed row is above the one before it). A float sum of a selection adds its rows in the order they are listed, so in row order only with `all_but`.
+- They are partials: promoting one datatype to another, dividing an `AVG` and what an unbound operand does to its group stay with the caller.
+- With NumPy, `numpy.frombuffer(fold.counts, "uint64")` views a column of partials, `numpy.frombuffer(sums, sums.format)` the sums and `numpy.frombuffer(fold.overflowed, "?")` the flags.
+- What does not fit together (lengths that differ, a group id not below `groups`, a row the values do not have) raises `ValueError`.
+
+### A column's bounds and value counts
+
+`match_code_bounds` and `match_value_counts` read one column of a match, with no row read out: its least and greatest code, and its codes with their rows:
+
+```python
+bounds = store.match_code_bounds(p=AGE, column="o")            # (3, 4): (least, greatest), or None for a match with no row
+codes, counts = store.match_value_counts(p=AGE, column="o")    # two U64Columns, the codes ascending
+```
+
+On a store without codes both raise `VortexRdfError`.
+
 ### Joining columns
 
 ```python
@@ -395,6 +434,7 @@ terms.decode_many(names.take(right))            # ['"Bob"']
 | --- | --- |
 | `a.distinct()` | each code once |
 | `a.value_counts()` | the distinct codes, and how often each occurs |
+| `a.group_ids(b, c)` | the [group](#aggregates) of each row, and the first row of each group |
 | `a.take(rows)` | the codes in these rows |
 | `a.slice(start, stop)` | a part of the column, without copying it |
 | `a.join_indices(b)` | the pairs of rows where `a` and `b` hold the same code |
@@ -454,6 +494,8 @@ finally:
 ```
 
 One token can stop any number of calls. All reads accept one, except `get_quads` and `match_columns`: use `iter_quads` or `match_column_chunks` instead.
+
+A cancel of `match_code_bounds` or `match_value_counts` lands before the call, while the call waits for data, or, on file, between blocks of 65,536 matching rows of a pass, or of the codes whose searches cost as much (the value counts alone search); on a store in memory the read runs in one step, so a cancel stops it only before it starts.
 
 ## Development
 

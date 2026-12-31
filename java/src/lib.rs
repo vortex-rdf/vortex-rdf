@@ -1,9 +1,9 @@
 //! JNI entry points for `org.vortexrdf.Native`, the package-private native methods behind the public
-//! `org.vortexrdf` classes. Thin: every function converts its arguments, calls [`engine::Store`] (or [`serialize`],
-//! to build one from RDF) inside [`call`], and returns its answer; an error or a panic becomes a Java exception
-//! ([`ThrowJavaException`](exceptions::ThrowJavaException)) and never unwinds into the JVM. The calls a query makes
-//! most attach no `Env` ([`call_without_env`]): a search or count by codes, a stream's next codes, and a term's
-//! encode or decode.
+//! `org.vortexrdf` classes. Thin: every function converts its arguments, calls [`engine::Store`], [`serialize`] to
+//! build one from RDF, or a kernel that holds no store ([`folds`]), inside [`call`], and returns its answer; an error
+//! or a panic becomes a Java exception ([`ThrowJavaException`](exceptions::ThrowJavaException)) and never unwinds
+//! into the JVM. The calls a query makes most attach no `Env` ([`call_without_env`]): a search or count by codes, a
+//! stream's next codes, and a term's encode or decode.
 //!
 //! Conventions: a store handle is the address of a boxed [`engine::Store`] (the Java side owns it and never calls
 //! after `close`); a stream handle is the address of a boxed [`Stream`], which the Java side frees once, through
@@ -23,6 +23,7 @@
 mod convert;
 pub mod engine;
 mod exceptions;
+mod folds;
 mod handles;
 pub mod payload;
 mod predicates;
@@ -36,25 +37,30 @@ use std::sync::atomic::Ordering;
 
 use convert::{
     ArrayReader, bytes, code, direct_rows, java_bytes, java_codes, java_longs, java_payload,
-    java_ranges, java_strings, limits, nullable, size,
+    java_ranges, java_strings, java_unsigned, java_unsigned_pair, limits, nullable, size,
 };
 use engine::Store;
 use exceptions::{call, call_without_env};
 use handles::{OPEN_HANDLES, Stream, cancel_token, store, token_of};
-use jni::objects::{JByteArray, JByteBuffer, JClass, JLongArray, JObject, JObjectArray, JString};
+use jni::objects::{
+    JBooleanArray, JByteArray, JByteBuffer, JClass, JLongArray, JObject, JObjectArray, JString,
+};
 use jni::sys::{jboolean, jbyteArray, jint, jlong};
 use jni::{Env, EnvUnowned};
 use payload::Pace;
 use probes::{call_with_probe, java_probe, java_probes, java_terms};
 use serialize::{from_rdf, serialize_rdf};
 use vortex_rdf_core::blocking::Token;
-use vortex_rdf_core::default_lookahead;
+use vortex_rdf_core::{QuadColumn, default_lookahead};
 
 /// A native call's failure: the store's own, or a JNI call's.
 type Failure = Box<dyn std::error::Error>;
 
 /// The code of a term the dictionary lacks: `VortexRdfStore.ABSENT`, past every dictionary.
 const ABSENT: jlong = jlong::MAX;
+
+/// The refusal of a position `Probe.Position` has no number for: a fault of the binding, not of the caller.
+const UNKNOWN_POSITION: &str = "an unknown position";
 
 /// The most rows a read hands over: what a Java `ArrayList` holds.
 const MAX_JAVA_LIST: usize = i32::MAX as usize - 8;
@@ -226,6 +232,63 @@ pub extern "system" fn Java_org_vortexrdf_Native_viewStatistics<'local>(
             env,
             &engine::statistics_longs(stats.rows, stats.distinct_counts),
         )
+    })
+}
+
+/// The column of the position `position` numbers, `Probe.Position.ordinal()`: 0 to 3, `(s, p, o, g)`.
+fn java_position(position: jint) -> Result<QuadColumn, Failure> {
+    let column = QuadColumn::ALL.get(usize::try_from(position).unwrap_or(usize::MAX));
+    Ok(*column.ok_or(UNKNOWN_POSITION)?)
+}
+
+/// The least and the greatest code of the column at `position` ([`java_position`]) over one probe's rows
+/// ([`java_probe`]), read racing the token ([`token_of`]): two `long`s, least first, or none where it keeps no row.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_matchCodeBounds<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+    terms: JObjectArray<'local, JString<'local>>,
+    s: jlong,
+    p: jlong,
+    o: jlong,
+    g: jlong,
+    narrowing: JLongArray<'local>,
+    position: jint,
+    token: jlong,
+) -> JLongArray<'local> {
+    call(&mut env, |env| {
+        let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
+        let column = java_position(position)?;
+        let token = token_of(token)?;
+        let bounds = store(h).code_bounds(probe, column, token.as_ref())?;
+        let codes = bounds.map_or_else(Vec::new, |(least, greatest)| vec![least, greatest]);
+        java_unsigned(env, &codes)
+    })
+}
+
+/// The distinct codes of the column at `position` over one probe's rows beside their row counts, `{codes, counts}`, the
+/// arguments those of [`Java_org_vortexrdf_Native_matchCodeBounds`].
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_matchValueCounts<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+    terms: JObjectArray<'local, JString<'local>>,
+    s: jlong,
+    p: jlong,
+    o: jlong,
+    g: jlong,
+    narrowing: JLongArray<'local>,
+    position: jint,
+    token: jlong,
+) -> JObjectArray<'local, JLongArray<'local>> {
+    call(&mut env, |env| {
+        let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
+        let column = java_position(position)?;
+        let token = token_of(token)?;
+        let (codes, counts) = store(h).value_counts(probe, column, token.as_ref())?;
+        java_unsigned_pair(env, [&codes, &counts])
     })
 }
 
@@ -565,7 +628,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_filterCodes<'local>(
     _: JClass<'local>,
     h: jlong,
     texts: JObjectArray<'local, JString<'local>>,
-    as_str: jni::objects::JBooleanArray<'local>,
+    as_str: JBooleanArray<'local>,
     codes: JLongArray<'local>,
 ) -> JObjectArray<'local, JObject<'local>> {
     call(&mut env, |env| {
@@ -592,7 +655,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_filterRanges<'local>(
     _: JClass<'local>,
     h: jlong,
     texts: JObjectArray<'local, JString<'local>>,
-    as_str: jni::objects::JBooleanArray<'local>,
+    as_str: JBooleanArray<'local>,
 ) -> JObjectArray<'local, JObject<'local>> {
     call(&mut env, |env| {
         let predicate = predicates::java_predicate(env, &texts, &as_str, "filterRangesAll")?;
@@ -708,6 +771,53 @@ pub extern "system" fn Java_org_vortexrdf_Native_valuesOfRange<'local>(
         let column = values::column(&column.try_to_string(env)?)?;
         let read = store(h).values_of_range(column, start as u64..end as u64)?;
         values::java_values(env, column, &read)
+    })
+}
+
+/// The groups of the rows of key columns, `{ids, firstRows}` ([`folds::java_group_ids`]).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_groupIds<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    columns: JObjectArray<'local, JLongArray<'local>>,
+) -> JObjectArray<'local, JLongArray<'local>> {
+    call(&mut env, |env| folds::java_group_ids(env, &columns))
+}
+
+/// The partials of each of `groups` groups of `values`, an array of the type `kind` names, as
+/// [`folds::java_fold_by_group`] lays them out: `groupIds` holds each row's group, and a row is null where `validity`,
+/// unless `null`, is false or its value is NaN.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_foldByGroup<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    values: JObject<'local>,
+    kind: jint,
+    validity: JBooleanArray<'local>,
+    group_ids: JLongArray<'local>,
+    groups: jint,
+) -> JObjectArray<'local, JObject<'local>> {
+    call(&mut env, |env| {
+        folds::java_fold_by_group(env, values, kind, &validity, &group_ids, groups)
+    })
+}
+
+/// The partials of selections of the rows of `values`, which cross as in [`Java_org_vortexrdf_Native_foldByGroup`], as
+/// [`folds::java_sum_selections`] lays them out: selection `i` lists `rows[offsets[i]..offsets[i + 1]]`, and is those
+/// rows or, with `allBut`, every row but those.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_sumSelections<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    values: JObject<'local>,
+    kind: jint,
+    validity: JBooleanArray<'local>,
+    rows: JLongArray<'local>,
+    offsets: JLongArray<'local>,
+    all_but: jboolean,
+) -> JObjectArray<'local, JObject<'local>> {
+    call(&mut env, |env| {
+        folds::java_sum_selections(env, values, kind, &validity, &rows, &offsets, all_but)
     })
 }
 

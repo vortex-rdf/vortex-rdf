@@ -522,6 +522,40 @@ pub fn typed_terms() -> (Built, Vec<Quad>) {
     (built, quads)
 }
 
+/// The Dictionary stores of the repeated objects, by copy and by reference (`repeats-copy`, `repeats-reference`), and
+/// their quads: 12 of `<http://ex.org/v>` in the default graph, whose integer objects repeat, four subjects an object.
+/// Their codes are 0 the default graph, 1 to 3 the integers 0, 1 and 2, 4 to 15 the subjects and 16 the predicate.
+pub fn repeats() -> [(Built, Vec<Quad>); 2] {
+    let quads: Vec<Quad> = (0..12)
+        .map(|i| {
+            [
+                format!("<http://ex.org/s{i:02}>"),
+                "<http://ex.org/v>".to_string(),
+                format!(
+                    "\"{}\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                    2 - i % 3
+                ),
+                String::new(),
+            ]
+        })
+        .collect();
+    let built = |name, index| Built {
+        name,
+        layout: LayoutStrategy::Dictionary,
+        indexes: vec![index],
+    };
+    [
+        (
+            built("repeats-copy", IndexType::SecondaryByCopy),
+            quads.clone(),
+        ),
+        (
+            built("repeats-reference", IndexType::SecondaryByReference),
+            quads,
+        ),
+    ]
+}
+
 /// A predicate of the filter tests as the bindings take it, and as `filters.tsv` spells it: a kind, its argument,
 /// the `regex` flags, a case (`""` for none, `"lower"` or `"upper"`) and whether a string kind reads `STR()`.
 #[derive(Clone, Debug)]

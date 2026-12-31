@@ -431,6 +431,64 @@ for (TypeSection section : sections.sectionsOfClass(TermClass.NUMERIC)) {
 - A `DECIMAL` is a signed 128-bit whole number of 10^-`scale()`: `decimal(row)` is the exact `BigDecimal`, `null` at a null row, and `decimalWords()` the numbers themselves, two longs a row, the low word first.
 - A code outside the dictionary, a negative one or a reversed range raises `IllegalArgumentException`, and so does a read of more rows than an array holds: 2147483639, or 1073741819 for `DECIMAL`. Read such a range in parts.
 
+### Aggregates
+
+`Columns` holds the kernels of a grouped aggregate, static calls that run over whole columns in native code: `groupIds` numbers the rows of one or more key columns by group, as first seen, and `foldByGroup` folds a value a row into the partials of each group. With the subjects and objects of a match in a `long[]` each, this is `SELECT ?s (SUM(?o) AS ?sum) (MIN(?o) AS ?min) ... GROUP BY ?s` over integers:
+
+```java
+import org.vortexrdf.Columns;
+import org.vortexrdf.GroupFold;
+import org.vortexrdf.GroupIds;
+import org.vortexrdf.SelectionSums;
+
+// The subject and object codes of all five quads
+long[] subjects = { 5, 5, 5, 6, 6 };
+long[] objects = { 4, 6, 1, 3, 2 };
+
+GroupIds keys = Columns.groupIds(subjects);                                   // groupIds(subjects, graphs) groups by both
+CodeValues operands = terms.valuesOfCodes(ValueColumn.INT, objects);          // a value a row, null where it is no integer
+GroupFold fold = Columns.foldByGroup(operands, keys.ids(), keys.groups());
+long[] sums = fold.sums().get().longs();                                      // empty for a type with no sum
+for (int group = 0; group < fold.length(); group++) {
+    long subject = subjects[(int) keys.firstRows()[group]];                   // the group's key
+    if (fold.counts()[group] > 0) {                                           // else no row of it holds a value
+        long min = objects[(int) fold.least()[group]];                        // the code of its least value
+        System.out.println(subject + " " + sums[group] + " " + min);
+    }
+}
+// 5 42 4
+// 6 25 3
+
+// Sums over lists of rows, which may overlap, or over every row but each list:
+// here all but row 0, then all but rows 1 and 2
+SelectionSums others = Columns.sumSelections(operands, new long[] { 0, 1, 2 }, new long[] { 0, 1, 3 }, true);
+others.sums().get().longs();    // [25, 67]
+```
+
+- The values are a `CodeValues`, whose own validity applies, or computed ones in a `long[]`, a `float[]` or a `double[]` beside a `boolean[]` validity, `null` where every row holds a value. A decimal is folded as the `CodeValues` that holds it: its words in a `long[]` would be summed as integers.
+- A row is null where its validity is `false` or its value is NaN, and counts in `nulls()` alone. `least()` and `greatest()` are rows, the first of equal values, `-1` for a group with no value.
+- `sums()` is a `ValueSums`, read by the accessor of the values' type as a `CodeValues` is (`longs()`, `floats()`, `doubles()`, or `decimal(row)` and `decimalWords()` with the values' `scale()`), and empty for booleans, dates and timezone offsets. A float sum adds in row order in the values' own type. An integer sum wraps, and `overflowed()` is `true` where the exact sum does not fit, so sum that group again as a `BigInteger`.
+- `sumSelections(values, rows, offsets, allBut)` answers the counts, nulls and sums, by the same rules, of selections of rows: selection `i` is the rows `rows[offsets[i]]` to `rows[offsets[i + 1]]`, exclusive, a float sum adding them in the order listed, or with `allBut` every row but those, which then strictly ascend (each listed row is above the one before it).
+- They are partials: promoting one datatype to another, dividing an `AVG` and what an unbound operand does to its group stay with the caller.
+- What does not fit together (lengths that differ, a group id not below `groups`, a row the values do not have) raises `IllegalArgumentException`.
+
+### A column's bounds and value counts
+
+`matchCodeBounds` and `matchValueCounts` read one position of a probe's rows without handing the rows over, so `MIN`, `MAX`, `COUNT` and `SUM` of a pattern's variable take no loop over its rows:
+
+```java
+import java.util.Optional;
+import org.vortexrdf.CodeBounds;
+import org.vortexrdf.ValueCounts;
+
+Optional<CodeBounds> ends = store.matchCodeBounds(ages, Position.OBJECT);    // least() 3 and greatest() 4, empty for no row
+ValueCounts ageCounts = store.matchValueCounts(ages, Position.OBJECT);       // codes() [3, 4] ascending, counts() [1, 1] their rows
+```
+
+- Both take any probe, with its keeps and window, and count rows: a sum over the position is each code's value (`valuesOfCodes`) times its count.
+- Codes rank terms by type, then by value, so the bounds are the least and the greatest value only within the `valued()` codes of one `TypeSection`.
+- A probe with no row has empty bounds and no codes. On a store without codes both throw a `VortexException` instead.
+
 ## View statistics
 
 `viewStatistics` tells you how large a result can be before you read it. Query planners use this to decide what to run first:
@@ -468,6 +526,8 @@ try {
 ```
 
 One token can stop any number of reads. Every method that reads a probe accepts one as its last argument, except `quads`. Use `iterateQuads(names, 8192, token)` instead.
+
+A cancel of `matchCodeBounds` or `matchValueCounts` lands before the call, while the call waits for data, or, on file, between blocks of 65,536 matching rows of a pass, or of the codes whose searches cost as much (the value counts alone search); on a store in memory the read runs in one step, so a cancel stops it only before it starts.
 
 The longer `serializeRdf` and `fromRdf` take a token too. A cancel stops a build at the next quad while it reads its input, and `serializeRdf` at the next wait while it writes the store. The parse of a JSON-LD document that is one object is finished first, and so is what follows the input: `serializeRdf`'s sort, and all the rest of a `fromRdf`, each a second or two for a few million quads. The call then throws `CancellationException`, with nothing of the build left behind and a store already at `output` as it was.
 

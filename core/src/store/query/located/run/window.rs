@@ -147,6 +147,21 @@ impl LocatedRun {
         Ok((walk.total(), rows))
     }
 
+    /// The positions, in the run's table, of the rows the window
+    /// `offset..offset + limit` (`None`: to the last) keeps of a run whose
+    /// every position matches ([`exact`](Self::exact)); of a run with a check
+    /// left, as many as the window can keep at most. None of them is read, and
+    /// the range is empty where the window keeps none.
+    pub(in crate::store::query::located) fn exact_window(
+        &self,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Range<u64> {
+        let start = self.positions.start;
+        let kept = Window::new(offset, limit).cut(self.len());
+        start + kept.start..start + kept.end
+    }
+
     /// The rows of the next block of `walk`'s matches that its window keeps,
     /// in the run's order (none, where it keeps none of the block's), or
     /// `None` once the walk has met every match it needs; a block that reads

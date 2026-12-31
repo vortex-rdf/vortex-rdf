@@ -19,6 +19,8 @@ use crate::zone_stats::zone_set::{ZoneClass, ZoneSet};
 
 mod window;
 
+pub(super) use window::GAP_BLOCK;
+
 /// The run answering a pattern, as [`located_run`](VortexRdfStore::located_run)
 /// finds it: its positions in a table ([`RunTable`]) and the checks a
 /// position passes to match ([`Check`]). It holds handles to its tables'

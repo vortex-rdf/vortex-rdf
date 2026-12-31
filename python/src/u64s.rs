@@ -105,7 +105,7 @@ fn buffer_u64s(buf: &PyUntypedBuffer) -> PyResult<Vec<u64>> {
 /// Whether a struct-module format's byte-order prefix names the byte order
 /// this machine does not use (`<` little-endian, `>` and `!` big-endian;
 /// `@`, `=` or none native).
-fn foreign_byte_order(format: &[u8]) -> bool {
+pub(crate) fn foreign_byte_order(format: &[u8]) -> bool {
     match format.first() {
         Some(b'<') => cfg!(target_endian = "big"),
         Some(b'>' | b'!') => cfg!(target_endian = "little"),
@@ -116,7 +116,7 @@ fn foreign_byte_order(format: &[u8]) -> bool {
 /// Copies the buffer's items, in C order, into `out` (exactly
 /// `buf.len_bytes()` long): one bulk copy when the buffer is C-contiguous,
 /// item by item otherwise (a strided or indirect view).
-fn copy_items(buf: &PyUntypedBuffer, out: &mut [u8]) {
+pub(crate) fn copy_items(buf: &PyUntypedBuffer, out: &mut [u8]) {
     debug_assert_eq!(out.len(), buf.len_bytes());
     if buf.is_c_contiguous() {
         // SAFETY: a C-contiguous buffer is `len_bytes` readable bytes at

@@ -833,3 +833,50 @@ fn statistics_cross_as_ten_longs() {
         [-1, i64::MAX, -1, -1, -1, -1, -1, -1, -1, -1]
     );
 }
+
+/// A probe's code bounds and value counts of a column are those of the rows `match_codes` reads of it: on every
+/// build with a dictionary, both residencies, every pattern and each position.
+#[test]
+fn code_bounds_and_value_counts_are_the_rows() {
+    use std::collections::BTreeMap;
+
+    use vortex_rdf_core::QuadColumn;
+
+    let quads = quads();
+    let dir = tempfile::tempdir().unwrap();
+    for built in builds() {
+        if built.layout != LayoutStrategy::Dictionary {
+            continue;
+        }
+        let path = write(dir.path(), &built, &quads);
+        for in_memory in [false, true] {
+            let store = Store::open(&path, in_memory).unwrap();
+            let mut rows = vec![[0u8; ROW_BYTES]; quads.len()];
+            for pattern in patterns(&quads) {
+                let probe = probe(as_refs(&pattern));
+                let len = store.match_codes(probe.clone(), &mut rows, None).unwrap();
+                for (position, column) in QuadColumn::ALL.into_iter().enumerate() {
+                    let tag = format!(
+                        "{} in_memory={in_memory} {pattern:?} {column:?}",
+                        built.name
+                    );
+                    let mut want: BTreeMap<u64, u64> = BTreeMap::new();
+                    for row in &rows[..len] {
+                        *want.entry(code_at(row, position)).or_default() += 1;
+                    }
+                    let bounds = want.keys().next().copied().zip(want.keys().last().copied());
+                    assert_eq!(
+                        store.code_bounds(probe.clone(), column, None).unwrap(),
+                        bounds,
+                        "{tag}: bounds"
+                    );
+                    let (codes, counts) = store.value_counts(probe.clone(), column, None).unwrap();
+                    let got: Vec<(u64, u64)> =
+                        codes.iter().copied().zip(counts.iter().copied()).collect();
+                    assert_eq!(codes.len(), counts.len(), "{tag}: a count a code");
+                    assert_eq!(got, want.into_iter().collect::<Vec<_>>(), "{tag}: counts");
+                }
+            }
+        }
+    }
+}

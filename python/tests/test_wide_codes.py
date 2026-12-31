@@ -16,7 +16,7 @@ from array import array
 import pytest
 
 import vortex_rdf
-from vortex_rdf import U64Column
+from vortex_rdf import U64Column, fold_by_group, sum_selections
 
 from conftest import u64s
 
@@ -70,6 +70,7 @@ def _code_takers(store):
     term_dict = store.term_dict()
     column = U64Column([1, 2, 3])
     groups = column.groups()
+    values = array("q", [1, 2, 3])
     return {
         "U64Column": U64Column,
         "decode_many": term_dict.decode_many,
@@ -82,6 +83,10 @@ def _code_takers(store):
         "groups.count": groups.count,
         "groups.join": groups.join,
         "groups.gather": lambda codes: groups.gather(codes, [], []),
+        "group_ids": column.group_ids,
+        "fold_by_group.group_ids": lambda ids: fold_by_group(values, ids, 3),
+        "sum_selections.rows": lambda rows: sum_selections(values, rows, [0, 2]),
+        "sum_selections.offsets": lambda offsets: sum_selections(values, [0, 1], offsets),
     }
 
 

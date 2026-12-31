@@ -166,8 +166,9 @@ override_hook! {
     /// past this one.
     POINT_CAP: usize, forced_point_cap, ForcedPointCap;
 
-    /// While alive, this thread's located reads of a file's codes yield to
-    /// the runtime every `rows` rows they decode, in place of `YIELD_ROWS`
+    /// While alive, this thread's located reads of a file's codes, and its
+    /// aggregates of a probe's column on file, yield to the runtime every
+    /// `rows` rows they decode, in place of `YIELD_ROWS`
     /// (`scan/column_reads.rs`): a fixture of a few thousand rows still has
     /// runs whose reads yield.
     YIELD_ROWS: u64, forced_yield_rows, ForcedYieldRows, cfg(feature = "file-io");
@@ -219,6 +220,12 @@ override_hook! {
     /// While alive, this thread's located runs check a gap run row by row
     /// only when it holds at most `rows` rows, in place of `GAP_ROWS`.
     GAP_ROWS: u64, forced_gap_rows, ForcedGapRows;
+
+    /// While alive, this thread's value counts of a sorted run are taken from
+    /// its boundaries where the run holds at least `rows` rows a code, in
+    /// place of `ROWS_PER_SEARCHED_CODE` (`located/aggregate.rs`): at 1, a
+    /// run of any length with as many rows as codes.
+    ROWS_PER_CODE: u64, forced_rows_per_searched_code, ForcedRowsPerSearchedCode;
 
     /// While alive, this thread's probes bind a free slot to the code a keep
     /// on its column admits alone where they would (`true`) or leave every

@@ -11,6 +11,7 @@ use oxrdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
 use std::sync::OnceLock;
 
 mod adoption;
+mod aggregate_reads;
 mod atomic_write;
 mod batches;
 mod bound_slot_keeps;
@@ -1527,6 +1528,22 @@ fn subject_codes(rows: &[[TermCode; 4]]) -> Vec<TermCode> {
 /// A probe's code rows, as `probe_codes` reads them, in its order.
 async fn probe_rows(store: &VortexRdfStore, probe: &crate::Probe) -> Vec<[TermCode; 4]> {
     code_rows(&store.probe_codes(probe).await.unwrap())
+}
+
+/// `read` polled to completion with a waker that does nothing, and how many
+/// of its polls returned `Pending`. A located read of a mapped file never
+/// waits for data, so each is a yield to the runtime: where a cancel raced
+/// with the read lands, and where its worker runs other tasks.
+fn polled<T>(read: impl Future<Output = T>) -> (T, usize) {
+    let mut read = std::pin::pin!(read);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut pending = 0;
+    loop {
+        match read.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(out) => return (out, pending),
+            std::task::Poll::Pending => pending += 1,
+        }
+    }
 }
 
 /// A probe's rows as `probe_code_chunks` streams them, `batch_rows` at a

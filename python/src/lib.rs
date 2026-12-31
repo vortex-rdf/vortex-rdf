@@ -8,6 +8,7 @@
 
 mod decode;
 mod dict;
+mod folds;
 mod iterators;
 mod kernels;
 mod probes;
@@ -168,8 +169,13 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<values::CodeValues>()?;
     m.add_class::<kernels::U64Column>()?;
     m.add_class::<kernels::CodeGroups>()?;
+    m.add_class::<folds::GroupFold>()?;
+    m.add_class::<folds::SelectionSums>()?;
+    m.add_class::<folds::ValueSums>()?;
     m.add_class::<statistics::ViewStatistics>()?;
     m.add_class::<statistics::CountHint>()?;
+    m.add_function(wrap_pyfunction!(folds::fold_by_group, m)?)?;
+    m.add_function(wrap_pyfunction!(folds::sum_selections, m)?)?;
     m.add_function(wrap_pyfunction!(serialize::serialize_rdf, m)?)?;
     m.add_function(wrap_pyfunction!(engine_counters, m)?)?;
     m.add("VortexRdfError", m.py().get_type::<VortexRdfError>())?;

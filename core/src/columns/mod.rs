@@ -1,21 +1,34 @@
-//! Kernels over [`TermCode`] columns: distinct values and value counts, the
-//! starts of runs of equal rows, an index gather, and an equi-join (its pair
-//! count, its row pairs, refused past a cap before either output is
+//! Kernels over plain slices. Most take [`TermCode`] columns: distinct values
+//! and value counts, the starts of runs of equal rows, the group ids of one or
+//! more key columns ([`group_ids`]), an index gather, and an equi-join (its
+//! pair count, its row pairs, refused past a cap before either output is
 //! allocated, and its build side [`CodeGroups`], which joins a left column
-//! slice by slice and can gather the joined columns). All work on plain
-//! slices and preserve order: distinct values come out in first-seen order,
-//! join pairs in nested-loop order (left rows in order, each with its right
-//! matches in their order). Row indices
-//! and counts are `u64`, the codes' width, so one column type carries all
-//! three. Each kernel uses a direct-mapped table when the code range is dense
-//! relative to the column (`dense_table_fits`), else a hash map under the fast
-//! hasher of the code-keyed maps (the join's too).
+//! slice by slice and can gather the joined columns). They preserve order:
+//! distinct values and groups come out in first-seen order, join pairs in
+//! nested-loop order (left rows in order, each with its right matches in their
+//! order). Row indices and counts are `u64`, the codes' width, so one column
+//! type carries all three. Each of them that looks codes up uses a
+//! direct-mapped table when the code range is dense relative to the column
+//! (`dense_table_fits`), else a hash map under the fast hasher of the
+//! code-keyed maps (the join's too). The fold ([`fold_by_group`]) takes a
+//! column of values in its native type and the group id of each row, and
+//! answers each group's counts, least and greatest rows and sum;
+//! [`sum_selections`] answers the counts and the sum of each of several row
+//! selections, which may overlap.
 //!
-//! The kernels over one column, and the table rule they share with the join,
-//! are here; the equi-join and its build side are in `join.rs`.
+//! The kernels over one column, and the table rule they share with the others,
+//! are here; the group ids are in `group.rs`, the fold in `fold.rs`, the
+//! sums over selections in `fold/selections.rs`, the equi-join and its build
+//! side in `join.rs`.
 
+mod fold;
+mod group;
 mod join;
 
+pub use fold::{
+    FoldError, FoldValues, GroupFold, SelectionSums, Sums, fold_by_group, sum_selections,
+};
+pub use group::{GroupIds, group_ids};
 pub use join::{CodeGroups, equi_join_indices, join_count};
 
 use rustc_hash::{FxHashMap, FxHashSet};

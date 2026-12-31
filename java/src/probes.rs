@@ -17,7 +17,7 @@ use jni::sys::jlong;
 use jni::{Env, EnvUnowned};
 use vortex_rdf_core::{Keep, Probe, QuadColumn, Slot};
 
-use crate::convert::nullable;
+use crate::convert::{elements, nullable};
 use crate::exceptions::{call, call_without_env};
 use crate::{Failure, code};
 
@@ -47,7 +47,7 @@ pub(crate) fn java_probe(
     let terms = java_terms(env, terms)?;
     let narrowing = match narrowing.is_null() {
         true => None,
-        false => Some(java_spec(env, narrowing)?),
+        false => Some(elements(env, narrowing)?),
     };
     probe(&terms, codes, narrowing.as_deref())
 }
@@ -76,7 +76,7 @@ pub(crate) fn java_probes(
     terms: &JObjectArray<'_, JString<'_>>,
     specs: &JLongArray<'_>,
 ) -> Result<Vec<Probe>, Failure> {
-    probes(&java_terms(env, terms)?, &java_spec(env, specs)?)
+    probes(&java_terms(env, terms)?, &elements(env, specs)?)
 }
 
 /// Every term of a `String[]`, `None` for a `null`; none when no array came.
@@ -95,13 +95,6 @@ pub(crate) fn java_terms(
         env.delete_local_ref(term);
     }
     Ok(spellings)
-}
-
-/// Every `long` of a spec's array.
-fn java_spec(env: &Env<'_>, array: &JLongArray<'_>) -> Result<Vec<jlong>, Failure> {
-    let mut spec = vec![0; array.len(env)?];
-    array.get_region(env, 0, &mut spec)?;
-    Ok(spec)
 }
 
 /// The one probe a read takes: its pattern of four `terms` (none when it binds no term) and four `codes`, narrowed by

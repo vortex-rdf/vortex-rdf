@@ -12,8 +12,9 @@ use crate::decode::{PyQuad, Spelled, SpelledChunks, four_columns, spell, spell_c
 use crate::dict::TermDict;
 use crate::iterators::{
     Answers, CodeChunks, CodeColumns, ColumnChunks, NamedColumns, ProbeAnswers, QuadIterator,
-    chunk_columns, code_columns, every_column,
+    chunk_columns, code_columns, column_named, every_column,
 };
+use crate::kernels::U64Column;
 use crate::probes::{Position, narrowed_probe, parse_probes};
 use crate::serialize::{self, Document};
 use crate::{CancelToken, detached, py_err, raced};
@@ -395,6 +396,76 @@ impl VortexRdfStore {
             )
         })
         .map_err(py_err)
+    }
+
+    /// The least and the greatest code of `column` (`"s"`, `"p"`, `"o"` or
+    /// `"g"`) over the rows of the pattern's match, narrowed by `keep`,
+    /// `limit` and `offset` as for [`Self::count_quads`]: core's
+    /// [`CoreStore::probe_code_bounds`]. `None` is a match with no row, so a
+    /// store without a term dictionary raises `VortexRdfError`. With a
+    /// `cancel` token the read races it.
+    // The parameters are the Python signature: a pattern, the column read and
+    // the pattern's narrowing.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        s=None, p=None, o=None, g=None, *, column, keep=None, limit=None, offset=0, cancel=None
+    ))]
+    fn match_code_bounds(
+        &self,
+        py: Python<'_>,
+        s: Option<Position>,
+        p: Option<Position>,
+        o: Option<Position>,
+        g: Option<Position>,
+        column: &str,
+        keep: Option<&Bound<'_, PyAny>>,
+        limit: Option<usize>,
+        offset: usize,
+        cancel: Option<&Bound<'_, CancelToken>>,
+    ) -> PyResult<Option<(TermCode, TermCode)>> {
+        let probe = narrowed_probe([s, p, o, g], keep, limit, offset)?;
+        let column = column_named(column)?;
+        let token = token_of(cancel)?;
+        let store = Arc::clone(&self.store);
+        raced(py, token.as_ref(), || async move {
+            store.probe_code_bounds(&probe, column).await
+        })
+    }
+
+    /// The distinct codes of `column` over the rows of the pattern's match,
+    /// ascending, and the number of rows holding each, the match named and
+    /// narrowed as for [`Self::match_code_bounds`]: core's
+    /// [`CoreStore::probe_value_counts`], its buffers as two columns,
+    /// uncopied. Both are empty for a match with no row, and a store without
+    /// a term dictionary raises `VortexRdfError`. With a `cancel` token the
+    /// read races it.
+    // The parameters are the Python signature: a pattern, the column read and
+    // the pattern's narrowing.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        s=None, p=None, o=None, g=None, *, column, keep=None, limit=None, offset=0, cancel=None
+    ))]
+    fn match_value_counts(
+        &self,
+        py: Python<'_>,
+        s: Option<Position>,
+        p: Option<Position>,
+        o: Option<Position>,
+        g: Option<Position>,
+        column: &str,
+        keep: Option<&Bound<'_, PyAny>>,
+        limit: Option<usize>,
+        offset: usize,
+        cancel: Option<&Bound<'_, CancelToken>>,
+    ) -> PyResult<(U64Column, U64Column)> {
+        let probe = narrowed_probe([s, p, o, g], keep, limit, offset)?;
+        let column = column_named(column)?;
+        let token = token_of(cancel)?;
+        let store = Arc::clone(&self.store);
+        let (codes, counts) = raced(py, token.as_ref(), || async move {
+            store.probe_value_counts(&probe, column).await
+        })?;
+        Ok((U64Column::from(codes), U64Column::from(counts)))
     }
 
     /// What the store promises about a pattern's view before reading it

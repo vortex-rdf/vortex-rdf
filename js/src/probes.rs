@@ -1,7 +1,8 @@
 //! Read narrowing and probes from JS values: the `keep`, `limit` and
-//! `offset` options of `match`, `getQuads`, `matchCodes`, `countQuads` and
-//! `matchCodeChunks`, the chunk options of `matchCodeChunks` (`columns`,
-//! `batchRows`, `signal`), the options of `matchCodesMany`, and the probe
+//! `offset` options of `match`, `getQuads`, `matchCodes`, `countQuads`,
+//! `matchCodeBounds`, `matchValueCounts` and `matchCodeChunks`, the chunk
+//! options of `matchCodeChunks` (`columns`, `batchRows`, `signal`), the
+//! column of a read of one, the options of `matchCodesMany`, and the probe
 //! list of the `*Many` calls.
 //! Everything is parsed before any evaluation, so a malformed option or
 //! probe throws before the store is read: a value of the wrong type or shape
@@ -24,7 +25,8 @@ use crate::terms::pattern_probe;
 /// `batchRows`.
 pub(crate) const DEFAULT_BATCH_ROWS: usize = 8192;
 
-/// The options of `match`, `getQuads`, `matchCodes` and `countQuads`.
+/// The options of `match`, `getQuads`, `matchCodes`, `countQuads`,
+/// `matchCodeBounds` and `matchValueCounts`.
 const READ_OPTIONS: [&str; 3] = ["keep", "limit", "offset"];
 /// The options of `matchCodeChunks`.
 const CHUNK_OPTIONS: [&str; 6] = ["keep", "limit", "offset", "columns", "batchRows", "signal"];
@@ -64,9 +66,8 @@ impl Signal {
     }
 }
 
-/// The probe of `match`, `getQuads`, `matchCodes` and `countQuads`: the
-/// pattern `probe` narrowed by the `keep`, `limit` and `offset` of
-/// `options`.
+/// The probe of a read that takes [`READ_OPTIONS`]: the pattern `probe`
+/// narrowed by the `keep`, `limit` and `offset` of `options`.
 pub(crate) fn read_probe(probe: Probe, options: Option<&JsValue>) -> Result<Probe, JsValue> {
     let mut options = Fields::read(options, "options", "option", &READ_OPTIONS)?;
     narrowed(probe, &mut options)
@@ -315,23 +316,27 @@ fn chunk_columns(names: &JsValue) -> Result<Vec<QuadColumn>, JsValue> {
     }
     let mut wanted = [false; 4];
     for name in names.iter() {
-        let Some(name) = name.as_string() else {
-            return Err(js_type_err(format!(
-                "a column name is a string, got {}",
-                type_of(&name)
-            )));
-        };
-        let column = QuadColumn::from_name(&name).ok_or_else(|| {
-            js_type_err(format!(
-                "unknown column {name:?}: expected 's', 'p', 'o' or 'g'"
-            ))
-        })?;
-        wanted[column.index()] = true;
+        wanted[quad_column(&name)?.index()] = true;
     }
     Ok(QuadColumn::ALL
         .into_iter()
         .filter(|column| wanted[column.index()])
         .collect())
+}
+
+/// The column `name` names: `'s'`, `'p'`, `'o'` or `'g'`.
+pub(crate) fn quad_column(name: &JsValue) -> Result<QuadColumn, JsValue> {
+    let Some(name) = name.as_string() else {
+        return Err(js_type_err(format!(
+            "a column name is a string, got {}",
+            type_of(name)
+        )));
+    };
+    QuadColumn::from_name(&name).ok_or_else(|| {
+        js_type_err(format!(
+            "unknown column {name:?}: expected 's', 'p', 'o' or 'g'"
+        ))
+    })
 }
 
 /// The `signal` option: an `AbortSignal` (an object whose `aborted` is a

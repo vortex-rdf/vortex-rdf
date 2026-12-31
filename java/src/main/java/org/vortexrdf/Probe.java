@@ -9,7 +9,8 @@ import java.util.stream.Collectors;
  * A read of a store: a pattern of four positions, {@code (s, p, o, g)}, each free, bound to a term or bound to a term
  * code, and what to keep of its match. Every read of {@link VortexRdfStore} takes one: {@link VortexRdfStore#count},
  * {@link VortexRdfStore#countMany}, {@link VortexRdfStore#quads}, {@link VortexRdfStore#iterateQuads},
- * {@link VortexRdfStore#matchCodes} and {@link VortexRdfStore#matchCodeChunks}.
+ * {@link VortexRdfStore#matchCodes}, {@link VortexRdfStore#matchCodeChunks}, {@link VortexRdfStore#matchCodeBounds},
+ * {@link VortexRdfStore#matchValueCounts} and {@link VortexRdfStore#viewStatistics}.
  *
  * <p>A term is an N-Triples spelling, as in {@link VortexRdfStore}; the default graph is {@code ""}. A malformed term
  * raises {@link IllegalArgumentException} naming its position when the probe is read, and one with an unpaired

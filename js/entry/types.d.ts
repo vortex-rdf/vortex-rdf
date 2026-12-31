@@ -7,6 +7,9 @@ export {
     VortexRdfStore,
     serializeRdf,
     deserializeRdf,
+    groupIds,
+    foldByGroup,
+    sumSelections,
 } from '../pkg/web/vortex_rdf.js';
 export type {
     BuildOptions,
@@ -26,6 +29,10 @@ export type {
     ValueColumn,
     ValueArrays,
     CodeValues,
+    FoldValues,
+    FoldSums,
+    GroupFold,
+    SelectionSums,
     TypeSection,
     TermPredicate,
     FilterRanges,

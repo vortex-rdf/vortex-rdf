@@ -21,22 +21,27 @@ public final class CodeValues {
 	/** The most elements an array has: a JVM may refuse one within a few elements of {@link Integer#MAX_VALUE}. */
 	private static final int MAX_ARRAY = Integer.MAX_VALUE - 8;
 
-	/** The array a column's values cross in, and the accessor that hands it out. */
-	private enum Rows {
-		BOOLEANS("booleans", boolean[].class, 1),
-		LONGS("longs", long[].class, 1),
-		DECIMAL_WORDS("decimalWords", long[].class, 2),
-		FLOATS("floats", float[].class, 1),
-		DOUBLES("doubles", double[].class, 1),
-		INTS("ints", int[].class, 1),
-		SHORTS("shorts", short[].class, 1);
+	/**
+	 * The array a column's values cross in, or a fold's sums ({@link ValueSums}), the accessor that hands it out, and
+	 * the kind a fold's values cross by, which {@code java/src/folds.rs} spells too.
+	 */
+	enum Rows {
+		BOOLEANS(0, "booleans", boolean[].class, 1),
+		SHORTS(1, "shorts", short[].class, 1),
+		INTS(2, "ints", int[].class, 1),
+		LONGS(3, "longs", long[].class, 1),
+		DECIMAL_WORDS(4, "decimalWords", long[].class, 2),
+		FLOATS(5, "floats", float[].class, 1),
+		DOUBLES(6, "doubles", double[].class, 1);
 
+		private final int kind;
 		private final String accessor;
 		private final Class<?> type;
 		/** The array's elements a row. */
 		private final int width;
 
-		Rows(String accessor, Class<?> type, int width) {
+		Rows(int kind, String accessor, Class<?> type, int width) {
+			this.kind = kind;
 			this.accessor = accessor;
 			this.type = type;
 			this.width = width;
@@ -52,6 +57,25 @@ public final class CodeValues {
 				case DATE -> INTS;
 				case TZ_OFFSET -> SHORTS;
 			};
+		}
+
+		/** {@return the number {@link Native#foldByGroup} knows the array by} */
+		int kind() {
+			return kind;
+		}
+
+		/** {@return the name of the accessor that hands the array out} */
+		String accessor() {
+			return accessor;
+		}
+
+		/** {@return {@code array}, the answer to {@code call}; an array of another type or length is a fault} */
+		Object checked(String call, Object array, int length) {
+			if (!type.isInstance(array) || Array.getLength(array) != (long) width * length) {
+				throw new VortexException(call + ": the answer is no " + type.getSimpleName() + " of " + width
+						+ " per row for " + length + " rows");
+			}
+			return array;
 		}
 	}
 
@@ -76,13 +100,9 @@ public final class CodeValues {
 	 */
 	static CodeValues read(ValueColumn column, Object[] answer) {
 		Rows rows = Rows.of(column);
-		Object values = answer[0];
 		boolean[] validity = (boolean[]) answer[1];
 		int[] shape = (int[]) answer[2];
-		if (!rows.type.isInstance(values) || Array.getLength(values) != (long) rows.width * validity.length) {
-			throw new VortexException("values of " + column + ": the answer is no " + rows.type.getSimpleName() + " of "
-					+ rows.width + " per row for " + validity.length + " rows");
-		}
+		Object values = rows.checked("values of " + column, answer[0], validity.length);
 		if (column == ValueColumn.DECIMAL ? shape == null || shape.length != 2 : shape != null) {
 			throw new VortexException("values of " + column + ": a precision and a scale are answered for DECIMAL alone");
 		}
@@ -96,6 +116,21 @@ public final class CodeValues {
 			throw new IllegalArgumentException(rows + " rows of " + column + ", where one read holds at most " + most
 					+ ": read the codes in parts");
 		}
+	}
+
+	/** {@return the type of {@link #array}} */
+	Rows rows() {
+		return rows;
+	}
+
+	/** {@return the values as they crossed, a null row's 0 or {@code false}} */
+	Object array() {
+		return values;
+	}
+
+	/** {@return the scale of {@link ValueColumn#DECIMAL}, 0 for another column} */
+	int scaleOrZero() {
+		return shape == null ? 0 : shape[1];
 	}
 
 	/** {@return the column the values are read from} */
@@ -199,12 +234,14 @@ public final class CodeValues {
 	 */
 	public BigDecimal decimal(int row) {
 		long[] words = (long[]) values(Rows.DECIMAL_WORDS, "decimal");
-		if (!isValid(row)) {
-			return null;
-		}
+		return isValid(row) ? decimal(words, row, shape[1]) : null;
+	}
+
+	/** {@return the number of {@code scale} whose unscaled value is a row's two words, the low one first} */
+	static BigDecimal decimal(long[] words, int row, int scale) {
 		BigInteger low = BigInteger.valueOf(words[2 * row]).and(WORD);
 		BigInteger high = BigInteger.valueOf(words[2 * row + 1]);
-		return new BigDecimal(high.shiftLeft(Long.SIZE).add(low), shape[1]);
+		return new BigDecimal(high.shiftLeft(Long.SIZE).add(low), scale);
 	}
 
 	/**

@@ -4,9 +4,10 @@
 //! field), sorted by spelling, the row order of the stores without a dictionary; `quads.nq`, the same quads as an
 //! N-Quads file; `long.vortex`, 10,000 quads of one predicate in the default graph, longer than a default batch;
 //! the filter tests' stores (`numbers.vortex`, `people.vortex`, `texts.vortex`) with `filters.tsv`, what their
-//! dictionaries answer for every filter case over every code ([`common::FilterCase::line`]); and
+//! dictionaries answer for every filter case over every code ([`common::FilterCase::line`]);
 //! `typed-terms.vortex`, core's typed terms ([`common::typed_terms`]), whose sections and code ranges the Java
-//! tests hold written out.
+//! tests hold written out; and `repeats-copy.vortex` and `repeats-reference.vortex`, quads whose objects repeat
+//! ([`common::repeats`]).
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -59,4 +60,7 @@ fn main() {
     std::fs::write(dir.join("filters.tsv"), filters).expect("write the filter answers");
     let (built, quads) = common::typed_terms();
     common::write(&dir, &built, &quads);
+    for (built, quads) in common::repeats() {
+        common::write(&dir, &built, &quads);
+    }
 }

@@ -1082,6 +1082,7 @@ buffer can be sliced without copying.
 | `FIRST_PIECE_PART` | 4 | [`spread.rs`](../core/src/store/scan/spread.rs#L145) | the part of a morsel a spreading compare's caller answers alone before leasing helpers |
 | `FIRST_PIECE_ROWS` | 8192 | [`pieces.rs`](../core/src/store/scan/pieces.rs#L19) | the first piece of a residual compare left pending, of a file filter's early-exit loop, and of a window of an unlocated served file run's first rows, each piece after four times the one before; a compare over this many rows or fewer runs at once, at the match or at the keep that narrows it |
 | `CHAIN_MIN_ROWS` | 1024 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L297) | the narrowest pending run whose match, built for its rows or a probe's keeps, names its pattern, so that a match chained on its view is one match of both patterns, and a subject set kept on a by-reference run is located in the base ([§10](#10-chained-matches)) |
+| `ROWS_PER_SEARCHED_CODE` | 750 | [`located/aggregate.rs`](../core/src/store/query/located/aggregate.rs#L198) | the rows a code from which a sorted run's value counts are taken from its boundaries: a search a code, about 0.65 µs, costs less than a pass over its rows, about 0.9 ns each ([§15.6](#156-a-columns-bounds-and-value-counts)) |
 
 The point-read thresholds (`LOCATED_POINT_READ_MAX_ROWS`,
 `SCATTERED_POINT_READ_MAX_ROWS`, `EAGER_RID_READ_MAX_ROWS`, `POINT_READ_ROWS`,
@@ -1232,6 +1233,7 @@ Order matters. Taking the first row **before** the keep would select
 | Take a page after filtering | [`window`](../core/src/store/query/window.rs) |
 | Stop after enough matches, or the first one | [`size_capped` or `exists`](../core/src/store/read/count.rs) |
 | Evaluate several patterns | [Batches](#153-batches) |
+| Take the bounds or the value counts of one column | [`probe_code_bounds` or `probe_value_counts`](#156-a-columns-bounds-and-value-counts) |
 | Test term values without decoding every row | [Dictionary predicates](#154-predicates-and-the-dictionary-handle) |
 
 ### 15.1 `keep` — a code set or range per column
@@ -1387,7 +1389,7 @@ report `pending_filter` and the previous upper bound.
 - A full read, export, chained match or split into multiple partitions
   resolves waiting keeps once for the view and its clones.
 - A [probe](#153-batches) can turn a single allowed code on a free
-  subject, predicate or object into a [pattern binding](../core/src/store/query/batch.rs#L452 "keep_bindings")
+  subject, predicate or object into a [pattern binding](../core/src/store/query/batch.rs#L573 "keep_bindings")
   only when that preserves both rows and order. It can apply lookups
   before testing the remaining keeps together. An early stop is valid
   only after all conditions on the rows have been checked.
@@ -1739,11 +1741,11 @@ choice before a later `window` is known.
 A full count does not need rows in order. If no checks remain, it adds
 the lengths of the [listed runs](../core/src/store/query/located/listed/listing.rs#L492 "listed_rows")
 without reading or sorting row IDs. Otherwise, it can
-[check runs separately](../core/src/store/query/located/run/window.rs#L368 "runs_worth_walking")
+[check runs separately](../core/src/store/query/located/run/window.rs#L383 "runs_worth_walking")
 when they average at least 64 rows, or 128 when a bitmap can merge them.
 It merges shorter runs first. Runs still in the index can be read in place
 if they average at least
-[`WALKED_IN_PLACE_RUN_ROWS`](../core/src/store/query/located/run/window.rs#L509)
+[`WALKED_IN_PLACE_RUN_ROWS`](../core/src/store/query/located/run/window.rs#L524)
 rows. This avoids building a list of row IDs.
 
 For a reference index slice, an in-memory count can
@@ -1751,6 +1753,102 @@ For a reference index slice, an in-memory count can
 and check runs in place when they average at least 512 rows. On file,
 merging first avoids reading the same base leaves for many runs. A
 window, stream or capped count also merges first to preserve order.
+
+### 15.6 A column's bounds and value counts
+
+[`probe_code_bounds`](../core/src/store/query/batch.rs#L326)`(&Probe, column)`
+answers the least and the greatest code of one column over a probe's rows,
+its keeps and window applied: those of the column `probe_codes` reads,
+`None` where it has no row. Codes rank the terms by type and then by value
+([file-format.md §5.1](file-format.md#51-the-order)), so over the valued codes
+of one type section this is a `MIN` and a `MAX`, with no term decoded. Every
+probe, keep, window and column has an answer; the probe and the column decide
+what it costs. A window of no row answers `None` at once, nothing looked up.
+Otherwise the first of these that applies answers:
+
+| The probe and the column | Read | Cost |
+|---|---|---|
+| the pattern binds the column to a code, given as one or looked up from its term, or a keep of one code bound to it does ([§15.1](#combining-keeps)) | `count_probe` of the window cut to one row: the bound code twice where that row is there | the count's, as far as the window's first row |
+| a sorted table's run with nothing left to check, the column the one it sorts, the key after its bound prefix (`o` of `?p??` in `index:posg`, `p` of `s???` and `o` of `sp??` in the quad table) | the codes at the two ends of the window ([`RunEnds`](../core/src/store/query/located/aggregate.rs#L229)) | the searches that locate the run, and two rows of one column, whatever the run's length |
+| a reference run with nothing left to check over a base sorted by subject, the column `s` | the row ids at the two ends of the window, then the subjects at those two rows | the same, and two row ids |
+| anything else | a pass over that column alone ([`bounds`](../core/src/store/query/batch/column_pass.rs#L16)), in chunks of 65,536 rows ([`PASS_ROWS`](../core/src/store/query/located/aggregate.rs#L26)): a located run's, as `probe_code_chunks` streams it, or the general match's view's | every row of the window, one column of it, beside the checks and keeps that find the rows |
+
+A probe's terms are looked up as codes only on a view a located run can read,
+one that selects every row. On a view narrowed to some rows, or with locating
+off (`VORTEX_RDF_LOCATE=0`), a probe binding a term keeps it and takes the
+pass whether or not it binds the column: every row of its window is read, not
+the first alone.
+
+A run has nothing left to check where its bound slots are a prefix of its
+table's key and its keeps are applied whole. A range, or a set of one code or
+of consecutive codes, on the slot the run sorts narrows it to a shorter run,
+and a subject range over a base sorted by subject cuts a reference run to the
+positions listing the range's rows; the ends of what is left are then the
+answer's. A run that ascends in the column, with no keep left to test, asks
+the base's statistics before its ends are given up, so a check every row
+passes (a bound graph that every quad is in) leaves it its ends too. Any other
+run asks them only as its pass needs them, as `probe_code_chunks` does: a
+first window its first rows fill asks nothing. A keep left to test, a check
+its rows decide, or a list of rows merged from another index takes the pass.
+
+A reference index has ends for subjects alone
+([`ends_in`](../core/src/store/query/located/aggregate.rs#L208)).
+`index:ref-p` lists a predicate's rows by row id, which is the quad table's
+order: over a base sorted by subject the run's first row holds the least
+subject and its last the greatest, but its objects start again with each
+subject, and no table a reference store holds sorts a predicate's objects. So
+the objects' bounds of `?p??` take a pass by reference, and two rows' codes by
+copy.
+
+[`probe_value_counts`](../core/src/store/query/batch.rs#L378)`(&Probe, column)`
+answers the distinct codes of the column over the same rows, ascending, each
+beside the number of rows holding it: the kernel `value_counts` of the column
+`probe_codes` reads, sorted by code, and two empty columns where it has no
+row. That is a `COUNT` by value, with no row handed out. It opens as the
+bounds do: a window of no row is answered at once, and a column the pattern
+binds holds the bound code alone, its rows counted by `count_probe`. A run
+with nothing left to check that ascends in the column along a sorted table is
+read at its boundaries or passed over, whichever costs less, and any other
+probe's rows are passed over:
+
+| The run and the column | Read | Cost |
+|---|---|---|
+| a sorted table's run with nothing left to check, the column the one it sorts, of `ROWS_PER_SEARCHED_CODE` (750) rows or more for each code it may hold | from the window's first position, the end of the code's rows by a search of the rest of the window, then the code there, to the window's end ([`counts`](../core/src/store/query/located/aggregate.rs#L264)) | a search and a row a code, whatever the rows |
+| anything else, a reference run's subjects too | a pass over that column alone ([`value_counts`](../core/src/store/query/batch/column_pass.rs#L34)), in chunks of 65,536 rows | every row of the window, one column of it, beside the checks and keeps that find the rows |
+
+The codes a run may hold are not counted first, but bounded
+([`counts_at_boundaries`](../core/src/store/query/located/aggregate.rs#L137)):
+by the window's rows, by the codes from the one at its first position to the
+one at its last, and, for `s` or `o` under a bound predicate, by the subjects
+or objects the store counts for that predicate, where it holds the counts. A
+window of fewer rows than one code's search is worth takes the pass at once,
+with no end read and no statistics asked; a longer one asks them first, as
+the bounds do, and passes where they leave a check. So 9,000 rows of 9 objects
+by copy take 9 searches, 2,000 rows of 4 objects a pass once their ends are
+read, and 300 rows of 100 objects a pass at once. A search that
+crosses a leaf without a probe leaves the whole window to the pass, which
+answers the same.
+
+The pass counts a run of equal codes at a time, across the ends of its
+chunks. While the codes ascend, each run goes on with the last code or
+follows it, and nothing is hashed: a sorted run's column, or a predicate's
+subjects by reference. From the first code that descends (a predicate's
+objects by reference, its subjects by copy) the codes so far move to a hash
+map, the later runs are added to it, and the end sorts it by code. Its memory
+follows the distinct codes, not the rows.
+
+On a file-backed store both reads yield to the runtime as they go, for a
+mapped file's segments never keep one waiting: a pass between chunks, once it
+has passed 65,536 rows since its last yield
+([`paced`](../core/src/store/scan/column_reads.rs#L132)), whether the chunks are
+a located run's or the general match's, and the boundaries between codes, each
+code counted as `ROWS_PER_SEARCHED_CODE` rows. A cancel raced with the read
+lands there, and its worker runs other tasks. The rows a pass counts are the
+match's, those it is handed: the rows a run's checks test and reject are not
+counted, so a located run whose checks pass few of the rows they test is walked
+with few yields or none, as `probe_codes` and the counts walk it. A read of one
+block or less returns on its first poll, and in memory no read yields, whatever
+its size.
 
 ## 16. Source map
 
@@ -1788,10 +1886,11 @@ window, stream or capped count also merges first to preserve order.
 | `empty_view` | [`core/src/store/mod.rs`](../core/src/store/mod.rs) |
 | `size`, `size_capped`, `exists`, `selection_count` | [`core/src/store/read/count.rs`](../core/src/store/read/count.rs) |
 | `Probe` (with `Probe::parse`, `Probe::from_slots`), `count_many`, `default_lookahead`, `run_probe`, `count_probe` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs), [`batch/probe.rs`](../core/src/store/query/batch/probe.rs) |
+| `probe_code_bounds`, `probe_value_counts`: a run's two ends and its boundaries (`LocatedColumn`), and the passes over a column | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs), [`located/aggregate.rs`](../core/src/store/query/located/aggregate.rs), [`batch/column_pass.rs`](../core/src/store/query/batch/column_pass.rs) |
 | `DictReader`, `DictSnapshot`, `sections`, `prefix_range`, tolerant `encode` | [`core/src/store/layouts/dictionary/handles.rs`](../core/src/store/layouts/dictionary/handles.rs), [`order/sections.rs`](../core/src/store/layouts/dictionary/order/sections.rs), [`order/key.rs`](../core/src/store/layouts/dictionary/order/key.rs), [`term_dict.rs`](../core/src/store/layouts/dictionary/term_dict.rs) |
 | `TermPredicate`, `Verdict`, `KindRanges`, the verdict rules, the regex subset | [`core/src/store/layouts/dictionary/predicates/mod.rs`](../core/src/store/layouts/dictionary/predicates/mod.rs), [`numeric.rs`](../core/src/store/layouts/dictionary/predicates/numeric.rs), [`temporal.rs`](../core/src/store/layouts/dictionary/predicates/temporal.rs), [`literal.rs`](../core/src/store/layouts/dictionary/predicates/literal.rs), [`text.rs`](../core/src/store/layouts/dictionary/predicates/text.rs), [`regex_filter/mod.rs`](../core/src/store/layouts/dictionary/predicates/regex_filter/mod.rs) |
 | The RDF/XSD datatype IRIs the predicates and the TypedObject layout share | [`core/src/common/vocab.rs`](../core/src/common/vocab.rs) |
-| Column kernels (`distinct_first_seen`, `value_counts`, `take`, `equi_join_indices`) | [`core/src/columns/mod.rs`](../core/src/columns/mod.rs), [`join.rs`](../core/src/columns/join.rs) |
+| Column kernels (`distinct_first_seen`, `value_counts`, `take`, `group_ids`, `fold_by_group`, `sum_selections`, `equi_join_indices`) | [`core/src/columns/mod.rs`](../core/src/columns/mod.rs), [`group.rs`](../core/src/columns/group.rs), [`fold.rs`](../core/src/columns/fold.rs), [`fold/selections.rs`](../core/src/columns/fold/selections.rs), [`join.rs`](../core/src/columns/join.rs) |
 | `join_count`: a join's pair count, from the counting pass alone, no pair allocated | [`core/src/columns/join.rs`](../core/src/columns/join.rs) |
 | The `max_pairs` cap of `equi_join_indices` and `CodeGroups`: a pair count past it is refused before any output is allocated, as `Err(pairs)` (`JoinTooLarge` in Python) | [`core/src/columns/join.rs`](../core/src/columns/join.rs) |
 | `CodeGroups` (`build`, `count`, `join`): the right key column grouped by code once and probed by any number of left slices | [`core/src/columns/join.rs`](../core/src/columns/join.rs) |
