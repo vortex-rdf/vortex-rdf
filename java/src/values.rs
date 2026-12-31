@@ -62,11 +62,20 @@ pub(crate) fn java_values<'local>(
 }
 
 /// Each value's two 64-bit words, the low one first.
-fn words(values: &[i128]) -> Vec<i64> {
+pub(crate) fn words(values: &[i128]) -> Vec<i64> {
     values
         .iter()
         .flat_map(|&value| [value as i64, (value >> 64) as i64])
         .collect()
+}
+
+/// The values whose [`words`] are `words`; `None` for an odd number of them.
+pub(crate) fn joined(words: &[i64]) -> Option<Vec<i128>> {
+    let (pairs, []) = words.as_chunks::<2>() else {
+        return None;
+    };
+    let value = |&[low, high]: &[i64; 2]| i128::from(high) << 64 | i128::from(low as u64);
+    Some(pairs.iter().map(value).collect())
 }
 
 #[cfg(test)]
@@ -81,6 +90,14 @@ mod tests {
             [-50, -1, 125, 0, 1_864_712_049_423_024_078, 542]
         );
         assert_eq!(words(&[]), Vec::<i64>::new());
+    }
+
+    /// The words of values join to the values again, a low word whose top bit is set among them; half a value is none.
+    #[test]
+    fn joined_words_are_the_values() {
+        let values = [-50, 125, i128::from(u64::MAX), i128::MIN, i128::MAX, -1, 0];
+        assert_eq!(joined(&words(&values)).unwrap(), values);
+        assert_eq!(joined(&[1, 0, 2]), None);
     }
 
     /// A name no column has is a fault of the binding.

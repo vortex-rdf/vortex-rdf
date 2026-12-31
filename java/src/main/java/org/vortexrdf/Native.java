@@ -172,6 +172,24 @@ final class Native {
 	/** {@link #valuesOfCodes} for the codes {@code start} to {@code end}, exclusive, neither negative. */
 	static native Object[] valuesOfRange(long handle, String column, long start, long end);
 
+	/** {ids, firstRows}: the group of each row of key columns, none of them null, and the first row of each group. */
+	static native long[][] groupIds(long[][] columns);
+
+	/**
+	 * The partials of {@code groups} groups, not negative, which {@link GroupFold#read} reads: {counts, nulls, least,
+	 * greatest (long[] each, -1 for no row); the sums, in the array of the values' type, two longs a sum for a decimal,
+	 * the low word first, null for a type with none; which sums are wrapped (boolean[])}. The values cross as the array
+	 * of their type beside its {@link CodeValues.Rows#kind}, a null validity saying that every row holds one.
+	 */
+	static native Object[] foldByGroup(Object values, int kind, boolean[] validity, long[] groupIds, int groups);
+
+	/**
+	 * The partials of row selections, which {@link SelectionSums#read} reads: {counts, nulls, the sums, which of them
+	 * are wrapped}, the values and each column of the answer as in {@link #foldByGroup}.
+	 */
+	static native Object[] sumSelections(Object values, int kind, boolean[] validity, long[] rows, long[] offsets,
+			boolean allBut);
+
 	/**
 	 * Writes the first {@code maxRows} rows one probe keeps, at most, as {@code (s, p, o, g)} codes in native byte order,
 	 * from the start of the direct buffer; the rows written.

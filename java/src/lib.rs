@@ -1,6 +1,6 @@
 //! JNI entry points for `org.vortexrdf.Native`, the package-private native methods behind the public
-//! `org.vortexrdf` classes. Thin: every function converts its arguments, calls [`engine::Store`] inside
-//! [`call`], and returns its answer; an error or a panic becomes a Java exception
+//! `org.vortexrdf` classes. Thin: every function converts its arguments, calls [`engine::Store`], or a kernel that
+//! holds no store ([`folds`]), inside [`call`], and returns its answer; an error or a panic becomes a Java exception
 //! ([`ThrowJavaException`](exceptions::ThrowJavaException)) and never unwinds into the JVM. The calls a query makes
 //! most attach no `Env` ([`call_without_env`]): a search or count by codes, a stream's next codes, and a term's
 //! encode or decode.
@@ -23,6 +23,7 @@
 mod convert;
 pub mod engine;
 mod exceptions;
+mod folds;
 mod handles;
 pub mod payload;
 mod predicates;
@@ -41,7 +42,9 @@ use engine::Store;
 use exceptions::{call, call_without_env};
 use handles::{OPEN_HANDLES, Stream, cancel_token, store, token_of};
 use jni::EnvUnowned;
-use jni::objects::{JByteArray, JByteBuffer, JClass, JLongArray, JObject, JObjectArray, JString};
+use jni::objects::{
+    JBooleanArray, JByteArray, JByteBuffer, JClass, JLongArray, JObject, JObjectArray, JString,
+};
 use jni::sys::{jboolean, jbyteArray, jint, jlong};
 use payload::Pace;
 use probes::{call_with_probe, java_probe, java_probes};
@@ -500,7 +503,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_filterCodes<'local>(
     _: JClass<'local>,
     h: jlong,
     texts: JObjectArray<'local, JString<'local>>,
-    as_str: jni::objects::JBooleanArray<'local>,
+    as_str: JBooleanArray<'local>,
     codes: JLongArray<'local>,
 ) -> JObjectArray<'local, JObject<'local>> {
     call(&mut env, |env| {
@@ -527,7 +530,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_filterRanges<'local>(
     _: JClass<'local>,
     h: jlong,
     texts: JObjectArray<'local, JString<'local>>,
-    as_str: jni::objects::JBooleanArray<'local>,
+    as_str: JBooleanArray<'local>,
 ) -> JObjectArray<'local, JObject<'local>> {
     call(&mut env, |env| {
         let predicate = predicates::java_predicate(env, &texts, &as_str, "filterRangesAll")?;
@@ -643,6 +646,53 @@ pub extern "system" fn Java_org_vortexrdf_Native_valuesOfRange<'local>(
         let column = values::column(&column.try_to_string(env)?)?;
         let read = store(h).values_of_range(column, start as u64..end as u64)?;
         values::java_values(env, column, &read)
+    })
+}
+
+/// The groups of the rows of key columns, `{ids, firstRows}` ([`folds::java_group_ids`]).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_groupIds<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    columns: JObjectArray<'local, JLongArray<'local>>,
+) -> JObjectArray<'local, JLongArray<'local>> {
+    call(&mut env, |env| folds::java_group_ids(env, &columns))
+}
+
+/// The partials of each of `groups` groups of `values`, an array of the type `kind` names, as
+/// [`folds::java_fold_by_group`] lays them out: `groupIds` holds each row's group, and `validity`, unless `null`, is
+/// false for each null row.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_foldByGroup<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    values: JObject<'local>,
+    kind: jint,
+    validity: JBooleanArray<'local>,
+    group_ids: JLongArray<'local>,
+    groups: jint,
+) -> JObjectArray<'local, JObject<'local>> {
+    call(&mut env, |env| {
+        folds::java_fold_by_group(env, values, kind, &validity, &group_ids, groups)
+    })
+}
+
+/// The partials of selections of the rows of `values`, which cross as in [`Java_org_vortexrdf_Native_foldByGroup`], as
+/// [`folds::java_sum_selections`] lays them out: selection `i` lists `rows[offsets[i]..offsets[i + 1]]`, and is those
+/// rows or, with `allBut`, every row but those.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_sumSelections<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    values: JObject<'local>,
+    kind: jint,
+    validity: JBooleanArray<'local>,
+    rows: JLongArray<'local>,
+    offsets: JLongArray<'local>,
+    all_but: jboolean,
+) -> JObjectArray<'local, JObject<'local>> {
+    call(&mut env, |env| {
+        folds::java_sum_selections(env, values, kind, &validity, &rows, &offsets, all_but)
     })
 }
 

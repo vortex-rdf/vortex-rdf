@@ -53,6 +53,16 @@ pub(crate) fn java_payload<'local>(
     Ok(array)
 }
 
+/// Every element of a Java array.
+pub(crate) fn elements<T: TypeArray + Default>(
+    env: &Env<'_>,
+    array: &JPrimitiveArray<'_, T>,
+) -> Result<Vec<T>, Failure> {
+    let mut values = vec![T::default(); array.len(env)?];
+    array.get_region(env, 0, &mut values)?;
+    Ok(values)
+}
+
 /// A Java array of `values`.
 pub(crate) fn java_array<'local, T: TypeArray>(
     env: &mut Env<'local>,

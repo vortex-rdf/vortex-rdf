@@ -17,6 +17,7 @@ use jni::objects::{JBooleanArray, JLongArray, JObjectArray, JString};
 use vortex_rdf_core::{CaseMap, TermCode, TermPredicate, TextOptions, VortexRdfError};
 
 use crate::Failure;
+use crate::convert::elements;
 use crate::probes::java_terms;
 
 /// The refusal of a spec `TermDictionary.java` never sends.
@@ -31,9 +32,7 @@ pub(crate) fn java_predicate(
     call: &str,
 ) -> Result<TermPredicate, Failure> {
     let texts = java_terms(env, texts)?;
-    let mut as_strs = vec![false; as_str.len(env)?];
-    as_str.get_region(env, 0, &mut as_strs)?;
-    predicate(&texts, &as_strs, call)
+    predicate(&texts, &elements(env, as_str)?, call)
 }
 
 /// The term codes of a call's `long`s, the candidates of a filter or the codes `valuesOfCodes` reads; a negative one is
@@ -42,9 +41,7 @@ pub(crate) fn java_candidates(
     env: &Env<'_>,
     codes: &JLongArray<'_>,
 ) -> Result<Vec<TermCode>, Failure> {
-    let mut longs = vec![0; codes.len(env)?];
-    codes.get_region(env, 0, &mut longs)?;
-    candidates(&longs)
+    candidates(&elements(env, codes)?)
 }
 
 /// The predicate of its members' strings, four each, and their `asStr` booleans: one member bare, several as their

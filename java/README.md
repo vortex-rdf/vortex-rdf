@@ -220,6 +220,33 @@ for (TypeSection section : dict.sections().sectionsOfClass(TermClass.NUMERIC)) {
 - A `DECIMAL` is a signed 128-bit whole number of 10^-`scale()`: `decimal(row)` is the exact `BigDecimal`, `null` at a null row, and `decimalWords()` the numbers themselves, two longs a row, the low word first.
 - A code outside the dictionary, a negative one or a reversed range raises `IllegalArgumentException`, and so does a read of more rows than an array holds: 2147483639, or 1073741819 for `DECIMAL`. Read such a range in parts.
 
+## Grouping rows and folding their values
+
+`Columns` holds the kernels of a grouped aggregate, static calls that run over whole columns in native code: `groupIds` numbers the rows of one or more key columns by group, as first seen, and `foldByGroup` folds a value a row into the partials of each group. With the subjects and objects of a match in a `long[]` each, this is `SELECT ?s (SUM(?o) AS ?sum) (MIN(?o) AS ?min) ... GROUP BY ?s` over integers:
+
+```java
+GroupIds keys = Columns.groupIds(subjects);                                     // groupIds(subjects, graphs) groups by both
+CodeValues numbers = dict.valuesOfCodes(ValueColumn.INT, objects);              // a value a row, null where it is no integer
+GroupFold fold = Columns.foldByGroup(numbers, keys.ids(), keys.groups());
+long[] sums = fold.sums().get().longs();                                        // empty for a type with no sum
+for (int group = 0; group < fold.length(); group++) {
+    long subject = subjects[(int) keys.firstRows()[group]];                     // the group's key
+    if (fold.counts()[group] > 0) {                                             // else no row of it holds a value
+        long min = objects[(int) fold.least()[group]];                          // the code of its least value
+        System.out.println(subject + " " + sums[group] + " " + min);
+    }
+}
+// Sums over lists of rows, which may overlap, or over every row but each list: here all but row 0, then all but 1 and 2.
+SelectionSums others = Columns.sumSelections(numbers, new long[] { 0, 1, 2 }, new long[] { 0, 1, 3 }, true);
+```
+
+- The values are a `CodeValues`, whose own validity applies, or computed ones in a `long[]`, a `float[]` or a `double[]` beside a `boolean[]` validity, `null` where every row holds a value. A decimal is folded as the `CodeValues` that holds it: its words in a `long[]` would be summed as integers.
+- A row is null where its validity is `false` or its value is NaN, and counts in `nulls()` alone. `least()` and `greatest()` are rows, the first of equal values, `-1` for a group with no value.
+- `sums()` is a `ValueSums`, read by the accessor of the values' type as a `CodeValues` is (`longs()`, `floats()`, `doubles()`, or `decimal(row)` and `decimalWords()` with the values' `scale()`), and empty for booleans, dates and timezone offsets. A float sum adds in row order in the values' own type. An integer sum wraps, and `overflowed()` is `true` where the exact sum does not fit, so sum that group again as a `BigInteger`.
+- `sumSelections(values, rows, offsets, allBut)` answers the counts, nulls and sums, by the same rules, of selections of rows: selection `i` is the rows `rows[offsets[i]]` to `rows[offsets[i + 1]]`, exclusive, a float sum adding them in the order listed, or with `allBut` every row but those, which then ascend.
+- They are partials: promoting one datatype to another, dividing an `AVG` and what an unbound operand does to its group stay with the caller.
+- What does not fit together (lengths that differ, a group id not below `groups`, a row the values do not have) raises `IllegalArgumentException`.
+
 ## Streaming a match
 
 `quads` returns a whole match at once, read to the end. `iterateQuads` reads it a chunk at a time instead, so a long match never sits in memory whole and a caller that stops early reads no more of it:

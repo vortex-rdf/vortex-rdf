@@ -213,9 +213,9 @@ sections, each of which has its `index`.
 | `DictReader::values_of_codes` | `TermDict.values_of_codes(column, codes)` → `CodeValues` (a buffer, `validity`, `to_list()`) | `TermDictionary.valuesOfCodes(column, codes)` → `CodeValues` (an array by the column's type, `validity()`, `decimal(row)`) | `TermDict.valuesOfCodes(column, codes)` → `CodeValues` (a typed array by the column's type, `validity`) |
 | `DictReader::values_of_range` | `TermDict.values_of_range(column, codes)` → `CodeValues` | `TermDictionary.valuesOfRange(column, range)` → `CodeValues` | `TermDict.valuesOfRange(column, range)` → `CodeValues` |
 | `Keep::ranges` | a list of ranges in `keep` | `Probe.keepRanges(position, ranges)` | an array of ranges in `keep` |
-| `columns::group_ids` | `U64Column.group_ids(*others)` → `(ids, first_rows)` | not exposed | not exposed |
-| `columns::fold_by_group` | `fold_by_group(values, group_ids, groups, *, validity=None)` → `GroupFold` (`sums` a `ValueSums`, or `None`) | not exposed | not exposed |
-| `columns::sum_selections` | `sum_selections(values, rows, offsets, *, all_but=False, validity=None)` → `SelectionSums` | not exposed | not exposed |
+| `columns::group_ids` | `U64Column.group_ids(*others)` → `(ids, first_rows)` | `Columns.groupIds(columns...)` → `GroupIds` (`ids()`, `firstRows()`, `groups()`) | not exposed |
+| `columns::fold_by_group` | `fold_by_group(values, group_ids, groups, *, validity=None)` → `GroupFold` (`sums` a `ValueSums`, or `None`) | `Columns.foldByGroup(values, groupIds, groups)`, of an array `(values, validity, groupIds, groups)` → `GroupFold` (`sums()` an `Optional<ValueSums>`) | not exposed |
+| `columns::sum_selections` | `sum_selections(values, rows, offsets, *, all_but=False, validity=None)` → `SelectionSums` | `Columns.sumSelections(values, rows, offsets, allBut)`, of an array `(values, validity, rows, offsets, allBut)` → `SelectionSums` | not exposed |
 | `VortexRdfStore::probe_code_bounds` | `match_code_bounds(s, p, o, g, *, column, …)` → `(least, greatest)`, or `None` | not exposed | not exposed |
 | `VortexRdfStore::probe_value_counts` | `match_value_counts(s, p, o, g, *, column, …)` → `(codes, counts)` | not exposed | not exposed |
 
