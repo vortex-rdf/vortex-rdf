@@ -377,7 +377,7 @@ directory, removed when the stream is dropped:
 | `rank_of_N.bin` | none | per id of the batch, its term's rank in the batch: `u32` |
 | `terms_merged_N.bin` (a pre-merge's) | none | length `u32`, the term's bytes, its batch `u32`, its rank there `u32` |
 | `granks.bin` | none | per batch, per rank in it, the term's global rank: `u64` |
-| `dict_windows.bin` | none | the dictionary's FSST windows, each in Vortex's array serialization, then the values of its valued terms, a column after another: a byte a boolean, 8 an `int`, 16 a `decimal` (units of 10^-18), 4 a `float`, 8 a `double` or a `number` |
+| `dict_windows.bin` | none | the dictionary's FSST windows, each in Vortex's array serialization, then the values of its valued terms, a column after another: a byte a boolean, 8 an `int`, 16 a `decimal` (units of 10^-18), 4 a `float`, 8 a `double`, a `number` or a `datetime`, 4 a `date`, 2 a `tz_offset` |
 | `term_blocks.bin` | none | blocks of 64 terms: their count `u32`, offsets `u32` (one more than the terms), the FSST codes |
 | `term_blocks_index.bin` | none | where each block starts, then where the last ends: `u64` |
 
