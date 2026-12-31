@@ -33,14 +33,128 @@ pub(super) fn seeded() -> impl FnMut() -> u64 {
 pub(super) const ROWS: usize = 1000;
 const GROUPS: usize = 19;
 
+/// The sums of a fold and its flags, and each group's or selection's values
+/// that are not null, in the order they are added.
+pub(super) type Folded<V> = (Sums, Vec<bool>, Vec<Vec<V>>);
+
+/// A column of [`ROWS`] seeded values of each type.
+pub(super) struct SeededColumns {
+    pub(super) bools: Vec<bool>,
+    /// Few enough values that a group holds one more than once.
+    pub(super) i16s: Vec<i16>,
+    pub(super) i32s: Vec<i32>,
+    /// Over the whole range of 64 bits, so some totals do not fit.
+    pub(super) i64s: Vec<i64>,
+    /// Past 64 bits, of either sign, with every total within 128.
+    pub(super) i128s: Vec<i128>,
+    /// Magnitudes from 1e-8 to 1e16 of either sign, every seventh row NaN.
+    pub(super) f64s: Vec<f64>,
+    /// The 64-bit floats, rounded.
+    pub(super) f32s: Vec<f32>,
+}
+
+/// The seeded columns, the same on every run. The tests of the selections use
+/// them too, with the checks of their sums below.
+pub(super) fn seeded_columns() -> SeededColumns {
+    let mut next = seeded();
+    let bools = (0..ROWS).map(|_| next() % 2 == 1).collect();
+    let i16s = (0..ROWS).map(|_| (next() % 40) as i16 - 20).collect();
+    let i32s = (0..ROWS).map(|_| next() as i32 - (1 << 30)).collect();
+    let i64s = (0..ROWS)
+        .map(|_| ((next() << 33) ^ (next() << 10)) as i64)
+        .collect();
+    let i128s = (0..ROWS)
+        .map(|_| {
+            let wide = (i128::from(next()) << 69) | (i128::from(next()) << 30);
+            if next().is_multiple_of(2) {
+                wide
+            } else {
+                -wide
+            }
+        })
+        .collect();
+    let f64s: Vec<f64> = (0..ROWS)
+        .map(|row| {
+            let digits = 1.0 + (next() % 9_000_000) as f64 / 1e6;
+            let size = digits * 10f64.powi((next() % 24) as i32 - 8);
+            let signed = if next().is_multiple_of(2) {
+                size
+            } else {
+                -size
+            };
+            if row % 7 == 0 { f64::NAN } else { signed }
+        })
+        .collect();
+    let f32s = f64s.iter().map(|&v| v as f32).collect();
+    SeededColumns {
+        bools,
+        i16s,
+        i32s,
+        i64s,
+        i128s,
+        f64s,
+        f32s,
+    }
+}
+
+/// Checks that a type with no sum has none, and no flag.
+pub(super) fn check_no_sums<V>((sums, overflowed, kept): Folded<V>) {
+    assert_eq!((sums, overflowed), (Sums::None, vec![false; kept.len()]));
+}
+
+/// Checks the sums of 64-bit integers against their exact totals, wrapped,
+/// and the flags against which of those fit, where some do and some do not.
+pub(super) fn check_i64_sums((sums, overflowed, kept): Folded<i64>) {
+    let totals: Vec<i128> = kept
+        .iter()
+        .map(|values| values.iter().map(|&v| i128::from(v)).sum())
+        .collect();
+    assert_eq!(sums, Sums::I64(totals.iter().map(|&t| t as i64).collect()));
+    let past: Vec<bool> = totals.iter().map(|&t| i64::try_from(t).is_err()).collect();
+    assert!(past.contains(&true) && past.contains(&false));
+    assert_eq!(overflowed, past);
+}
+
+/// Checks the sums of 128-bit integers against their totals, which all fit.
+pub(super) fn check_i128_sums((sums, overflowed, kept): Folded<i128>) {
+    let totals = kept.iter().map(|values| values.iter().sum()).collect();
+    let none = vec![false; kept.len()];
+    assert_eq!((sums, overflowed), (Sums::I128(totals), none));
+}
+
+/// Checks the sums of 64-bit floats, to the bit, against their values added
+/// one at a time.
+pub(super) fn check_f64_sums((sums, overflowed, kept): Folded<f64>) {
+    let Sums::F64(sums) = sums else {
+        panic!("not the sums of 64-bit floats: {sums:?}");
+    };
+    assert_eq!(sums.len(), kept.len());
+    for (at, values) in kept.iter().enumerate() {
+        let total = values.iter().fold(0f64, |total, v| total + v);
+        assert_eq!(sums[at].to_bits(), total.to_bits(), "sum of {at}");
+    }
+    assert_eq!(overflowed, vec![false; kept.len()]);
+}
+
+/// Checks the sums of 32-bit floats, to the bit, against their values added
+/// one at a time.
+pub(super) fn check_f32_sums((sums, overflowed, kept): Folded<f32>) {
+    let Sums::F32(sums) = sums else {
+        panic!("not the sums of 32-bit floats: {sums:?}");
+    };
+    assert_eq!(sums.len(), kept.len());
+    for (at, values) in kept.iter().enumerate() {
+        let total = values.iter().fold(0f32, |total, v| total + v);
+        assert_eq!(sums[at].to_bits(), total.to_bits(), "sum of {at}");
+    }
+    assert_eq!(overflowed, vec![false; kept.len()]);
+}
+
 /// Folds `values`, read as `typed`, into 19 groups of which 5 and 18 have no
 /// row, every fifth row null by validity, and checks every column but the
 /// sums against a walk of each group's rows. Answers the fold's sums and
 /// flags, and each group's values that are not null, in row order.
-fn check_fold<V: Copy + PartialOrd + Debug>(
-    values: &[V],
-    typed: FoldValues<'_>,
-) -> (Sums, Vec<bool>, Vec<Vec<V>>) {
+fn check_fold<V: Copy + PartialOrd + Debug>(values: &[V], typed: FoldValues<'_>) -> Folded<V> {
     let mut next = seeded();
     let ids: Vec<u64> = (0..ROWS)
         .map(|_| next() % 17)
@@ -87,85 +201,21 @@ fn check_fold<V: Copy + PartialOrd + Debug>(
 /// its float sums to the bit.
 #[test]
 fn each_type_folds_as_its_rows_one_at_a_time() {
-    let mut next = seeded();
-    let none = vec![false; GROUPS];
-
-    let values: Vec<bool> = (0..ROWS).map(|_| next() % 2 == 1).collect();
-    let (sums, overflowed, _) = check_fold(&values, FoldValues::Bool(&values));
-    assert_eq!((sums, overflowed), (Sums::None, none.clone()));
-
-    // Few enough values that a group holds one more than once.
-    let values: Vec<i16> = (0..ROWS).map(|_| (next() % 40) as i16 - 20).collect();
-    let (sums, overflowed, _) = check_fold(&values, FoldValues::I16(&values));
-    assert_eq!((sums, overflowed), (Sums::None, none.clone()));
-
-    let values: Vec<i32> = (0..ROWS).map(|_| next() as i32 - (1 << 30)).collect();
-    let (sums, overflowed, _) = check_fold(&values, FoldValues::I32(&values));
-    assert_eq!((sums, overflowed), (Sums::None, none.clone()));
-
-    // Over the whole range of 64 bits, so some totals do not fit.
-    let values: Vec<i64> = (0..ROWS)
-        .map(|_| ((next() << 33) ^ (next() << 10)) as i64)
-        .collect();
-    let (sums, overflowed, kept) = check_fold(&values, FoldValues::I64(&values));
-    let totals: Vec<i128> = kept
-        .iter()
-        .map(|rows| rows.iter().map(|&v| i128::from(v)).sum())
-        .collect();
-    assert_eq!(sums, Sums::I64(totals.iter().map(|&t| t as i64).collect()));
-    let past: Vec<bool> = totals.iter().map(|&t| i64::try_from(t).is_err()).collect();
-    assert!(past.contains(&true) && past.contains(&false));
-    assert_eq!(overflowed, past);
-
-    let values: Vec<i128> = (0..ROWS)
-        .map(|_| {
-            let wide = (i128::from(next()) << 69) | (i128::from(next()) << 30);
-            if next().is_multiple_of(2) {
-                wide
-            } else {
-                -wide
-            }
-        })
-        .collect();
-    let (sums, overflowed, kept) = check_fold(&values, FoldValues::I128(&values));
-    let totals = kept.iter().map(|rows| rows.iter().sum()).collect();
-    assert_eq!((sums, overflowed), (Sums::I128(totals), none.clone()));
-
-    // Magnitudes from 1e-8 to 1e16 of either sign, every seventh row NaN.
-    let values: Vec<f64> = (0..ROWS)
-        .map(|row| {
-            let digits = 1.0 + (next() % 9_000_000) as f64 / 1e6;
-            let size = digits * 10f64.powi((next() % 24) as i32 - 8);
-            let signed = if next().is_multiple_of(2) {
-                size
-            } else {
-                -size
-            };
-            if row % 7 == 0 { f64::NAN } else { signed }
-        })
-        .collect();
-    let (sums, overflowed, kept) = check_fold(&values, FoldValues::F64(&values));
-    let Sums::F64(sums) = sums else {
-        panic!("not the sums of 64-bit floats: {sums:?}");
-    };
-    assert_eq!(sums.len(), GROUPS);
-    for (group, rows) in kept.iter().enumerate() {
-        let total = rows.iter().fold(0f64, |total, v| total + v);
-        assert_eq!(sums[group].to_bits(), total.to_bits(), "sum of {group}");
-    }
-    assert_eq!(overflowed, none);
-
-    let values: Vec<f32> = values.iter().map(|&v| v as f32).collect();
-    let (sums, overflowed, kept) = check_fold(&values, FoldValues::F32(&values));
-    let Sums::F32(sums) = sums else {
-        panic!("not the sums of 32-bit floats: {sums:?}");
-    };
-    assert_eq!(sums.len(), GROUPS);
-    for (group, rows) in kept.iter().enumerate() {
-        let total = rows.iter().fold(0f32, |total, v| total + v);
-        assert_eq!(sums[group].to_bits(), total.to_bits(), "sum of {group}");
-    }
-    assert_eq!(overflowed, none);
+    let columns = seeded_columns();
+    let values = &columns.bools;
+    check_no_sums(check_fold(values, FoldValues::Bool(values)));
+    let values = &columns.i16s;
+    check_no_sums(check_fold(values, FoldValues::I16(values)));
+    let values = &columns.i32s;
+    check_no_sums(check_fold(values, FoldValues::I32(values)));
+    let values = &columns.i64s;
+    check_i64_sums(check_fold(values, FoldValues::I64(values)));
+    let values = &columns.i128s;
+    check_i128_sums(check_fold(values, FoldValues::I128(values)));
+    let values = &columns.f64s;
+    check_f64_sums(check_fold(values, FoldValues::F64(values)));
+    let values = &columns.f32s;
+    check_f32_sums(check_fold(values, FoldValues::F32(values)));
 }
 
 /// A float sum adds in row order in its own width, rounding each time.
