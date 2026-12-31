@@ -1,7 +1,7 @@
 # Vortex-RDF for Java
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.vortex-rdf/vortex-rdf.svg)](https://central.sonatype.com/artifact/io.github.vortex-rdf/vortex-rdf)
 
-Java bindings for [Vortex-RDF](https://github.com/vortex-rdf/vortex-rdf), a columnar RDF store format built on Vortex. `serializeRdf` writes an RDF file as a `.vortex` store file; a store is opened memory-mapped from its file and queried in place, without loading the dataset into memory. An open store is read-only: to change a dataset, write its file anew. The files are those of the [CLI](../README.md) (`vortex-rdf-cli`) and of the Python and JavaScript bindings, which open what Java writes and the other way round.
+Java bindings for [Vortex-RDF](https://github.com/vortex-rdf/vortex-rdf), a columnar RDF store format built on Vortex. `serializeRdf` writes an RDF file as a `.vortex` store file; a store is opened memory-mapped from its file and queried in place, without loading the dataset into memory. `fromRdf` builds one in memory from RDF already in memory, with no file. An open store is read-only: to change a dataset, write its file anew. The files are those of the [CLI](../README.md) (`vortex-rdf-cli`) and of the Python and JavaScript bindings, which open what Java writes and the other way round.
 
 The bindings are a thin layer over the Rust core, for any JVM program that wants to query a store: a JNI library (`libvortex_rdf_jni`, this crate) and the small `org.vortexrdf` API on top of it. They are not tied to a query engine; `vortex-qendpoint`, a separate repository, is one integration built on them: it serves a store through qEndpoint (RDF4J) in place of an HDT file.
 
@@ -80,6 +80,24 @@ VortexRdfStore.serializeRdf(input, output, format, layout, indexes, cancel);  //
 
 A build holds its memory outside the Java heap (`-Xmx` does not bound it), within a budget of 1 GiB, or of what the environment variable `VORTEX_RDF_BUILD_MEMORY` sets (`512M`, say); builds running at once each take a budget of their own. A JSON-LD document that is one object, rather than an array of nodes, comes on top of it: the parser holds all of it first, several times the file's size. What does not fit the budget is sorted on disk, in a hidden directory beside `output`, or inside the directory `VORTEX_RDF_SPILL_DIR` names. That directory is removed when the build ends, however it ends; only a JVM that ends in the middle of a build leaves it behind, and the unfinished file beside `output`. [docs/serialization.md §6.1](../docs/serialization.md#61-the-memory-budget) gives the least budget each layout and index set builds under.
 
+## Building a store in memory
+
+```java
+VortexRdfStore.fromRdf(text, format, indexes);                   // a String, the dictionary layout
+VortexRdfStore.fromRdf(bytes, format, indexes);                  // a byte[] of UTF-8
+VortexRdfStore.fromRdf(bytes, format, layout, indexes, cancel);  // a null cancel is none
+```
+
+`fromRdf` builds an open store from an RDF document already in memory, a web response or a test's data say, with no file in between. Close it like any other store. It answers as the file `serializeRdf` writes of the same input does once `open(file, true)` has loaded it, and takes the same names for its options; there is no extension to go by, so the format is always given.
+
+```java
+try (VortexRdfStore store = VortexRdfStore.fromRdf(response.body(), "turtle", List.of())) {
+    store.count(null, "<http://xmlns.com/foaf/0.1/name>", null, null);
+}
+```
+
+The build reads a `byte[]` where it is, so do not change it before the call returns. A `String` is encoded into a `byte[]` first, a second copy of the document while the build runs: give the bytes where you have them. The memory budget is `serializeRdf`'s, and the finished store too is held outside the Java heap. A document of up to 1,048,576 quads leaves the disk alone, unless its terms outgrow the budget; a larger one is sorted on disk while it is built, inside the system's temporary directory or the one `VORTEX_RDF_SPILL_DIR` names. Java has no call to save a built store: to keep one, write its file with `serializeRdf`.
+
 ## Reading quads
 
 A pattern has four positions, `(s, p, o, g)`; a `null` position is free. Terms are N-Triples spellings (`<iri>`, `_:b0`, `"lit"@en`, `"3"^^<http://www.w3.org/2001/XMLSchema#integer>`); the graph of a quad in the default graph is the empty string `""`, which is also how a pattern selects it.
@@ -94,11 +112,11 @@ store.iterateQuads(s, p, o, g);      // QuadIterator: the same rows, read a chun
 
 They work on every layout, with identical results. `quads` is served from the term-code columns where the store has them and from the matched quads otherwise. Each row is its own `String[4]`, which the caller may change; terms cross from the native library in chunks of up to 65,536 rows, and the rows of a chunk that hold the same term share one `String`.
 
-Failures, `serializeRdf`'s among them, are unchecked and typed by their cause:
+Failures, a build's among them, are unchecked and typed by their cause:
 
-- A malformed argument raises `IllegalArgumentException`: an unknown format, layout or index name, a memory budget that is no size or too small for the build, or a malformed term, whose message names its position (`pattern subject: …`). A term with an unpaired surrogate, which UTF-8 cannot spell, is in no store: it matches nothing, and `encode` answers `ABSENT` for it.
+- A malformed argument raises `IllegalArgumentException`: an unknown format, layout or index name, a memory budget that is no size or too small for the build, a document in a `String` with an unpaired surrogate, which UTF-8 cannot spell, or a malformed term, whose message names its position (`pattern subject: …`). A term with an unpaired surrogate is in no store: it matches nothing, and `encode` answers `ABSENT` for it.
 - A file that cannot be opened, read or written raises `UncheckedIOException`, its cause the `IOException`.
-- A call the store cannot serve, such as a term code or a keep on a store without a term dictionary, raises `VortexException`, as do a file that is not a valid store and an RDF file that does not parse.
+- A call the store cannot serve, such as a term code or a keep on a store without a term dictionary, raises `VortexException`, as do a file that is not a valid store and RDF that does not parse.
 
 ## Probes
 

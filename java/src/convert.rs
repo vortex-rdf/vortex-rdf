@@ -1,14 +1,17 @@
 //! The values that cross between Java and the engine: sizes and term codes from `int`s and `long`s, the
-//! arrays a read returns (a chunk's packed payload among them, [`java_payload`]), the rows of a direct buffer a
-//! read writes codes into ([`direct_rows`]), and a term's bytes ([`bytes`], [`java_bytes`]). The rows and the bytes
-//! are for the calls that attach no [`Env`] ([`call_without_env`](crate::exceptions::call_without_env)), so they go
-//! through the JVM's own functions.
+//! arrays a read returns (a chunk's packed payload among them, [`java_payload`]), the document a build reads
+//! ([`ArrayReader`]), the rows of a direct buffer a read writes codes into ([`direct_rows`]), and a term's bytes
+//! ([`bytes`], [`java_bytes`]). The rows and the bytes are for the calls that attach no [`Env`]
+//! ([`call_without_env`](crate::exceptions::call_without_env)), so they go through the JVM's own functions.
+
+use std::io::{self, Read};
+use std::ops::Range;
 
 use jni::objects::{
-    JByteArray, JByteBuffer, JIntArray, JLongArray, JObject, JObjectArray, JString,
+    Global, JByteArray, JByteBuffer, JIntArray, JLongArray, JObject, JObjectArray, JString,
 };
-use jni::sys::{jbyteArray, jint, jlong, jsize};
-use jni::{Env, EnvUnowned};
+use jni::sys::{jbyte, jbyteArray, jint, jlong, jsize};
+use jni::{Env, EnvUnowned, JavaVM};
 
 use crate::Failure;
 use crate::payload::{Limits, Payload, ROW_BYTES};
@@ -98,6 +101,38 @@ pub(crate) fn java_strings<'local, 'a>(
         }
     }
     Ok(array)
+}
+
+/// The bytes of a `byte[]`, read where they are: each read copies its own share out of the Java heap, so a document
+/// is not held a second time outside it. The array stays reachable for as long as its reader lives.
+pub(crate) struct ArrayReader {
+    array: Global<JByteArray<'static>>,
+    /// Where the bytes not read yet are.
+    left: Range<usize>,
+}
+
+impl ArrayReader {
+    pub(crate) fn new(env: &Env<'_>, array: &JByteArray<'_>) -> Result<Self, Failure> {
+        Ok(ArrayReader {
+            array: env.new_global_ref(array)?,
+            left: 0..array.len(env)?,
+        })
+    }
+}
+
+impl Read for ArrayReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let len = out.len().min(self.left.len());
+        // SAFETY: the first `len` bytes of `out`, borrowed as it is; a `jbyte` is a byte, any bits a value of both.
+        let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<jbyte>(), len) };
+        // An array's length is a `jsize`, and so is any place in it.
+        let from = self.left.start as jsize;
+        JavaVM::singleton()
+            .and_then(|vm| vm.attach_current_thread(|env| self.array.get_region(env, from, out)))
+            .map_err(io::Error::other)?;
+        self.left.start += len;
+        Ok(len)
+    }
 }
 
 /// The first `max_rows` rows of the direct buffer `buf`, `ROW_BYTES` each, for `call` to write codes into; an

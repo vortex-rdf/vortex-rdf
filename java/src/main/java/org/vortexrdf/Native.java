@@ -35,6 +35,13 @@ final class Native {
 
 	static native long open(String path, boolean inMemory);
 
+	/**
+	 * Builds a store in memory from the RDF document {@code data}, which is of the format named, in the layout and with
+	 * the secondary indexes of these names. The array is read as the build goes, not copied first. Returns the store's
+	 * handle, as {@link #open} does.
+	 */
+	static native long fromRdf(byte[] data, String format, String layout, String[] indexes, long token);
+
 	static native void close(long handle);
 
 	static native long size(long handle);

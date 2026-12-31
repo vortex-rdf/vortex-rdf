@@ -3,6 +3,7 @@ package org.vortexrdf;
 import java.lang.ref.Reference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -23,7 +24,8 @@ import java.util.function.LongUnaryOperator;
  * {@code .vortex} file and queried in place by {@link Probe}s: patterns whose positions are free, bound to
  * <b>terms</b> (N-Triples spellings), for every layout, or bound to <b>term codes</b> (the store's own integers), for a
  * store with a term dictionary; each with what to keep of its match. Each read also takes a plain pattern of four terms
- * or four codes. {@link #serializeRdf} writes that file from an RDF file.
+ * or four codes. {@link #serializeRdf} writes that file from an RDF file, and {@link #fromRdf(byte[], String, List)}
+ * builds a store in memory from an RDF document, without one.
  *
  * <p>A pattern has four positions, {@code (s, p, o, g)}; a {@code null} term is a free position. Terms are N-Triples
  * spellings ({@code <iri>}, {@code _:b0}, {@code "lit"@en}, {@code "3"^^<http://www.w3.org/2001/XMLSchema#integer>});
@@ -93,6 +95,84 @@ public final class VortexRdfStore implements AutoCloseable {
 	public static VortexRdfStore open(Path file, boolean inMemory) {
 		Objects.requireNonNull(file, "file");
 		return new VortexRdfStore(Native.open(file.toAbsolutePath().toString(), inMemory));
+	}
+
+	/**
+	 * Builds a store in memory from an RDF document held in a string, in the {@code dictionary} layout. It is
+	 * {@link #fromRdf(byte[], String, String, List, CancelToken)} of the string's UTF-8 with no cancel token, and fails
+	 * as that does. Give the bytes where you have them: a string is encoded into an array of its own first.
+	 *
+	 * @param data the RDF document
+	 * @param format its format, one of {@code "ntriples"}, {@code "nquads"}, {@code "turtle"}, {@code "trig"},
+	 *            {@code "n3"}, {@code "rdfxml"} and {@code "jsonld"}
+	 * @param indexes the secondary indexes to build, any of {@code "secondary-by-copy"} and
+	 *            {@code "secondary-by-reference"}; none null
+	 * @return the open store
+	 * @throws IllegalArgumentException also if {@code data} has an unpaired surrogate, which UTF-8 cannot spell
+	 */
+	public static VortexRdfStore fromRdf(String data, String format, List<String> indexes) {
+		Objects.requireNonNull(data, "data");
+		if (!TermDictionary.hasUtf8(data)) {
+			throw new IllegalArgumentException("data has an unpaired surrogate");
+		}
+		return fromRdf(data.getBytes(StandardCharsets.UTF_8), format, indexes);
+	}
+
+	/**
+	 * Builds a store in memory from an RDF document, in the {@code dictionary} layout. It is
+	 * {@link #fromRdf(byte[], String, String, List, CancelToken)} with no cancel token, and fails as that does.
+	 *
+	 * @param data the RDF document's bytes, in UTF-8
+	 * @param format its format, one of {@code "ntriples"}, {@code "nquads"}, {@code "turtle"}, {@code "trig"},
+	 *            {@code "n3"}, {@code "rdfxml"} and {@code "jsonld"}
+	 * @param indexes the secondary indexes to build, any of {@code "secondary-by-copy"} and
+	 *            {@code "secondary-by-reference"}; none null
+	 * @return the open store
+	 */
+	public static VortexRdfStore fromRdf(byte[] data, String format, List<String> indexes) {
+		return fromRdf(data, format, "dictionary", indexes, null);
+	}
+
+	/**
+	 * Builds a store in memory from an RDF document, with no file in between. The store answers as the one
+	 * {@link #open(Path, boolean)} loads whole from the file {@link #serializeRdf} writes of the same input, and is closed
+	 * the same way.
+	 *
+	 * <p>The build runs on the calling thread and reads {@code data} in place, so the array must not change until the call
+	 * returns. It holds its memory, and the store, outside the Java heap, and builds within the budget
+	 * {@link #serializeRdf} does. A document of up to a million quads or so leaves the disk alone, unless its terms outgrow
+	 * the budget; what does not fit is sorted on disk, in the directory {@code VORTEX_RDF_SPILL_DIR} names or else the
+	 * system's temporary one, and gone when the call returns.
+	 *
+	 * <p>A cancel stops the build at the next quad while it reads its input. Then it sorts what it read and lays the store
+	 * out, and stops once that is done.
+	 *
+	 * @param data the RDF document's bytes, in UTF-8
+	 * @param format its format, one of {@code "ntriples"}, {@code "nquads"}, {@code "turtle"}, {@code "trig"},
+	 *            {@code "n3"}, {@code "rdfxml"} and {@code "jsonld"}
+	 * @param layout the column layout, one of {@code "dictionary"}, {@code "default"} and {@code "typed-object"}
+	 * @param indexes the secondary indexes to build, any of {@code "secondary-by-copy"} and
+	 *            {@code "secondary-by-reference"}; none null
+	 * @param cancel the token that stops the build, or {@code null} for none
+	 * @return the open store
+	 * @throws IllegalArgumentException if a name is unknown, or {@code VORTEX_RDF_BUILD_MEMORY} is no size or too small
+	 *             for the build
+	 * @throws java.io.UncheckedIOException if what does not fit in memory cannot be sorted on disk
+	 * @throws VortexException if the input does not parse
+	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the store is built
+	 */
+	public static VortexRdfStore fromRdf(byte[] data, String format, String layout, List<String> indexes,
+			CancelToken cancel) {
+		Objects.requireNonNull(data, "data");
+		Objects.requireNonNull(format, "format");
+		Objects.requireNonNull(layout, "layout");
+		String[] names = List.copyOf(indexes).toArray(new String[0]);
+		long token = CancelToken.handle(cancel);
+		try {
+			return new VortexRdfStore(Native.fromRdf(data, format, layout, names, token));
+		} finally {
+			Reference.reachabilityFence(cancel);
+		}
 	}
 
 	/**
