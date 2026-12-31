@@ -404,9 +404,15 @@ export interface GroupFold {
     counts: Float64Array;
     /** The rows of each group that are null. */
     nulls: Float64Array;
-    /** The row of each group's least value, the first of equal ones; -1 for a group with no value. */
+    /**
+     * The row of each group's least value, the first of equal ones; -1 for a
+     * group with no value.
+     */
     least: Float64Array;
-    /** The row of each group's greatest value, the first of equal ones; -1 for a group with no value. */
+    /**
+     * The row of each group's greatest value, the first of equal ones; -1
+     * for a group with no value.
+     */
     greatest: Float64Array;
     /**
      * The sum of each group's values, 0 for a group with none; `null` for
@@ -420,7 +426,10 @@ export interface GroupFold {
      * bits for a decimal), so that the integer in `sums` is wrapped.
      */
     overflowed: Uint8Array;
-    /** The digits of a decimal sum's fraction, those of the values: a sum is its unscaled integer times 10^-`scale`. Set for decimals alone. */
+    /**
+     * The digits of a decimal sum's fraction, those of the values: a sum is
+     * its unscaled integer times 10^-`scale`. Set for decimals alone.
+     */
     scale?: number;
 }
 
@@ -448,7 +457,10 @@ export interface SelectionSums {
      * bits for a decimal), so that the integer in `sums` is wrapped.
      */
     overflowed: Uint8Array;
-    /** The digits of a decimal sum's fraction, those of the values: a sum is its unscaled integer times 10^-`scale`. Set for decimals alone. */
+    /**
+     * The digits of a decimal sum's fraction, those of the values: a sum is
+     * its unscaled integer times 10^-`scale`. Set for decimals alone.
+     */
     scale?: number;
 }
 
@@ -805,9 +817,9 @@ export function deserializeRdf(bytes: Uint8Array, format: RdfFormatName): Promis
  * share a group where their codes are equal in every column, adjacent or
  * not. Groups are numbered from 0 as first seen: `ids` holds each row's
  * group, and `firstRows` each group's first row, where the key columns hold
- * its key. No column has no group. Throws a `TypeError` for columns that
- * differ in length or are no lists of codes, and a `RangeError` for a number
- * that is no code.
+ * its key. With no column there is no row and no group. Throws a `TypeError`
+ * for columns that differ in length or are no lists of codes, and a
+ * `RangeError` for a number that is no code.
  */
 export function groupIds(columns: (Float64Array | number[])[]): { ids: Float64Array; firstRows: Float64Array };
 /**
@@ -846,7 +858,8 @@ export function foldByGroup(values: FoldValues, groupIds: Float64Array | number[
  * but floats after one pass over them; a float selection costs the rows it
  * keeps.
  *
- * Throws a `RangeError` for a listed row the values do not have and for a
+ * Throws a `RangeError` for a listed row the values do not have, for more
+ * selections than the memory to sum them in can be reserved for, and for a
  * row or an offset that is no integer from 0 to `Number.MAX_SAFE_INTEGER`;
  * and a `TypeError` for offsets that do not cut `rows` into lists, a list
  * that does not strictly ascend with `allBut`, a validity that is not one a

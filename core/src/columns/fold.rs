@@ -144,7 +144,8 @@ pub enum FoldError {
         /// The number of values.
         values: usize,
     },
-    /// A list of the rows to leave out does not ascend.
+    /// A list of the rows to leave out does not strictly ascend: a row in it
+    /// is not above the one before it.
     #[error(
         "the listed row at position {at} is not above the one before it, \
          as every row but a list needs"
@@ -156,10 +157,9 @@ pub enum FoldError {
 }
 
 /// Folds `values` by group: `group_ids` holds each row's group, below
-/// `groups`, as [`group_ids`](super::group_ids) numbers them, and `validity`,
-/// when given, is false for each null row. Every group has a row in the
-/// answer, those no row is in too. Nothing is folded when the arguments are
-/// refused.
+/// `groups`, as [`group_ids`](super::group_ids) numbers them. A row is null
+/// where `validity`, when given, is false or its value is NaN. Every group has
+/// a row in the answer, those no row is in too. A refusal answers no partials.
 pub fn fold_by_group(
     values: FoldValues<'_>,
     validity: Option<&[bool]>,

@@ -109,10 +109,11 @@ tokens, and run their batches of probes, through core's `blocking` module
 `match_value_counts`, and Java's `matchCodeBounds` and `matchValueCounts`,
 given a token raise `Cancelled` (Java: `CancellationException`) when it is
 cancelled before the call, while the call waits for data, or, on file,
-between the blocks of 65,536 rows a pass reads and of the codes a search of
-boundaries finds
-([matching.md §15.6](./matching.md#156-a-columns-bounds-and-value-counts)); a
-store in memory answers before a cancel raced with the call can land.
+between blocks of 65,536 matching rows of a pass, or of the codes whose
+searches cost as much (the value counts alone search)
+([matching.md §15.6](./matching.md#156-a-columns-bounds-and-value-counts)); on
+a store in memory the read runs in one step, so a cancel stops it only before
+it starts.
 
 A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and
@@ -385,42 +386,42 @@ and `i32` have no sum. A least or a greatest value's term is that of the code
 its row holds. `sum_selections(values, validity, rows, offsets, all_but)`
 answers the counts and the sum, by the same rules, of row selections, which
 may overlap where groups do not. Each is a list of rows, added in the order
-listed, or, with `all_but`, every row but an ascending list, added in row
-order. A list costs its length. With `all_but` that holds after one pass over
-the values, except for `f32` and `f64`, where a selection costs the rows it
-keeps, since a rounded sum cannot be taken back. These are partials: numeric
-promotion between a group's datatypes, the division of an `AVG`, what an
-unbound or ill-typed operand does to its group, and `DISTINCT` are the
-engine's.
+listed, or, with `all_but`, every row but a strictly ascending list (each listed
+row is above the one before it), added in row order. A list costs its length.
+With `all_but` that holds after one pass over the values, except for `f32` and
+`f64`, where a selection costs the rows it keeps, since a rounded sum cannot be
+taken back. These are partials: numeric promotion between a group's datatypes,
+the division of an `AVG`, what an unbound or ill-typed operand does to its
+group, and `DISTINCT` are the engine's.
 
 A `MIN` or a `MAX` over a pattern's column needs no fold.
 [`probe_code_bounds`](../core/src/store/query/batch.rs#L333)`(probe, column)`
 answers the least and the greatest code of one column over a probe's rows, its
-keeps and window applied, or `None` where it has no row; a sorted run is read
-at its two ends alone, whatever its length, and any other probe's rows are
-passed over, that column alone
+keeps and window applied, or `None` where it has no row; a sorted run with
+nothing left to check that ascends in the column is read at its two ends alone,
+whatever its length, and any other probe's rows are passed over, that column
+alone
 ([matching.md §15.6](./matching.md#156-a-columns-bounds-and-value-counts)).
-Codes rank the terms by type first, so the two codes bound values where both
-lie inside one section's `valued` codes: there they are its least and its
-greatest value among the rows (a date with a timezone by its first moment). A
-column whose rows hold several sections is asked a section at a time, the probe
-kept to the section's range of codes on that column, which gives that
-section's bounds. A store whose rows are not all in its term dictionary
-refuses the read.
+Codes rank the terms by type first, so the two codes bound values where both lie
+inside one section's `valued` codes: there they are its least and its greatest
+value among the rows (a date with a timezone by its first moment). A column
+whose rows hold several sections is asked a section at a time, the probe kept to
+the section's range of codes on that column, which gives that section's bounds.
+A store whose rows are not all in its term dictionary refuses the read.
 
 A `COUNT` by value, or an exact `SUM`, needs no fold either.
 [`probe_value_counts`](../core/src/store/query/batch.rs#L385)`(probe, column)`
 answers the distinct codes of the column over the same rows, ascending, each
 beside the number of rows holding it, two empty columns where there is no
-row; a sorted run of many rows a code is read at the boundaries between its
-codes, and any other probe's rows are passed over
-([matching.md §15.6](./matching.md#156-a-columns-bounds-and-value-counts)).
-A sum of integers or decimals is then each code's value
-(`values_of_codes`) times its count, added up; floats added so round
-otherwise than row by row. The counts are of rows, which are quads: a
-triple in two graphs counts twice unless the pattern binds the graph. The
-counts of a section are those whose codes lie in its range, and the read
-refuses the stores `probe_code_bounds` does.
+row; a sorted run with nothing left to check that ascends in the column and
+holds many rows a code is read at the boundaries between its codes, and any
+other probe's rows are passed over
+([matching.md §15.6](./matching.md#156-a-columns-bounds-and-value-counts)). A
+sum of integers or decimals is then each code's value (`values_of_codes`) times
+its count, added up; floats added so round otherwise than row by row. The counts
+are of rows, which are quads: a triple in two graphs counts twice unless the
+pattern binds the graph. The counts of a section are those whose codes lie in
+its range, and the read refuses the stores `probe_code_bounds` does.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the ranges a
@@ -477,101 +478,91 @@ selects every row binds (a store, or a view whose match on file left every
 row to a filter), and only in the reads that answer a probe from a run:
 `count_probe`, `count_many`, `probe_codes`, `probe_code_chunks`,
 `probe_code_bounds`, `probe_value_counts`, and `probe_rows` and
-`probe_row_chunks` on a store whose rows are all in its dictionary. `run_probe` and `probe_statistics`,
-which build the probe's view, bind none. A probe's keeps apply to its run:
-a keep on a slot the pattern binds keeps the run or none of it, by the
-bound code; one on the slot the run is sorted by
-(the key after its bound prefix: `o` of `s p ? ?`, `s` of `? p o ?` in
-`index:posg`) narrows the run by binary search, a range, a set of one
-code or a set of consecutive codes (the range it fills) wholly, and several
-ranges to their span, from the first one's first code to the last one's
-end, tested on it; a range on
-`s` of another run, over a quad table sorted by
-subject, which holds the range's rows as one run of its own, is found there
-by two binary searches: a reference run, whose row ids ascend, is cut by two
-more to the positions listing those rows, and a copy index's run moves to
-them, checked against the pattern's bound slots at the quad table's columns,
-where, at 6 rows of the run's test each and 512 more, they cost less than
-that test (`RunToBase`) and the moved run answers as a planned one does
-(past `GAP_ROWS` rows only where zones decide its checks), its rows then in
-base order; a set or range on `p` or `o` that the run neither binds nor is
-sorted by (`o` of a subject's run in the quad table or of a predicate's in
-`index:ref-p`, `p` of an object's in `index:ospg` or `index:ref-o`) becomes
-the rows its codes' runs list (a range whose codes cost more, its one slice:
-the rows from the start of its low code's run to the start of its high
-code's) in that slot's own index (a copy whose key leads with it, else its
-reference index; an `index:ospg` run only over a quad table in global `(s,
-p, o, g)` order, its own order then; a reference run cut to a subject range
-only within the range's rows), merged by row id and checked against the
-pattern, where its codes (a slice's two searches), at 64 rows of the test
-each (`LISTED_CODE_TEST_ROWS`), and the rows they list, at 2 each
-(`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:
-the whole run, or for a window as far as its last row, the keep's rows
-taken as spread evenly over the run. A window that estimate leaves to the
-test lists the rest of the run once its test has read more rows than the
-listing costs, having searched the codes once it read more than their
-searches cost (`relisting_pays`), or kept the slice it found as it
-passed the listing up, so a set whose rows the run seldom holds
-costs a window about twice the cheaper way at most, not a read of every
-row. Any other keep is tested on the run's rows as they are read, after
-its checks, as far as the statistics (below) leave it to: the column's
-whole bounds empty the run where no row can admit the keep and drop the
-keep where every row does, and the zone maps of the table the rows are read
-from (a sorted table's own, the quad table's at a reference or listed run's row ids)
-class those rows' zones against it, as they class a check's. The general
-match takes the probe instead, before any set or range is listed, where it
-looks a keep's rows
-up for less than the run's test costs: a keep on the slot the run is
-sorted by, or on the subject of a reference run that does not cut it out
-(above), whose rows come in the quad table's order, which it searches (a
-set code by code, a range by its bounds, several ranges by the bounds of
-each, two searches a range), past 64 rows of the run a
-search (`SEARCHED_TEST_ROWS`), a set of consecutive codes on the slot the
-run is sorted by not weighed where the run's search applies it whole, as
-the range it fills; and a set of subjects, which it locates in the
-subject-sorted quad table, past 64 rows a subject
-(`LOCATED_TEST_ROWS`); on a copy index's run, only where it looks the
-keep up rather than pass over the view
-(`cheaper_than_pass`), a pass costing more than the run's test (a
-location's reads of its subjects' rows in every graph, which the run cannot
-count, taken to fit). A copy index's run checked against a slot past its
-prefix (below) weighs only the first keep it would test, in column order:
-that match checks the slot only at the rows its lookups find
-([matching.md §15](./matching.md#15-narrowing-beyond-a-pattern)), but a
-read of every row takes the probe's keeps in column order, each when
-called, and a keep only a pass answers, first, would check the slot at
-every row of its view before any lookup (a window looks the keeps up
-first, and passes the others over the rows they find). A set on the slot
-it is sorted by, subjects included, but for one of consecutive codes the
-run's search applies whole, declines where that match's searches,
-over a run whose rows it leaves pending, and its checks of the rows they
-find cost less than the run's test of the rows the set spans: 2,048 rows
-of that test, 64 a code and 3 a row found (`copy_gap_declines`), and only
-where those searches cost less than a pass over the view at 160 rows of
-it a code; several ranges there, whose rows no count tells before they are
-searched, are tested on their span. The rows found are the predicate's rows an object on
-`index:posg`'s runs sorted by object; else the fewer rows either end code
-of the set holds, a code, which overstates a set whose other codes hold
-far fewer rows than its ends (the run then tests the span where that
-match costs less) and understates one whose other codes hold far more
-(that match then checks the run whole once the rows it finds are dense);
-else, with neither, every row of the run, so the set never declines. A set
-of subjects on a run sorted by another slot it weighs as a run with the
-slot free does, then, where that declines it but not over every view (more
-than 64 subjects), reads the run's statistics and declines only where
-locating the set also costs less than a pass over the run's rows in the
-zones the check leaves to read (`left_rows`): every row of a zone it
-passes whole or leaves mixed, none of one it rules out, of the rows the
-run holds once its other keeps narrow it. The locations cost the
-same wherever those rows lie, but the run's test reads no zone the
-statistics rule out. The general match also takes the probe of a run
-longer than a checked run is read row by row (2^23 rows, `GAP_ROWS`).
-Any other probe goes through the general match, a code slot
-taken as its own resolution (no dictionary search). Which of the two
-answers, and the order the general match reads its rows in, depend on the
-store and the probe alone, never on its window, so every window of one
-probe comes in the same order. A code past the
-dictionary, or one no quad holds at its position, matches nothing.
+`probe_row_chunks` on a store whose rows are all in its dictionary. `run_probe`
+and `probe_statistics`, which build the probe's view, bind none. A probe's keeps
+apply to its run: a keep on a slot the pattern binds keeps the run or none of
+it, by the bound code; one on the slot the run is sorted by (the key after its
+bound prefix: `o` of `s p ? ?`, `s` of `? p o ?` in `index:posg`) narrows the
+run by binary search, a range, a set of one code or a set of consecutive codes
+(the range it fills) wholly, and several ranges to their span, from the first
+one's first code to the last one's end, tested on it; a range on `s` of another
+run, over a quad table sorted by subject, which holds the range's rows as one
+run of its own, is found there by two binary searches: a reference run, whose
+row ids ascend, is cut by two more to the positions listing those rows, and a
+copy index's run moves to them, checked against the pattern's bound slots at the
+quad table's columns, where, at 6 rows of the run's test each and 512 more, they
+cost less than that test (`RunToBase`) and the moved run answers as a planned
+one does (past `GAP_ROWS` rows only where zones decide its checks), its rows
+then in base order; a set or range on `p` or `o` that the run neither binds nor
+is sorted by (`o` of a subject's run in the quad table or of a predicate's in
+`index:ref-p`, `p` of an object's in `index:ospg` or `index:ref-o`) becomes the
+rows its codes' runs list (a range whose codes cost more, its one slice: the
+rows from the start of its low code's run to the start of its high code's) in
+that slot's own index (a copy whose key leads with it, else its reference index;
+an `index:ospg` run only over a quad table in global `(s, p, o, g)` order, its
+own order then; a reference run cut to a subject range only within the range's
+rows), merged by row id and checked against the pattern, where its codes (a
+slice's two searches), at 64 rows of the test each (`LISTED_CODE_TEST_ROWS`),
+and the rows they list, at 2 each (`LISTED_ROW_TEST_ROWS`), cost fewer rows than
+the test reads: the whole run, or for a window as far as its last row, the
+keep's rows taken as spread evenly over the run. A window that estimate leaves
+to the test lists the rest of the run once its test has read more rows than the
+listing costs, having searched the codes once it read more than their searches
+cost (`relisting_pays`), or kept the slice it found as it passed the listing up,
+so a set whose rows the run seldom holds costs a window about twice the cheaper
+way at most, not a read of every row. Any other keep is tested on the run's rows
+as they are read, after its checks, as far as the statistics (below) leave it
+to: the column's whole bounds empty the run where no row can admit the keep and
+drop the keep where every row does, and the zone maps of the table the rows are
+read from (a sorted table's own, the quad table's at a reference or listed run's
+row ids) class those rows' zones against it, as they class a check's. The
+general match takes the probe instead, before any set or range is listed, where
+it looks a keep's rows up for less than the run's test costs: a keep on the slot
+the run is sorted by, or on the subject of a reference run that does not cut it
+out (above), whose rows come in the quad table's order, which it searches (a set
+code by code, a range by its bounds, several ranges by the bounds of each, two
+searches a range), past 64 rows of the run a search (`SEARCHED_TEST_ROWS`), a
+set of consecutive codes on the slot the run is sorted by not weighed where the
+run's search applies it whole, as the range it fills; and a set of subjects,
+which it locates in the subject-sorted quad table, past 64 rows a subject
+(`LOCATED_TEST_ROWS`); on a copy index's run, only where it looks the keep up
+rather than pass over the view (`cheaper_than_pass`), a pass costing more than
+the run's test (a location's reads of its subjects' rows in every graph, which
+the run cannot count, taken to fit). A copy index's run checked against a slot
+past its prefix (below) weighs only the first keep it would test, in column
+order: that match checks the slot only at the rows its lookups find
+([matching.md §15](./matching.md#15-narrowing-beyond-a-pattern)), but a read of
+every row takes the probe's keeps in column order, each when called, and a keep
+only a pass answers, first, would check the slot at every row of its view before
+any lookup (a window looks the keeps up first, and passes the others over the
+rows they find). A set on the slot it is sorted by, subjects included, but for
+one of consecutive codes the run's search applies whole, declines where that
+match's searches, over a run whose rows it leaves pending, and its checks of the
+rows they find cost less than the run's test of the rows the set spans: 2,048
+rows of that test, 64 a code and 3 a row found (`copy_gap_declines`), and only
+where those searches cost less than a pass over the view at 160 rows of it a
+code; several ranges there, whose rows no count tells before they are searched,
+are tested on their span. The rows found are the predicate's rows an object on
+`index:posg`'s runs sorted by object; else the fewer rows either end code of the
+set holds, a code, which overstates a set whose other codes hold far fewer rows
+than its ends (the run then tests the span where that match costs less) and
+understates one whose other codes hold far more (that match then checks the run
+whole once the rows it finds are dense); else, with neither, every row of the
+run, so the set never declines. A set of subjects on a run sorted by another
+slot it weighs as a run with the slot free does, then, where that declines it
+but not over every view (more than 64 subjects), reads the run's statistics and
+declines only where locating the set also costs less than a pass over the run's
+rows in the zones the check leaves to read (`left_rows`): every row of a zone it
+passes whole or leaves mixed, none of one it rules out, of the rows the run
+holds once its other keeps narrow it. The locations cost the same wherever those
+rows lie, but the run's test reads no zone the statistics rule out. The general
+match also takes the probe of a run longer than a checked run is read row by row
+(2^23 rows, `GAP_ROWS`). Any other probe goes through the general match, a code
+slot taken as its own resolution (no dictionary search). Which of the two
+answers, and the order the general match reads its rows in, depend on the store
+and the probe alone, never on its window, so every window of one probe comes in
+the same order. A code past the dictionary, or one no quad holds at its
+position, matches nothing.
 
 A view of a pattern binding no subject takes a subject range the way a
 probe of that pattern does, over a quad table sorted by subject: the

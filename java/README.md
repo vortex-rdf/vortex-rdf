@@ -255,7 +255,7 @@ SelectionSums others = Columns.sumSelections(numbers, new long[] { 0, 1, 2 }, ne
 - The values are a `CodeValues`, whose own validity applies, or computed ones in a `long[]`, a `float[]` or a `double[]` beside a `boolean[]` validity, `null` where every row holds a value. A decimal is folded as the `CodeValues` that holds it: its words in a `long[]` would be summed as integers.
 - A row is null where its validity is `false` or its value is NaN, and counts in `nulls()` alone. `least()` and `greatest()` are rows, the first of equal values, `-1` for a group with no value.
 - `sums()` is a `ValueSums`, read by the accessor of the values' type as a `CodeValues` is (`longs()`, `floats()`, `doubles()`, or `decimal(row)` and `decimalWords()` with the values' `scale()`), and empty for booleans, dates and timezone offsets. A float sum adds in row order in the values' own type. An integer sum wraps, and `overflowed()` is `true` where the exact sum does not fit, so sum that group again as a `BigInteger`.
-- `sumSelections(values, rows, offsets, allBut)` answers the counts, nulls and sums, by the same rules, of selections of rows: selection `i` is the rows `rows[offsets[i]]` to `rows[offsets[i + 1]]`, exclusive, a float sum adding them in the order listed, or with `allBut` every row but those, which then ascend.
+- `sumSelections(values, rows, offsets, allBut)` answers the counts, nulls and sums, by the same rules, of selections of rows: selection `i` is the rows `rows[offsets[i]]` to `rows[offsets[i + 1]]`, exclusive, a float sum adding them in the order listed, or with `allBut` every row but those, which then strictly ascend (each listed row is above the one before it).
 - They are partials: promoting one datatype to another, dividing an `AVG` and what an unbound operand does to its group stay with the caller.
 - What does not fit together (lengths that differ, a group id not below `groups`, a row the values do not have) raises `IllegalArgumentException`.
 
@@ -294,7 +294,7 @@ cancel.cancel();                                         // from any thread: the
 
 `count`, `countMany`, `matchCodes`, `iterateQuads`, `matchCodeChunks`, `viewStatistics`, `matchCodeBounds` and `matchValueCounts` take a `CancelToken`, one token serving any number of reads, of any stores, on any threads. Once it is cancelled, a read waiting for data stops there (on file, at the next split boundary or block of 65,536 rows) and throws `java.util.concurrent.CancellationException`, a `countMany` dropping every probe in flight; an iterator throws so at its next chunk and then answers no more rows; and a read given the token later throws before it reads. A result already complete is returned. Without a token, or with `null`, a read is not raced, and it runs on the calling thread, except `countMany`'s probes, which always run as tasks of their own.
 
-A cancel of `matchCodeBounds` or `matchValueCounts` lands before the call, while the call waits for data, or, on file, between the blocks of 65,536 rows a pass reads, or of the codes whose searches cost as much (the value counts alone search); on a store in memory the read runs in one step, so a cancel stops it only before it starts.
+A cancel of `matchCodeBounds` or `matchValueCounts` lands before the call, while the call waits for data, or, on file, between blocks of 65,536 matching rows of a pass, or of the codes whose searches cost as much (the value counts alone search); on a store in memory the read runs in one step, so a cancel stops it only before it starts.
 
 ## Threads, memory and lifetime
 

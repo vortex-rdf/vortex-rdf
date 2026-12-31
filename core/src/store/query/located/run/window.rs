@@ -157,8 +157,9 @@ impl LocatedRun {
 
     /// The positions, in the run's table, of the rows the window
     /// `offset..offset + limit` (`None`: to the last) keeps of a run whose
-    /// every position matches ([`exact`](Self::exact)), none of them read;
-    /// empty where it keeps none.
+    /// every position matches ([`exact`](Self::exact)); of a run with a check
+    /// left, as many as the window can keep at most. None of them is read, and
+    /// the range is empty where the window keeps none.
     pub(in crate::store::query::located) fn exact_window(
         &self,
         offset: usize,

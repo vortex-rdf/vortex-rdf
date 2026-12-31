@@ -20,11 +20,13 @@ public final class Columns {
 
 	/**
 	 * Numbers the rows of equally long key columns by group: two rows share a group where their codes are equal in
-	 * every column, adjacent or not. Groups are numbered from 0 as first seen. No column has no group.
+	 * every column, adjacent or not. Groups are numbered from 0 as first seen. With no column there is no row and no
+	 * group.
 	 *
 	 * @param columns the key columns, a code a row each
 	 * @return the group of each row and the first row of each group
 	 * @throws IllegalArgumentException if the columns differ in length
+	 * @throws NullPointerException if {@code columns}, or any of them, is {@code null}
 	 */
 	public static GroupIds groupIds(long[]... columns) {
 		for (long[] column : columns) {
@@ -46,6 +48,7 @@ public final class Columns {
 	 * @return the partials of each group
 	 * @throws IllegalArgumentException if there is not one group id a value, one is not below {@code groups},
 	 * {@code groups} is negative, or the native library cannot reserve the memory it folds so many groups in
+	 * @throws NullPointerException if {@code values} or {@code groupIds} is {@code null}
 	 */
 	public static GroupFold foldByGroup(CodeValues values, long[] groupIds, int groups) {
 		Objects.requireNonNull(values, "values");
@@ -65,6 +68,7 @@ public final class Columns {
 	 * @throws IllegalArgumentException if the validity or the group ids are not one a value, a group id is not below
 	 * {@code groups}, {@code groups} is negative, or the native library cannot reserve the memory it folds so many
 	 * groups in
+	 * @throws NullPointerException if {@code values} or {@code groupIds} is {@code null}
 	 */
 	public static GroupFold foldByGroup(long[] values, boolean[] validity, long[] groupIds, int groups) {
 		return fold(CodeValues.Rows.LONGS, values, validity, 0, groupIds, groups);
@@ -81,6 +85,7 @@ public final class Columns {
 	 * @throws IllegalArgumentException if the validity or the group ids are not one a value, a group id is not below
 	 * {@code groups}, {@code groups} is negative, or the native library cannot reserve the memory it folds so many
 	 * groups in
+	 * @throws NullPointerException if {@code values} or {@code groupIds} is {@code null}
 	 */
 	public static GroupFold foldByGroup(float[] values, boolean[] validity, long[] groupIds, int groups) {
 		return fold(CodeValues.Rows.FLOATS, values, validity, 0, groupIds, groups);
@@ -97,6 +102,7 @@ public final class Columns {
 	 * @throws IllegalArgumentException if the validity or the group ids are not one a value, a group id is not below
 	 * {@code groups}, {@code groups} is negative, or the native library cannot reserve the memory it folds so many
 	 * groups in
+	 * @throws NullPointerException if {@code values} or {@code groupIds} is {@code null}
 	 */
 	public static GroupFold foldByGroup(double[] values, boolean[] validity, long[] groupIds, int groups) {
 		return fold(CodeValues.Rows.DOUBLES, values, validity, 0, groupIds, groups);
@@ -106,9 +112,9 @@ public final class Columns {
 	 * Sums the values a dictionary answered over selections of rows, which may overlap, their own validity marking the
 	 * nulls. Selection {@code i} lists the rows {@code rows[offsets[i]]} to {@code rows[offsets[i + 1]]}, exclusive, so
 	 * {@code n} selections have {@code n + 1} offsets, from 0 to the number of listed rows. It is those rows, in any
-	 * order, each added as often as it is listed; or, with {@code allBut}, every row but those, which then ascend
-	 * within the list. An integer sum wraps where it does not fit its type, which {@link SelectionSums#overflowed}
-	 * tells.
+	 * order, each added as often as it is listed; or, with {@code allBut}, every row but those, which then strictly
+	 * ascend within the list (each is above the one before it, so none is listed twice). An integer sum wraps where it
+	 * does not fit its type, which {@link SelectionSums#overflowed} tells.
 	 *
 	 * @param values the values, one a row
 	 * @param rows the listed rows, one selection's after another
@@ -116,7 +122,9 @@ public final class Columns {
 	 * @param allBut whether a selection is every row but those it lists
 	 * @return the partials of each selection
 	 * @throws IllegalArgumentException if the offsets do not cut {@code rows} into lists, a listed row is not one of
-	 * {@code values}, or, with {@code allBut}, a list does not ascend
+	 * {@code values}, a list does not strictly ascend with {@code allBut}, or the native library cannot reserve the
+	 * memory it sums so many selections in
+	 * @throws NullPointerException if {@code values}, {@code rows} or {@code offsets} is {@code null}
 	 */
 	public static SelectionSums sumSelections(CodeValues values, long[] rows, long[] offsets, boolean allBut) {
 		Objects.requireNonNull(values, "values");
@@ -135,7 +143,9 @@ public final class Columns {
 	 * @param allBut whether a selection is every row but those it lists
 	 * @return the partials of each selection
 	 * @throws IllegalArgumentException if the validity is not one a value, the offsets do not cut {@code rows} into
-	 * lists, a listed row is not one of {@code values}, or, with {@code allBut}, a list does not ascend
+	 * lists, a listed row is not one of {@code values}, a list does not strictly ascend with {@code allBut}, or the
+	 * native library cannot reserve the memory it sums so many selections in
+	 * @throws NullPointerException if {@code values}, {@code rows} or {@code offsets} is {@code null}
 	 */
 	public static SelectionSums sumSelections(long[] values, boolean[] validity, long[] rows, long[] offsets,
 			boolean allBut) {
@@ -153,7 +163,9 @@ public final class Columns {
 	 * @param allBut whether a selection is every row but those it lists
 	 * @return the partials of each selection
 	 * @throws IllegalArgumentException if the validity is not one a value, the offsets do not cut {@code rows} into
-	 * lists, a listed row is not one of {@code values}, or, with {@code allBut}, a list does not ascend
+	 * lists, a listed row is not one of {@code values}, a list does not strictly ascend with {@code allBut}, or the
+	 * native library cannot reserve the memory it sums so many selections in
+	 * @throws NullPointerException if {@code values}, {@code rows} or {@code offsets} is {@code null}
 	 */
 	public static SelectionSums sumSelections(float[] values, boolean[] validity, long[] rows, long[] offsets,
 			boolean allBut) {
@@ -171,7 +183,9 @@ public final class Columns {
 	 * @param allBut whether a selection is every row but those it lists
 	 * @return the partials of each selection
 	 * @throws IllegalArgumentException if the validity is not one a value, the offsets do not cut {@code rows} into
-	 * lists, a listed row is not one of {@code values}, or, with {@code allBut}, a list does not ascend
+	 * lists, a listed row is not one of {@code values}, a list does not strictly ascend with {@code allBut}, or the
+	 * native library cannot reserve the memory it sums so many selections in
+	 * @throws NullPointerException if {@code values}, {@code rows} or {@code offsets} is {@code null}
 	 */
 	public static SelectionSums sumSelections(double[] values, boolean[] validity, long[] rows, long[] offsets,
 			boolean allBut) {

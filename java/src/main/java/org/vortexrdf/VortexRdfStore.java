@@ -542,8 +542,8 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * {@return the least and the greatest code a position holds over a probe's rows, those it keeps of its match, within
 	 * its window; empty where it keeps none} They are those of the codes {@link #matchCodes} writes at that position. A
 	 * position the pattern binds holds one code, so the probe is only counted, as far as its first row; a run found by
-	 * binary search that ascends in the position is read at its two ends; otherwise the position's codes are passed over.
-	 * Needs a {@code dictionary} store.
+	 * binary search, with nothing left to check and ascending in the position, is read at its two ends; otherwise the
+	 * position's codes are passed over. Needs a {@code dictionary} store.
 	 *
 	 * @param probe the pattern and what to keep of its match
 	 * @param position the position whose codes to bound
@@ -560,7 +560,9 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @param position the position whose codes to bound
 	 * @param cancel the token the call races, or {@code null} for none
 	 * @throws VortexException on a store without a dictionary
-	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the read is done
+	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the call, while the call
+	 * waits for data, or, on file, between blocks of 65,536 matching rows of a pass; on a store in memory the read runs
+	 * in one step, so a cancel stops it only before it starts
 	 */
 	public Optional<CodeBounds> matchCodeBounds(Probe probe, Probe.Position position, CancelToken cancel) {
 		int column = position.ordinal();
@@ -581,8 +583,9 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * {@return the distinct codes a position holds over a probe's rows, ascending, each beside the number of rows holding
 	 * it; none where the probe keeps no row} They count the codes {@link #matchCodes} writes at that position, so a sum
 	 * over the position is each code's value times its count. A position the pattern binds holds one code, so the probe
-	 * is only counted; a sorted run of many rows a code is searched for where each code ends; otherwise the position's
-	 * codes are passed over, in memory that follows the distinct codes. Needs a {@code dictionary} store.
+	 * is only counted; a sorted run with nothing left to check that ascends in the position and holds many rows a code
+	 * is searched for where each code ends; otherwise the position's codes are passed over, in memory that follows the
+	 * distinct codes. Needs a {@code dictionary} store.
 	 *
 	 * @param probe the pattern and what to keep of its match
 	 * @param position the position whose codes to count
@@ -599,7 +602,9 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @param position the position whose codes to count
 	 * @param cancel the token the call races, or {@code null} for none
 	 * @throws VortexException on a store without a dictionary
-	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the read is done
+	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the call, while the call
+	 * waits for data, or, on file, between blocks of 65,536 matching rows of a pass, or of the codes whose searches
+	 * cost as much; on a store in memory the read runs in one step, so a cancel stops it only before it starts
 	 */
 	public ValueCounts matchValueCounts(Probe probe, Probe.Position position, CancelToken cancel) {
 		int column = position.ordinal();

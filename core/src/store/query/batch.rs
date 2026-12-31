@@ -324,10 +324,10 @@ impl VortexRdfStore {
     /// with nothing left to check that ascends in the column is read at the
     /// window's two ends; any other probe's rows are passed over, that column
     /// alone, a chunk at a time, a pass on file yielding to the runtime
-    /// between blocks of 65,536 rows. A probe's terms are looked up as codes
-    /// first where a located run can read the view; on any other view (one
-    /// narrowed to some rows) a probe binding a term keeps it, and is passed
-    /// over whether or not it binds the column. An
+    /// between blocks of 65,536 matching rows. A probe's terms are looked up
+    /// as codes first where a located run can read the view; on any other view
+    /// (one narrowed to some rows) a probe binding a term keeps it, and is
+    /// passed over whether or not it binds the column. An
     /// [`InvalidOperation`](crate::VortexRdfError::InvalidOperation) on a
     /// store whose rows are not all in its term dictionary.
     pub async fn probe_code_bounds(
@@ -377,8 +377,8 @@ impl VortexRdfStore {
     /// many rows a code is read at its boundaries, a search a code; any other
     /// probe's rows are passed over, that column alone, a chunk at a time, in
     /// memory that follows the distinct codes. On file both yield to the
-    /// runtime between blocks of 65,536 rows, or of the codes whose searches
-    /// cost as much. A probe's terms are looked up as
+    /// runtime between blocks of 65,536 matching rows, or of the codes whose
+    /// searches cost as much. A probe's terms are looked up as
     /// [`probe_code_bounds`](Self::probe_code_bounds) looks them up. An
     /// [`InvalidOperation`](crate::VortexRdfError::InvalidOperation) on a
     /// store whose rows are not all in its term dictionary.

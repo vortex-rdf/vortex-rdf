@@ -836,17 +836,17 @@ class QuadIterator:
 class CancelToken:
     """A cancel token for one query's long calls: passed as ``cancel=`` to
     `VortexRdfStore.match_codes`, `count_quads`, `match_codes_many`,
-    `count_quads_many`, `match_code_chunks`, `iter_quads` and
-    `match_column_chunks`, it stops them from any thread. A call or pull
-    still in progress when the token is cancelled stops at its next wait
-    for data (on file, the next split boundary) and raises `Cancelled`; one
-    that finishes without waiting again (in memory, a chunk's or a probe's
-    gather) returns its result, and the next call or pull given the token
-    raises `Cancelled`. `iter_quads` and `match_column_chunks` read a
-    chunk's terms within the raced pull but build its Python strings
-    unraced, so a cancel then is raised by the next pull. Cancelling is
-    final. Without a token those calls run on the
-    calling thread, unraced."""
+    `count_quads_many`, `match_code_chunks`, `iter_quads`,
+    `match_column_chunks`, `match_code_bounds`, `match_value_counts` and
+    `view_statistics`, it stops them from any thread. A call or pull still in
+    progress when the token is cancelled stops at its next wait for data (on
+    file, the next split boundary) and raises `Cancelled`; one that finishes
+    without waiting again (in memory, a chunk's or a probe's gather) returns
+    its result, and the next call or pull given the token raises `Cancelled`.
+    `iter_quads` and `match_column_chunks` read a chunk's terms within the
+    raced pull but build its Python strings unraced, so a cancel then is
+    raised by the next pull. Cancelling is final. Without a token those calls
+    run on the calling thread, unraced."""
 
     def __init__(self) -> None: ...
     def cancel(self) -> None:
@@ -1120,9 +1120,9 @@ class VortexRdfStore:
         a store without term codes raises ``VortexRdfError``, never None.
         With a `cancel` token the read races it (`CancelToken`): it raises
         ``Cancelled`` when the token is cancelled before the call, while the
-        call waits for data, or, on file, between the blocks of 65,536 rows a
-        pass over the rows reads; a store in memory answers before a cancel
-        raced with the call can land."""
+        call waits for data, or, on file, between blocks of 65,536 matching
+        rows of a pass; on a store in memory the read runs in one step, so a
+        cancel stops it only before it starts."""
         ...
     def match_value_counts(
         self,
@@ -1145,9 +1145,9 @@ class VortexRdfStore:
         ``VortexRdfError``. With a `cancel` token the read races it
         (`CancelToken`): it raises ``Cancelled`` when the token is cancelled
         before the call, while the call waits for data, or, on file, between
-        the blocks of 65,536 rows a pass over the rows reads and of the codes
-        a search of boundaries finds; a store in memory answers before a
-        cancel raced with the call can land."""
+        blocks of 65,536 matching rows of a pass, or of the codes whose
+        searches cost as much; on a store in memory the read runs in one step,
+        so a cancel stops it only before it starts."""
         ...
     def view_statistics(
         self,
@@ -1242,8 +1242,8 @@ def fold_by_group(
     value.
 
     Lengths that differ, a group id not below `groups`, more groups than
-    memory holds, and a buffer of other items than `values` and `validity`
-    take raise ``ValueError``; an object that is no buffer raises
+    memory can be reserved for, and a buffer of other items than `values` and
+    `validity` take raise ``ValueError``; an object that is no buffer raises
     ``TypeError``. A negative `groups`, or one of 2**64 or more, raises
     ``OverflowError``, as does such an int in a `group_ids` sequence."""
     ...
@@ -1261,11 +1261,13 @@ def sum_selections(
     ``rows[offsets[i]:offsets[i + 1]]``, so ``n`` selections have ``n + 1``
     offsets, from 0 to ``len(rows)``. It is those rows, in any order, each
     added as often as it is listed; or, with `all_but`, every row but those,
-    which then ascend within the list. The call releases the GIL.
+    which then strictly ascend within the list (each is above the one before
+    it, so none is listed twice). The call releases the GIL.
 
     `values`, `validity` and what is null are those of `fold_by_group`.
-    Offsets that do not cut `rows` into lists, a row the values do not have
-    and, with `all_but`, a list that does not ascend raise ``ValueError``.
+    Offsets that do not cut `rows` into lists, a row the values do not have,
+    more selections than memory can be reserved for and, with `all_but`, a
+    list that does not strictly ascend raise ``ValueError``.
 
     A selection costs its listed rows. With `all_but` that holds for the
     integers after one pass over the values; a float selection costs the rows

@@ -187,6 +187,8 @@ if (integers) {
 `valuesOfCodes(column, codes)` reads the values of literals by code, a row a code in the list's order, so an aggregate or an expression takes a number or a date with no term decoded; `valuesOfRange(column, { start, end })` reads them for a range of codes:
 
 ```javascript
+import { foldByGroup } from '@vortex-rdf/vortex-rdf-store';
+
 const ages = store.matchCodes(null, foafAge, null, null);
 const numbers = dict.valuesOfCodes('int', ages.o);
 numbers.values;    // a BigInt64Array, a row a code

@@ -32,9 +32,10 @@ pub struct SelectionSums {
 /// `rows[offsets[i]..offsets[i + 1]]`, so `n` selections have `n + 1`
 /// offsets, from 0 to the number of listed rows. It is those rows, in any
 /// order, each added as often as it is listed; or, with `all_but`, every row
-/// of `values` but those, which then ascend within the list. `validity`,
-/// when given, is false for each null row. Nothing is summed when the
-/// arguments are refused.
+/// of `values` but those, which then strictly ascend within the list (each is
+/// above the one before it, so none is listed twice). A row is null where
+/// `validity`, when given, is false or its value is NaN. A refusal answers no
+/// partials.
 ///
 /// A selection costs its listed rows. With `all_but` that holds for the
 /// integers and the booleans after one pass over `values`, whose totals each
@@ -146,8 +147,8 @@ struct Lists<'a> {
 impl<'a> Lists<'a> {
     /// Refuses offsets that do not cut `rows` into lists, a row that is not
     /// below `values`, and, where a selection is every row but its list, a
-    /// list that does not ascend. Past it every offset and every row fits a
-    /// `usize`.
+    /// list that does not strictly ascend. Past it every offset and every row
+    /// fits a `usize`.
     fn check(&self, values: usize) -> Result<(), FoldError> {
         let (Some(&first), Some(&last)) = (self.offsets.first(), self.offsets.last()) else {
             return Err(FoldError::NoOffsets);

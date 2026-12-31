@@ -1809,63 +1809,59 @@ located run; a read that asks that run first and saw it decline the probe
 `probe_value_counts`, `count_probe`) keeps them as below, without asking it
 again. Such a read takes the keeps in column order, as `keep_many` does, and
 applies first the keeps answered without a pass over the rows, in that order
-(a view's keep applied them when called): the
-binary searches, locations and listings above (a served view's subjects
-only while no keep a pass answers is before them),
-and on file the point reads. The last of them, no keep a pass answers before
-it, stops once it has found the rows the read reaches where it finds them in
-the kept match's order: a served view's searches of a range of its index (its
-whole run, or a window of it), and its subjects located with no column pinned
-past the base's prefix. On file such a location's search that reaches a chunk
-whose encoding the probes decline gives up there, after as many subjects as
-the reach let it locate: the view's rows are then all tested once and the
-kept ones read off the base, in base order, as a read that locates them all
-reads them, so every read of the probe comes in one order. Any other finds
-every row it keeps, the rows a later
-keep, a pass, an earlier keep's runs or a bound graph narrows included. It
-then tests every other keep in one pass over
-the view's rows, which stops at the kept row its window reaches: a served
-view's in its index's order (below), any other's in base order. Over an
-unserved view, on file the pass consumes the splits in file order, a
-split's pending filter evaluated with the keeps over the rows of the zones
-they leave, its zones classed only once the pass takes it, and where the reach is
-under a zone's rows it evaluates them in growing pieces, a zone's rows first
-and four times as many each after, as a filter's early-exit fold does
-([§15.2](#152-window-size_capped-exists)). Its evaluations are spawned onto
-the runtime's workers as the whole pass's are, at first only as many in
-flight as the workers run at once, then twice as many after each split or
-piece that leaves the window short, up to the whole pass's window, so a read
-its first rows fill reads little past them and one they never fill runs as
-fast as the whole pass. In memory the pass walks a compare left pending
+(a view's keep applied them when called): the binary searches, locations and
+listings above (a served view's subjects only while no keep a pass answers is
+before them), and on file the point reads. The last of them, no keep a pass
+answers before it, stops once it has found the rows the read reaches where it
+finds them in the kept match's order: a served view's searches of a range of its
+index (its whole run, or a window of it), and its subjects located with no
+column pinned past the base's prefix. On file such a location's search that
+reaches a chunk whose encoding the probes decline gives up there, after as many
+subjects as the reach let it locate: the view's rows are then all tested once
+and the kept ones read off the base, in base order, as a read that locates them
+all reads them, so every read of the probe comes in one order. Any other finds
+every row it keeps, the rows a later keep, a pass, an earlier keep's runs or a
+bound graph narrows included. It then tests every other keep in one pass over
+the view's rows, which stops at the kept row its window reaches: a served view's
+in its index's order (below), any other's in base order. Over an unserved view,
+on file the pass consumes the splits in file order, a split's pending filter
+evaluated with the keeps over the rows of the zones they leave, its zones
+classed only once the pass takes it, and where the reach is under a zone's rows
+it evaluates them in growing pieces, a zone's rows first and four times as many
+each after, as a filter's early-exit fold does
+([§15.2](#152-window-size_capped-exists)). Its evaluations are spawned onto the
+runtime's workers as the whole pass's are, at first only as many in flight as
+the workers run at once, then twice as many after each split or piece that
+leaves the window short, up to the whole pass's window, so a read its first rows
+fill reads little past them and one they never fill runs as fast as the whole
+pass. In memory the pass walks a compare left pending
 ([§6.3](#63-residual-column-filtering)) as a window does, in growing runs of
-zones or growing pieces of its rows, from the first zone the keeps' zone
-checks leave, found zone by zone, and skipping those they rule out where it
-goes zone by zone, comparing each part as it goes, or compares it whole where
-a window would, and any other selection in growing
-pieces from a zone's rows, so it compares and tests rows only as far as the
-window reaches. Over a served view the pass reads the keeps' columns at the
-view's rows in its index's order, in growing pieces, a zone's rows first and
-four times as many each after, and stops at the piece that brings the kept
-rows to the window's reach: in memory through the component's probes (at
-most 65,536 rows a read, the kept rows' ids then read off the rid column at
-those rows alone), on file through the child's columns over its located
-range or at its kept rows. Past the first piece, the keeps' zone checks
-against the index's zone maps, built then (on file the maps read then, on
-first use), class each piece as a pass over every row classes the view's
-rows (above): no row of a zone that holds none of a keep's codes is read,
-the rows of a zone every keep takes whole are kept untested as far as the
-window reaches, and the rest are tested, so a window answered by its first
-piece builds no zone check. A run bound to a graph is checked only as far as
-the pass reaches: in memory a graph check not yet run is walked in growing
-runs of zones, each run's matches tested as found, and on file an unlocated
-run's rows are found in growing pieces of its bound, each piece's tested as
-found, the run kept as located once the pieces reach the bound's end. The
-window stays served, its rows kept on the plan. A window of no row reads
-nothing, whatever its offset. The kept rows are in one order whichever keeps
-answer them (base order, or a served view's index's order), so the window
-holds the rows of the whole kept match, and the match itself, its path
-included, never depends on the window. A read of every row keeps its keeps
-in order, as above.
+zones or growing pieces of its rows, from the first zone the keeps' zone checks
+leave, found zone by zone, and skipping those they rule out where it goes zone
+by zone, comparing each part as it goes, or compares it whole where a window
+would, and any other selection in growing pieces from a zone's rows, so it
+compares and tests rows only as far as the window reaches. Over a served view
+the pass reads the keeps' columns at the view's rows in its index's order, in
+growing pieces, a zone's rows first and four times as many each after, and stops
+at the piece that brings the kept rows to the window's reach: in memory through
+the component's probes (at most 65,536 rows a read, the kept rows' ids then read
+off the rid column at those rows alone), on file through the child's columns
+over its located range or at its kept rows. Past the first piece, the keeps'
+zone checks against the index's zone maps, built then (on file the maps read
+then, on first use), class each piece as a pass over every row classes the
+view's rows (above): no row of a zone that holds none of a keep's codes is read,
+the rows of a zone every keep takes whole are kept untested as far as the window
+reaches, and the rest are tested, so a window answered by its first piece builds
+no zone check. A run bound to a graph is checked only as far as the pass
+reaches: in memory a graph check not yet run is walked in growing runs of zones,
+each run's matches tested as found, and on file an unlocated run's rows are
+found in growing pieces of its bound, each piece's tested as found, the run kept
+as located once the pieces reach the bound's end. The window stays served, its
+rows kept on the plan. A window of no row reads nothing, whatever its offset.
+The kept rows are in one order whichever keeps answer them (base order, or a
+served view's index's order), so the window holds the rows of the whole kept
+match, and the match itself, its path included, never depends on the window. A
+read of every row keeps its keeps in order, as above.
 
 ### 15.2 `window`, `size_capped`, `exists`
 
@@ -2368,7 +2364,7 @@ them unread and unsorted, however short. One that checks rows walks them
 as they come, no block past a run's end, where they hold 64 rows or more on
 average, or 128 where their rows lie under 64 rows of span apart, close
 enough for the merge to set them as a bitmap's bits
-([`runs_worth_walking`](../core/src/store/query/located/run/window.rs#L395)),
+([`runs_worth_walking`](../core/src/store/query/located/run/window.rs#L396)),
 and merges shorter ones first: a block costs about what comparing 60 rows
 in the merge does (on file 0.2 µs against 3.5 ns a row), and a bitmap
 costs less a row. Runs left in the index that hold 512 rows or more on
@@ -2379,7 +2375,7 @@ which tells whether they come in row-id order and how close their rows
 lie. In memory, with glibc tuned as the Python bindings tune it, runs in
 row-id order of 256 rows took 1.15 times as long to walk a run at a time
 as to read and walk as one, and of 512 rows 0.96 times
-([`WALKED_IN_PLACE_RUN_ROWS`](../core/src/store/query/located/run/window.rs#L553)).
+([`WALKED_IN_PLACE_RUN_ROWS`](../core/src/store/query/located/run/window.rs#L554)).
 A range's slice of a reference index, its codes' runs one after another,
 is left unread in the index too where no row of it is checked in place or
 dropped outside a span. A count in memory that checks rows splits it into
@@ -2483,8 +2479,12 @@ has passed 65,536 rows since its last yield
 ([`paced`](../core/src/store/scan/column_reads.rs#L132)), whether the chunks are
 a located run's or the general match's, and the boundaries between codes, each
 code counted as `ROWS_PER_SEARCHED_CODE` rows. A cancel raced with the read
-lands there, and its worker runs other tasks. A read of one block or less
-returns on its first poll, and in memory no read yields, whatever its size.
+lands there, and its worker runs other tasks. The rows a pass counts are the
+match's, those it is handed: the rows a run's checks test and reject are not
+counted, so a located run whose checks pass few of the rows they test is walked
+with few yields or none, as `probe_codes` and the counts walk it. A read of one
+block or less returns on its first poll, and in memory no read yields, whatever
+its size.
 
 ## 16. Source map
 

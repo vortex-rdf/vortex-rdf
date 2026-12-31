@@ -693,10 +693,10 @@ async fn test_value_counts_are_those_written() {
 /// counted: 2,000 rows of 4 objects by copy at the boundaries, up to 500
 /// rows a searched code, and by a pass past it, as by the constant itself;
 /// 300 rows of 100 objects, fewer than one searched code is worth, by a pass
-/// with no end read. A column no two ends bound takes a pass without them, hashed where
-/// its codes descend: by copy the subjects, which start again with each
-/// object, by reference the objects, which start again with each subject. A
-/// reference run's subjects ascend, so their pass hashes nothing.
+/// with no end read. A column no two ends bound takes a pass without them,
+/// hashed where its codes descend: by copy the subjects, which start again
+/// with each object, by reference the objects, which start again with each
+/// subject. A reference run's subjects ascend, so their pass hashes nothing.
 #[tokio::test]
 async fn test_the_rows_a_code_choose_boundaries_or_a_pass() {
     if !locate_enabled() {
