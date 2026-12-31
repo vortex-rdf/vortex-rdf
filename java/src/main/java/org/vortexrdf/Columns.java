@@ -45,7 +45,7 @@ public final class Columns {
 	 * @param groups the number of groups
 	 * @return the partials of each group
 	 * @throws IllegalArgumentException if there is not one group id a value, one is not below {@code groups},
-	 * {@code groups} is negative, or the memory for so many groups cannot be had
+	 * {@code groups} is negative, or the native library cannot reserve the memory it folds so many groups in
 	 */
 	public static GroupFold foldByGroup(CodeValues values, long[] groupIds, int groups) {
 		Objects.requireNonNull(values, "values");
@@ -63,7 +63,8 @@ public final class Columns {
 	 * @param groups the number of groups
 	 * @return the partials of each group
 	 * @throws IllegalArgumentException if the validity or the group ids are not one a value, a group id is not below
-	 * {@code groups}, {@code groups} is negative, or the memory for so many groups cannot be had
+	 * {@code groups}, {@code groups} is negative, or the native library cannot reserve the memory it folds so many
+	 * groups in
 	 */
 	public static GroupFold foldByGroup(long[] values, boolean[] validity, long[] groupIds, int groups) {
 		return fold(CodeValues.Rows.LONGS, values, validity, 0, groupIds, groups);
@@ -78,7 +79,8 @@ public final class Columns {
 	 * @param groups the number of groups
 	 * @return the partials of each group
 	 * @throws IllegalArgumentException if the validity or the group ids are not one a value, a group id is not below
-	 * {@code groups}, {@code groups} is negative, or the memory for so many groups cannot be had
+	 * {@code groups}, {@code groups} is negative, or the native library cannot reserve the memory it folds so many
+	 * groups in
 	 */
 	public static GroupFold foldByGroup(float[] values, boolean[] validity, long[] groupIds, int groups) {
 		return fold(CodeValues.Rows.FLOATS, values, validity, 0, groupIds, groups);
@@ -93,7 +95,8 @@ public final class Columns {
 	 * @param groups the number of groups
 	 * @return the partials of each group
 	 * @throws IllegalArgumentException if the validity or the group ids are not one a value, a group id is not below
-	 * {@code groups}, {@code groups} is negative, or the memory for so many groups cannot be had
+	 * {@code groups}, {@code groups} is negative, or the native library cannot reserve the memory it folds so many
+	 * groups in
 	 */
 	public static GroupFold foldByGroup(double[] values, boolean[] validity, long[] groupIds, int groups) {
 		return fold(CodeValues.Rows.DOUBLES, values, validity, 0, groupIds, groups);
