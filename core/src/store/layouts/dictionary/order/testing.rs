@@ -87,7 +87,99 @@ pub(crate) fn mixed_terms() -> Vec<String> {
         .map(|(lexical, local)| typed(lexical, local)),
     );
     terms.extend([usd("1"), usd("1.0"), usd("10"), usd("9.5"), usd("one")]);
+    terms.extend(dates());
+    terms.extend(datetimes());
     terms
+}
+
+/// `xsd:dateTime` literals in the order their codes take: without a
+/// timezone, three of a value and two of none, then with one, five of a
+/// value, four of them one instant, and one of none.
+pub(crate) fn datetimes() -> Vec<String> {
+    [
+        "2008-06-19T24:00:00",
+        "2008-06-20T00:00:00",
+        "2008-06-20T00:00:01",
+        "2008-06-20T00:00:00.1234567",
+        "yesterday",
+        "2008-06-20T00:00:00+14:00",
+        "2008-06-20T00:00:00+00:00",
+        "2008-06-20T00:00:00-00:00",
+        "2008-06-20T00:00:00Z",
+        "2008-06-20T02:00:00+02:00",
+        "2008-06-20T00:00:00.1234567Z",
+    ]
+    .map(|lexical| format!("\"{lexical}\"^^<{XSD}dateTime>"))
+    .into()
+}
+
+/// The values of [`datetimes`], by code: what the `datetime` column holds
+/// for each and what the `tz_offset` column does.
+pub(crate) const DATETIME_CELLS: [(Option<i64>, Option<i16>); 11] = [
+    (Some(1_213_920_000_000_000), None),
+    (Some(1_213_920_000_000_000), None),
+    (Some(1_213_920_001_000_000), None),
+    (None, None),
+    (None, None),
+    (Some(1_213_869_600_000_000), Some(840)),
+    (Some(1_213_920_000_000_000), Some(0)),
+    (Some(1_213_920_000_000_000), Some(0)),
+    (Some(1_213_920_000_000_000), Some(0)),
+    (Some(1_213_920_000_000_000), Some(120)),
+    (None, None),
+];
+
+/// `xsd:date` literals in the order their codes take: without a timezone,
+/// two of a value and two of none, then with one, four of a value, by their
+/// first moments, and one of none. The first two with a timezone start at
+/// one moment on two days, and the third is of an earlier day than the
+/// second.
+pub(crate) fn dates() -> Vec<String> {
+    [
+        "2008-06-19",
+        "2008-06-20",
+        "2008-06-31",
+        "5881580-07-12",
+        "2008-06-19-10:00",
+        "2008-06-20+14:00",
+        "2008-06-19-12:00",
+        "2008-06-20Z",
+        "5881580-07-12Z",
+    ]
+    .map(|lexical| format!("\"{lexical}\"^^<{XSD}date>"))
+    .into()
+}
+
+/// The values of [`dates`], by code: what the `date` column holds for each
+/// and what the `tz_offset` column does.
+pub(crate) const DATE_CELLS: [(Option<i32>, Option<i16>); 9] = [
+    (Some(14_049), None),
+    (Some(14_050), None),
+    (None, None),
+    (None, None),
+    (Some(14_049), Some(-600)),
+    (Some(14_050), Some(840)),
+    (Some(14_049), Some(-720)),
+    (Some(14_050), Some(0)),
+    (None, None),
+];
+
+/// The lexical form of the `i`th of a run of ascending days: the first 28
+/// of each month from 2000 on.
+pub(crate) fn day(i: usize) -> String {
+    let (year, month, of_month) = (2000 + i / 336, i / 28 % 12 + 1, i % 28 + 1);
+    format!("{year}-{month:02}-{of_month:02}")
+}
+
+/// `n` `xsd:date` literals with a timezone, in code order: each
+/// [`day`] at `+14:00`, `Z` and `-12:00`, whose last starts after the next
+/// day's first, so that the days descend where the first moments ascend.
+pub(crate) fn zoned_days(n: usize) -> Vec<String> {
+    let zoned = |i: usize| {
+        let timezone = ["+14:00", "Z", "-12:00"][i % 3];
+        format!("\"{}{timezone}\"^^<{XSD}date>", day(i / 3))
+    };
+    in_order((0..n).map(zoned).collect())
 }
 
 /// About `n` distinct spellings drawn from every class by a fixed sequence,

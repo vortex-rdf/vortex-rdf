@@ -27,8 +27,8 @@ pub use layouts::LayoutStrategy;
 pub use layouts::dictionary::DictionaryQuadSink;
 pub use layouts::dictionary::{
     CaseMap, CodeValues, DictReader, DictSnapshot, FilterRanges, KindRanges, LangRangeSections,
-    NumOp, Number, TermClass, TermPredicate, TermValue, TextOptions, TextPredicate, TypeSection,
-    TypeSectionMap, ValueBuffer, ValueColumn, Verdict, distinct_codes,
+    NumOp, Number, Temporal, TermClass, TermPredicate, TermValue, TextOptions, TextPredicate,
+    TypeSection, TypeSectionMap, ValueBuffer, ValueColumn, Verdict, distinct_codes,
 };
 pub use persist::export::export_rdf;
 pub use query::batch::{Probe, QuadRows, QuadRowsStream, default_lookahead};

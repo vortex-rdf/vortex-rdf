@@ -1,15 +1,18 @@
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use futures::FutureExt as _;
+use vortex_buffer::Buffer;
 
 use super::*;
 use crate::common::vocab::XSD;
 use crate::store::layouts::dictionary::TermDictionary;
-use crate::store::layouts::dictionary::order::testing::{generated_terms, in_order, mixed_terms};
+use crate::store::layouts::dictionary::order::testing::{
+    dates, datetimes, day, generated_terms, in_order, mixed_terms, zoned_days,
+};
 use crate::store::layouts::dictionary::order::{TermClass, TermKey};
 use crate::store::layouts::dictionary::predicates::PartVerdict;
 use crate::store::layouts::dictionary::predicates::testing::{
-    all as all_of, numeric_edges, p, predicates, text,
+    all as all_of, numeric_edges, p, predicates, temporal_comparisons, temporal_edges, text,
 };
 
 /// A resident dictionary of `terms`, and the terms in its order.
@@ -461,4 +464,220 @@ fn long_fractions_are_one_undecided_range() {
     let found = ranged(&dict, dict.sections(), &p("num_lt", "1000"));
     assert_eq!(found.passed, vec![0..1_001]);
     assert!(found.undecided.is_empty());
+}
+
+/// `predicate` answers for every code of `terms` as `eval` does for its
+/// spelling, in the ranges found (`found`) and over all the codes as
+/// candidates (`filtered`). A range leaves a code undecided only where its
+/// spelling is, or in the tail its text decides: that of the dates and the
+/// dateTimes without a timezone.
+pub(crate) fn assert_answers_as_spelled(
+    predicate: &TermPredicate,
+    terms: &[String],
+    found: &FilterRanges,
+    filtered: &(Buffer<TermCode>, Buffer<TermCode>),
+) {
+    let in_passed = held_by(&found.passed, terms.len());
+    let in_undecided = held_by(&found.undecided, terms.len());
+    let (passed, undecided) = filtered;
+    for (at, term) in terms.iter().enumerate() {
+        let why = format!("{predicate} on {term:?}");
+        let want = predicate.eval(term);
+        match (in_passed[at], in_undecided[at]) {
+            (true, true) => panic!("{why}: passed and undecided"),
+            (true, false) => assert_eq!(want, Verdict::True, "{why}: passed"),
+            (false, false) => assert_eq!(want, Verdict::False, "{why}: failed"),
+            (false, true) => {
+                let key = TermKey::of(term);
+                let by_text = key.class() == TermClass::Temporal && !key.valued();
+                assert!(want == Verdict::Unknown || by_text, "{why}: undecided");
+            }
+        }
+        let code = at as TermCode;
+        let got = if passed.binary_search(&code).is_ok() {
+            Verdict::True
+        } else if undecided.binary_search(&code).is_ok() {
+            Verdict::Unknown
+        } else {
+            Verdict::False
+        };
+        assert_eq!(got, want, "{why}: as a candidate");
+    }
+}
+
+/// Dates and dateTimes of every section and part, among terms of the other
+/// classes a comparison of them answers for whole.
+pub(crate) fn temporal_terms() -> Vec<String> {
+    let mut terms = temporal_edges();
+    terms.extend(dates());
+    terms.extend(datetimes());
+    terms.extend(zoned_days(300));
+    terms
+}
+
+/// Predicates, and the ranges each gives over one dictionary.
+pub(crate) type Ranged = Vec<(TermPredicate, FilterRanges)>;
+
+/// The ranges of a comparison beside it: those it passes and those it leaves
+/// undecided, each by its first code and its end.
+fn gives(
+    predicate: TermPredicate,
+    passed: &[(TermCode, TermCode)],
+    undecided: &[(TermCode, TermCode)],
+) -> (TermPredicate, FilterRanges) {
+    let ranges = |bounds: &[(TermCode, TermCode)]| {
+        let ranges = bounds.iter().map(|&(start, end)| start..end);
+        ranges.collect::<Vec<_>>()
+    };
+    let ranges = FilterRanges {
+        passed: ranges(passed),
+        undecided: ranges(undecided),
+    };
+    (predicate, ranges)
+}
+
+/// Dictionaries of a few terms, and the ranges comparisons give over each,
+/// counted by hand: [`dates`] against a date two of them start with, and four
+/// neighbouring microseconds against a dateTime between the second and the
+/// third.
+pub(crate) fn ranges_by_hand() -> [(Vec<String>, Ranged); 2] {
+    let date = |kind: &str| p(kind, "2008-06-20+14:00");
+    // The dates without a timezone, then their tail, and the tail of those
+    // with one.
+    let open = [(0, 4), (8, 9)];
+    let of_dates = vec![
+        gives(date("date_eq"), &[(4, 6)], &open),
+        gives(date("date_gt"), &[(6, 8)], &open),
+        gives(date("date_ge"), &[(4, 8)], &open),
+        gives(date("date_lt"), &[], &open),
+    ];
+    let micros = (5..9)
+        .map(|digit| format!("\"2008-06-20T00:00:00.12345{digit}Z\"^^<{XSD}dateTime>"))
+        .collect();
+    let between = |kind: &str| p(kind, "2008-06-20T00:00:00.1234567Z");
+    let of_micros = vec![
+        gives(between("datetime_lt"), &[(0, 1)], &[(1, 2)]),
+        gives(between("datetime_le"), &[(0, 2)], &[(2, 3)]),
+        gives(between("datetime_gt"), &[(3, 4)], &[(2, 3)]),
+        gives(between("datetime_ge"), &[(2, 4)], &[(1, 2)]),
+        gives(between("datetime_eq"), &[], &[(1, 3)]),
+        gives(between("datetime_ne"), &[(0, 1), (3, 4)], &[(1, 3)]),
+    ];
+    [(dates(), of_dates), (micros, of_micros)]
+}
+
+/// A date comparison's code ranges hold the codes whose spellings answer so,
+/// whether its constant has a timezone, has none, is out of the columns'
+/// range or is between two microseconds.
+#[test]
+fn a_date_comparisons_ranges_are_those_of_its_spellings() {
+    let (dict, terms) = dictionary(temporal_terms());
+    let every: Vec<TermCode> = (0..terms.len() as TermCode).collect();
+    for predicate in temporal_comparisons() {
+        let found = ranged(&dict, dict.sections(), &predicate);
+        let filtered = dict.filter_codes(&predicate, &every).unwrap();
+        assert_answers_as_spelled(&predicate, &terms, &found, &filtered);
+    }
+    for (terms, cases) in ranges_by_hand() {
+        let (dict, sorted) = dictionary(terms.clone());
+        assert_eq!(sorted, terms);
+        for (predicate, want) in cases {
+            let found = ranged(&dict, dict.sections(), &predicate);
+            assert_eq!(found, want, "{predicate}");
+        }
+    }
+}
+
+/// 4,000 days as dates, codes 0 to 4,000, and as the dateTimes they start
+/// at, codes from 4,000 on, and the ranges a window of them gives: four weeks
+/// from 2008-06-20 on, the 2,847th day, the same with the last day included,
+/// and every dateTime after one.
+pub(crate) fn date_windows() -> (Vec<String>, Ranged) {
+    let mut terms: Vec<String> = (0..4_000)
+        .map(|i| format!("\"{}\"^^<{XSD}date>", day(i)))
+        .collect();
+    terms.extend((0..4_000).map(|i| format!("\"{}T00:00:00\"^^<{XSD}dateTime>", day(i))));
+    assert_eq!(
+        [day(2_847), day(2_873)],
+        ["2008-06-20", "2008-07-18"].map(str::to_owned)
+    );
+    let from = || p("date_ge", "2008-06-20");
+    let cases = vec![
+        gives(
+            all_of([from(), p("date_lt", "2008-07-18")]),
+            &[(2_847, 2_873)],
+            &[],
+        ),
+        gives(
+            all_of([from(), p("date_le", "2008-07-18")]),
+            &[(2_847, 2_874)],
+            &[],
+        ),
+        gives(
+            p("datetime_gt", "2008-06-20T00:00:00"),
+            &[(6_848, 8_000)],
+            &[],
+        ),
+    ];
+    (terms, cases)
+}
+
+/// A window of dates is one code range, and nothing beside it is undecided.
+#[test]
+fn a_date_window_is_one_code_range() {
+    let (terms, cases) = date_windows();
+    let (dict, sorted) = dictionary(terms.clone());
+    assert_eq!(sorted, terms);
+    for (predicate, want) in cases {
+        let found = ranged(&dict, dict.sections(), &predicate);
+        assert_eq!(found, want, "{predicate}");
+    }
+}
+
+/// Reads that give one value for every term.
+struct Always(TermValue);
+
+impl VerdictReads for Always {
+    async fn value_of(&self, _: &TypeSection<'_>, _: TermCode) -> Result<TermValue> {
+        Ok(self.0)
+    }
+
+    async fn first_not(
+        &self,
+        _: &TypeSection<'_>,
+        codes: Range<TermCode>,
+        _: impl Fn(TermValue) -> bool + Send + Sync,
+    ) -> Result<TermCode> {
+        Ok(codes.end)
+    }
+
+    async fn iri_prefix_codes(&self, _: &str) -> Result<Option<Range<TermCode>>> {
+        Ok(None)
+    }
+}
+
+/// A value a comparison has no standing for, which no section of its
+/// datatype's holds, is a `Deserialization` error, in the same words for a
+/// number and for a date.
+#[test]
+fn a_value_of_another_column_is_an_error() {
+    let (dict, _) = dictionary(vec![
+        format!("\"5\"^^<{XSD}integer>"),
+        format!("\"2008-06-20\"^^<{XSD}date>"),
+    ]);
+    for (predicate, value) in [
+        (p("num_lt", "5"), TermValue::Date(5)),
+        (p("date_lt", "2008-06-20"), TermValue::Int(5)),
+    ] {
+        let found = ranges(&Always(value), dict.sections(), &predicate)
+            .now_or_never()
+            .expect("the reads never wait");
+        let error = found.expect_err("a value of no standing");
+        assert!(
+            matches!(error, VortexRdfError::Deserialization(_)),
+            "{error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("no value of its column"), "{text}");
+    }
 }

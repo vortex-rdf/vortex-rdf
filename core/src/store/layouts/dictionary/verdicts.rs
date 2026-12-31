@@ -1,21 +1,23 @@
-//! What a predicate decides over a dictionary's codes before a term is
-//! read, under either residency. A candidate's part of its type section
-//! decides it where every term of the part gets one verdict
-//! ([`TermPredicate::part_verdict`]); a numeric comparison cuts a numeric
-//! section's valued part in runs of codes, one verdict each, found by
-//! searches of the section's value column ([`value_runs`]), and a `STR()`
-//! prefix cuts the IRIs in three, found by a search of their terms
-//! ([`prefix_runs`]); where a column's values stand in no such runs, a
-//! candidate's own value decides it ([`TermPredicate::value_verdict`]).
-//! Only a candidate none of these decides is left for its term to be read.
+//! What a predicate decides over a dictionary's codes before a term is read,
+//! under either residency. A candidate's part of its type section decides it
+//! where every term of the part gets one verdict
+//! ([`TermPredicate::part_verdict`]); a comparison cuts a section's valued
+//! part in runs of codes, one verdict each, found by searches of the
+//! section's values ([`value_runs`]): a numeric one each numeric section, and
+//! one of dates or dateTimes the section of its constant's datatype whose
+//! values have a timezone where the constant has one and none where it has
+//! none. A `STR()` prefix cuts the IRIs in three, found by a search of their
+//! terms ([`prefix_runs`]). Where a column's values stand in no such runs, a
+//! candidate's own value decides it ([`TermPredicate::value_verdict`]). Only
+//! a candidate none of these decides is left for its term to be read.
 
 use std::ops::Range;
 
 use crate::error::{Result, VortexRdfError};
 use crate::store::schema::TermCode;
 
-use super::order::{TermClass, TermValue, TypeSection, TypeSectionMap, ValueColumn};
-use super::predicates::{PartVerdict, TermPredicate, Verdict};
+use super::order::{OrderedBy, TermClass, TermValue, TypeSection, TypeSectionMap};
+use super::predicates::{Comparison, PartVerdict, TermPredicate, Verdict};
 
 /// What a verdict reads of a dictionary before any candidate's term, under
 /// either residency: the values of its valued terms, and where a prefix's
@@ -50,13 +52,14 @@ pub(super) trait VerdictReads: Sync {
     ) -> impl Future<Output = Result<Option<Range<TermCode>>>> + Send;
 }
 
-/// The column holding the values of `codes`, a run of `section`'s valued
-/// terms. An `InvalidOperation` error for no code, for codes outside the
+/// What the values of `codes`, a run of `section`'s valued terms, ascend
+/// by: the column holding them, or the two that give a zoned date's first
+/// moment. An `InvalidOperation` error for no code, for codes outside the
 /// section's valued part and for a section with no column.
-pub(super) fn column_of(section: &TypeSection<'_>, codes: &Range<TermCode>) -> Result<ValueColumn> {
+pub(super) fn order_of(section: &TypeSection<'_>, codes: &Range<TermCode>) -> Result<OrderedBy> {
     let valued = section.valued();
     let inside = valued.start <= codes.start && codes.start < codes.end && codes.end <= valued.end;
-    section.column().filter(|_| inside).ok_or_else(|| {
+    section.ordered_by().filter(|_| inside).ok_or_else(|| {
         VortexRdfError::InvalidOperation(format!(
             "codes {codes:?} are not valued terms of the dictionary's section {}",
             section.index()
@@ -204,9 +207,10 @@ pub(super) async fn part_runs(
     members(predicate, &mut leaves);
     let mut runs = whole(Decision::Verdict(Verdict::True));
     for member in leaves {
-        let of_member = match (member, member.part_verdict(class, label, valued)) {
-            (TermPredicate::Num(..), PartVerdict::ByValue) => {
-                value_runs(values, member, section).await?
+        let part = member.part_verdict(class, label, valued);
+        let of_member = match (member.comparison(), part) {
+            (Some(comparison), PartVerdict::ByValue) => {
+                value_runs(values, comparison, section).await?
             }
             (_, PartVerdict::ByText) if class == TermClass::Iri => {
                 prefix_runs(values, member, codes.clone()).await?
@@ -246,32 +250,27 @@ async fn prefix_runs(
     Ok(runs)
 }
 
-/// The runs a numeric comparison cuts the valued part of `section` in: as
-/// the column's values ascend their standings against the constant do not
-/// descend ([`Number::standing`](super::predicates::Number::standing)), so
-/// each standing's values are one run of codes, bounded by a search of the
-/// column, and get one verdict. Where the standings do not ascend (a
-/// decimal column's long fractions against a float or a double), each
-/// code's own value decides it.
+/// The runs a comparison cuts the valued part of `section` in, a part its
+/// values decide: as the section's values ascend their standings against the
+/// constant do not descend ([`Comparison::standing`]), so each standing's
+/// values are one run of codes, bounded by a search of the values, and get
+/// one verdict. Where the standings do not ascend (a decimal column's long
+/// fractions against a float or a double), each code's own value decides it.
 async fn value_runs(
     values: &impl VerdictReads,
-    comparison: &TermPredicate,
+    comparison: Comparison<'_>,
     section: &TypeSection<'_>,
 ) -> Result<Runs> {
     let mut runs = Runs::default();
     let valued = section.valued();
-    let TermPredicate::Num(op, number) = comparison else {
-        runs.push(valued, Decision::Text);
-        return Ok(runs);
-    };
-    if !number.standings_ascend(section.has_long_fractions()) {
+    if !comparison.standings_ascend(section.has_long_fractions()) {
         runs.push(valued, Decision::Value);
         return Ok(runs);
     }
     let standing = |value: TermValue| {
-        number.standing(value).ok_or_else(|| {
+        comparison.standing(value).ok_or_else(|| {
             VortexRdfError::Deserialization(format!(
-                "the dictionary's {:?} section {:?} holds {value:?}, no number of its column",
+                "the dictionary's {:?} section {:?} holds {value:?}, no value of its column",
                 section.class(),
                 section.label()
             ))
@@ -285,13 +284,13 @@ async fn value_runs(
             valued.end
         } else {
             let same = |value| {
-                number
+                comparison
                     .standing(value)
                     .is_some_and(|s| s.rank() <= first.rank())
             };
             values.first_not(section, at + 1..valued.end, same).await?
         };
-        runs.push(at..end, Decision::Verdict(first.verdict(*op)));
+        runs.push(at..end, Decision::Verdict(first.verdict(comparison.op())));
         at = end;
     }
     Ok(runs)

@@ -266,11 +266,12 @@ fn halfway_between_floats(x: f64) -> bool {
     f64::from(near) != x && (f64::from(near) + f64::from(far)) / 2.0 == x
 }
 
-/// Where a number stands against a constant: the orderings it may take
-/// once XPath has promoted both ([`compare_nums`]), which give each
+/// Where a value stands against a constant: the orderings it may take, a
+/// number's once XPath has promoted both ([`compare_nums`]), which give each
 /// operator's verdict, and a rank that does not descend as the values of
-/// one numeric column ascend ([`Number::standings_ascend`]), the same for
-/// the values of one column only where the orderings are.
+/// one section ascend (a number's where [`Number::standings_ascend`] says
+/// so), the same for the values of one section only where the orderings
+/// are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Standing {
     /// 0 and 6 for a number left to the engine, below and above the ones
@@ -282,18 +283,41 @@ pub(crate) struct Standing {
 }
 
 impl Standing {
+    /// The standing of a value the model orders: the two orderings it may
+    /// take against the constant.
+    pub(super) fn of([p, q]: [Ordering; 2]) -> Self {
+        Self {
+            rank: (1 + p as i8 + 1 + q as i8 + 1) as u8,
+            orderings: Some([p, q]),
+        }
+    }
+
     /// The rank, which orders the standings of one column's values.
     pub(crate) fn rank(self) -> u8 {
         self.rank
     }
 
-    /// The verdict of `number <op> constant`: where the engines' roundings
+    /// The verdict of `value <op> constant`: where the engines' roundings
     /// part, a verdict both give.
     pub(crate) fn verdict(self, op: NumOp) -> Verdict {
         match self.orderings {
             Some([p, q]) if op.apply(p) == op.apply(q) => op.apply(p),
             _ => Verdict::Unknown,
         }
+    }
+}
+
+/// The verdict of `lit <op> constant` for a literal with no value to compare
+/// with the constant's: ordering the two is a type error, and `=`'s term
+/// equality is a type error for the spec and false or an error for Oxigraph,
+/// so each fails. `!=` falls back to RDF term inequality, which the spec
+/// makes a type error between two literals that are not the same term, while
+/// Oxigraph, knowing both datatypes, answers that the terms differ: the
+/// engine decides.
+pub(super) fn no_value(op: NumOp) -> Verdict {
+    match op {
+        NumOp::Ne => Verdict::Unknown,
+        NumOp::Lt | NumOp::Le | NumOp::Gt | NumOp::Ge | NumOp::Eq => Verdict::False,
     }
 }
 
@@ -513,23 +537,22 @@ impl Number {
         self.value.decided()
     }
 
-    /// `value <op> self` for a numeric literal's value as its value column
-    /// holds it ([`numeric_value`]): the verdict [`compare`](Self::compare)
-    /// gives the literal. `None` for a value of no numeric column.
-    pub(super) fn compare_value(&self, op: NumOp, value: TermValue) -> Option<Verdict> {
-        Some(self.standing(value)?.verdict(op))
-    }
-
-    /// Where `value`, a numeric literal's as its value column holds it,
-    /// stands against the constant. `None` for a value of no numeric
-    /// column.
+    /// Where `value`, a numeric literal's as its value column holds it
+    /// ([`numeric_value`]), stands against the constant: its verdicts are
+    /// those [`compare`](Self::compare) gives the literal. `None` for a
+    /// value of no numeric column.
     pub(crate) fn standing(&self, value: TermValue) -> Option<Standing> {
         let value = match value {
             TermValue::Int(value) => Num::Int(value.into()),
             TermValue::Decimal(units) => Num::of_units(units),
             TermValue::Float(value) => Num::Float(value),
             TermValue::Double(value) => Num::Double(value),
-            TermValue::Boolean(_) | TermValue::Number(_) => return None,
+            TermValue::Boolean(_)
+            | TermValue::Number(_)
+            | TermValue::Datetime(_)
+            | TermValue::Date(_)
+            | TermValue::ZonedDate { .. }
+            | TermValue::TzOffset(_) => return None,
         };
         Some(self.against(value))
     }
@@ -547,17 +570,14 @@ impl Number {
 
     /// Where `value` stands against the constant.
     fn against(&self, value: Num) -> Standing {
-        let orderings = compare_nums(value, self.value);
-        let rank = match orderings {
-            Some([p, q]) => 1 + p as i8 + 1 + q as i8 + 1,
+        match compare_nums(value, self.value) {
+            Some(orderings) => Standing::of(orderings),
             // Left to the engine: a value too wide to promote, at the
             // column's end its sign names, or every value of the column.
-            None if value.is_negative() => 0,
-            None => 6,
-        };
-        Standing {
-            rank: rank as u8,
-            orderings,
+            None => Standing {
+                rank: if value.is_negative() { 0 } else { 6 },
+                orderings: None,
+            },
         }
     }
 
@@ -577,15 +597,7 @@ impl Number {
     fn verdict(&self, op: NumOp, operand: Operand) -> Verdict {
         match operand {
             Operand::Number(value) => self.against(value).verdict(op),
-            // `!=` falls back to RDF term inequality, which the spec makes a
-            // type error between two literals that are not the same term,
-            // while Oxigraph, knowing both datatypes, answers that the terms
-            // differ: the engine decides.
-            Operand::NoValue if matches!(op, NumOp::Ne) => Verdict::Unknown,
-            // No operator orders a number against a non-number, and `=`'s
-            // term equality is a type error for the spec and false or an
-            // error for Oxigraph: false either way.
-            Operand::NoValue => Verdict::False,
+            Operand::NoValue => no_value(op),
             Operand::Undecided => Verdict::Unknown,
         }
     }
@@ -778,8 +790,8 @@ mod tests {
 
     /// As a column's values ascend, their standings against a constant do
     /// not descend, and the values of one standing get one verdict from
-    /// each operator, the one the comparison gives each: so a verdict's
-    /// values are runs of the column, which two searches bound.
+    /// each operator: so a verdict's values are runs of the column, which
+    /// two searches bound.
     #[test]
     fn standings_ascend_with_a_columns_values() {
         let short_and_long: Vec<&str> = [SHORT_DECIMALS, LONG_DECIMALS].concat();
@@ -797,15 +809,6 @@ mod tests {
                     .iter()
                     .map(|&value| constant.standing(value).unwrap())
                     .collect();
-                for (value, standing) in values.iter().zip(&standings) {
-                    for op in OPS {
-                        assert_eq!(
-                            Some(standing.verdict(op)),
-                            constant.compare_value(op, *value),
-                            "{value:?} {op:?} {constant:?}"
-                        );
-                    }
-                }
                 if !constant.standings_ascend(*long_fractions) {
                     continue;
                 }

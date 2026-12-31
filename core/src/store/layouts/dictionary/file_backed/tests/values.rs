@@ -10,13 +10,23 @@ use super::*;
 use crate::common::vocab::XSD;
 use crate::io::read::available_parallelism;
 use crate::observe::{Event, Recorder};
-use crate::store::layouts::dictionary::order::testing::in_order;
-use crate::store::layouts::dictionary::order::{TermKey, ValueColumn};
+use crate::store::layouts::dictionary::order::testing::{
+    DATE_CELLS, dates, datetimes, day, in_order, zoned_days,
+};
+use crate::store::layouts::dictionary::order::{OrderedBy, TermKey, TermValue, ValueColumn};
 use crate::store::layouts::dictionary::predicates::PartVerdict;
-use crate::store::layouts::dictionary::predicates::testing::{all, p, predicates};
+use crate::store::layouts::dictionary::predicates::testing::{
+    all, p, predicates, temporal_comparisons,
+};
 use crate::store::layouts::dictionary::values::ValueBuffer;
-use crate::store::layouts::dictionary::values::by_code::tests::rows_of;
-use crate::store::layouts::dictionary::verdicts::tests::{bracketed_terms, every_kind_of_term};
+use crate::store::layouts::dictionary::values::by_code::tests::{
+    date_rows, datetime_rows, datetimes_after_integers, rows_of,
+};
+use crate::store::layouts::dictionary::verdicts::VerdictReads as _;
+use crate::store::layouts::dictionary::verdicts::tests::{
+    assert_answers_as_spelled, bracketed_terms, date_windows, every_kind_of_term, ranges_by_hand,
+    temporal_terms,
+};
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::test_hooks::CodeBase;
 
@@ -210,6 +220,64 @@ async fn a_numeric_comparison_reads_a_value_leaf_where_a_range_ends() {
     assert_eq!(fbd.debug_windows_requested(), 0, "a term window asked for");
 }
 
+/// Over the file as in memory, a date comparison's code ranges hold the codes
+/// whose spellings answer so.
+#[tokio::test]
+async fn a_date_comparisons_ranges_are_those_of_its_spellings() {
+    let terms = in_order(temporal_terms());
+    let (native, _) = native_over(&terms, 64).await;
+    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+    let every: Vec<TermCode> = (0..terms.len() as TermCode).collect();
+    for predicate in temporal_comparisons() {
+        let found = fbd.filter_ranges(&predicate).await.unwrap();
+        let filtered = fbd.filter_codes(&predicate, &every).await.unwrap();
+        assert_answers_as_spelled(&predicate, &terms, &found, &filtered);
+    }
+    for (terms, cases) in ranges_by_hand() {
+        let (native, _) = native_over(&terms, 2).await;
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        for (predicate, want) in cases {
+            let found = fbd.filter_ranges(&predicate).await.unwrap();
+            assert_eq!(found, want, "{predicate}");
+        }
+    }
+}
+
+/// A window of dates is one code range, which reads the leaf of the
+/// section's first value, that of its last and one where the range ends, and
+/// no term. Over dates with a timezone a comparison reads the leaves of two
+/// columns.
+#[tokio::test]
+async fn a_date_window_is_one_code_range() {
+    let (terms, cases) = date_windows();
+    let (native, _) = native_over(&terms, 256).await;
+    for (predicate, want) in cases {
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        let mut rec = Recorder::start();
+        let found = fbd.filter_ranges(&predicate).await.unwrap();
+        assert_eq!(found, want, "{predicate}");
+        let read = fbd.debug_value_leaves_read();
+        assert!(read <= 4, "{predicate}: {read} value leaves read");
+        assert_eq!(rec.take_count(&Event::TermDecompressed), 0, "{predicate}");
+        assert_eq!(fbd.debug_windows_requested(), 0, "{predicate}");
+    }
+
+    let terms = zoned_days(3_000);
+    let (native, _) = native_over(&terms, 256).await;
+    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+    let constant = format!("{}Z", day(500));
+    let found = fbd.filter_ranges(&p("date_ge", &constant)).await.unwrap();
+    // Before it start the 500 days before it, each in three timezones, and
+    // its own at `+14:00`.
+    assert_eq!(found.passed, vec![1_501..3_000]);
+    assert!(found.undecided.is_empty());
+    let read = fbd.debug_value_leaves_read();
+    assert_eq!(
+        read, 6,
+        "{read} value leaves read, not three of each column"
+    );
+}
+
 /// A needle with a value is searched by it on the file as in memory: the
 /// windows' bounds place it in one window, that window's leaf of its
 /// section's value column gives the run of the terms of its value, and
@@ -283,6 +351,27 @@ async fn a_valued_needle_decompresses_only_terms_of_its_value() {
     assert_eq!(fbd.encode_many(&integers).await.unwrap(), want);
     let read = decompressed();
     assert!(read <= most_read, "a batch read {read} terms");
+
+    // A dateTime by its instant: 600 without a timezone, in windows of 100.
+    let terms: Vec<String> = (0..600)
+        .map(|i| {
+            let (minute, second) = (i / 60, i % 60);
+            format!("\"2008-06-20T00:{minute:02}:{second:02}\"^^<{XSD}dateTime>")
+        })
+        .collect();
+    let (native, _) = native_over(&terms, 100).await;
+    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+    assert_eq!(fbd.debug_value_leaves("datetime"), 6);
+    decompressed();
+    assert_eq!(fbd.encode_exact(&terms[250]).await.unwrap(), Some(250));
+    assert_eq!(decompressed(), 1);
+    // The one value column of the file is `datetime`.
+    assert_eq!(fbd.debug_value_leaves_read(), 1);
+    let columns: Vec<ValueColumn> = ValueColumn::ALL
+        .into_iter()
+        .filter(|column| fbd.debug_value_leaves(column.name()) > 0)
+        .collect();
+    assert_eq!(columns, [ValueColumn::Datetime]);
 }
 
 /// A dictionary whose reads wait answers as one whose reads do not: its
@@ -385,37 +474,48 @@ async fn kept_value_leaves_are_bounded_by_their_budget() {
     }
 }
 
-/// A dictionary child whose `int` column is cut in leaves of 300 rows,
-/// nulls and values together, across its term windows: a file another
-/// writer could lay out, which this crate does not.
-async fn int_column_in_leaves_of_300(resident: &TermDictionary) -> FileBackedDict {
-    let native = native_int_leaves_of_300(resident).await;
+/// The `int` column in leaves of 300 rows, for [`native_in_leaves`].
+const INT_IN_300S: [(ValueColumn, usize); 1] = [(ValueColumn::Int, 300)];
+
+/// A handle on the file of [`native_in_leaves`].
+async fn columns_in_leaves(
+    resident: &TermDictionary,
+    columns: &[(ValueColumn, usize)],
+) -> FileBackedDict {
+    let native = native_in_leaves(resident, columns).await;
     FileBackedDict::open(&native).await.unwrap().unwrap()
 }
 
-/// The opened file of [`int_column_in_leaves_of_300`], for a handle of
-/// other budgets.
-async fn native_int_leaves_of_300(resident: &TermDictionary) -> NativeStoreFile {
+/// A dictionary child whose every column of `columns` is cut in leaves of
+/// as many rows as stand beside it, nulls and values together, across its
+/// term windows: a file another writer could lay out, which this crate does
+/// not.
+async fn native_in_leaves(
+    resident: &TermDictionary,
+    columns: &[(ValueColumn, usize)],
+) -> NativeStoreFile {
     use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex_layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
     use vortex_layout::layouts::struct_::StructStrategy;
 
     let leaves = || ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
-    let cut = RepartitionStrategy::new(
-        leaves(),
-        RepartitionWriterOptions {
-            block_size_minimum: 0,
-            block_len_multiple: 300,
-            block_size_target: None,
-            canonicalize: true,
-        },
-    );
+    let mut strategy =
+        StructStrategy::new(Arc::new(FlatLayoutStrategy::default()), Arc::new(leaves()));
+    for &(column, rows) in columns {
+        let cut = RepartitionStrategy::new(
+            leaves(),
+            RepartitionWriterOptions {
+                block_size_minimum: 0,
+                block_len_multiple: rows,
+                block_size_target: None,
+                canonicalize: true,
+            },
+        );
+        strategy = strategy.with_field_writer(column.name(), Arc::new(cut));
+    }
     let mut write = resident.to_write().unwrap();
-    write.strategy = Arc::new(
-        StructStrategy::new(Arc::new(FlatLayoutStrategy::default()), Arc::new(leaves()))
-            .with_field_writer("int", Arc::new(cut)),
-    );
+    write.strategy = Arc::new(strategy);
     let bytes = crate::tests::write_dict_only_store_as(resident, write).await;
     crate::tests::open_native_bytes(bytes)
 }
@@ -429,7 +529,7 @@ async fn a_value_column_cut_in_other_leaves_is_searched_alike() {
     let terms = integers_in_windows();
     let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
     let resident = TermDictionary::compress_windowed(plain, 1_000).unwrap();
-    let fbd = int_column_in_leaves_of_300(&resident).await;
+    let fbd = columns_in_leaves(&resident, &INT_IN_300S).await;
     assert_eq!(fbd.debug_window_count(), 11);
     assert_eq!(fbd.debug_value_leaves("int"), 37, "11,000 rows in 300s");
     let every: Vec<TermCode> = (0..terms.len() as TermCode).collect();
@@ -464,6 +564,218 @@ async fn a_value_column_cut_in_other_leaves_is_searched_alike() {
     // Every leaf holding an integer was read, each once: the integers'
     // rows, 500 to 10,500, are in the leaves from row 300 to row 10,500.
     assert_eq!(fbd.debug_value_leaves_read(), 34);
+}
+
+/// The value of each of `terms`, every one of which has one.
+fn values_of(terms: &[String]) -> Vec<TermValue> {
+    let value = |term: &String| TermKey::of(term).value().expect("a value");
+    terms.iter().map(value).collect()
+}
+
+/// How many of `values`, zoned dates, are of an earlier day than the one
+/// before them.
+fn days_descending(values: &[TermValue]) -> usize {
+    let day = |value: &TermValue| match value {
+        TermValue::ZonedDate { day, .. } => *day,
+        other => panic!("{other:?} is no zoned date"),
+    };
+    let pairs = values.windows(2);
+    pairs.filter(|pair| day(&pair[0]) > day(&pair[1])).count()
+}
+
+/// Zoned dates are found by their first moments, which the day and the
+/// offset give together, though the days alone descend among them: every
+/// lookup, every value and every search over their section, in memory and in
+/// the file. A search over the file reads one leaf of each of the two
+/// columns at most.
+#[tokio::test]
+async fn zoned_dates_are_found_by_their_first_moment() {
+    let terms = zoned_days(3_000);
+    let values = values_of(&terms);
+    assert!(days_descending(&values) > 900, "days ascend");
+    let (native, resident) = native_over(&terms, 256).await;
+    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+    let section = resident.sections().section(0);
+    assert_eq!(section.ordered_by(), Some(OrderedBy::ZonedDates));
+    let every = section.valued();
+    assert_eq!(every, 0..3_000);
+    for (code, (term, &value)) in terms.iter().zip(&values).enumerate() {
+        let code = code as TermCode;
+        assert_eq!(resident.encode(term).unwrap(), Some(code), "{term}");
+        assert_eq!(fbd.encode(term).await.unwrap(), Some(code), "{term}");
+        assert_eq!(resident.value_of(&section, code).await.unwrap(), value);
+        assert_eq!(fbd.value_of(&section, code).await.unwrap(), value);
+    }
+    let outside = [i32::MIN, i32::MAX].map(|day| TermValue::ZonedDate { day, tz_offset: 0 });
+    let needles = values.iter().step_by(97).copied().chain(outside);
+    let mut found = Vec::new();
+    for needle in needles {
+        let below = |value: TermValue| value.order_bits() < needle.order_bits();
+        let want = values.partition_point(|&value| below(value)) as TermCode;
+        let got = resident.first_not(&section, every.clone(), below).await;
+        assert_eq!(got.unwrap(), want, "{needle:?}");
+        let fresh = FileBackedDict::open(&native).await.unwrap().unwrap();
+        let got = fresh.first_not(&section, every.clone(), below).await;
+        assert_eq!(got.unwrap(), want, "{needle:?}");
+        let read = fresh.debug_value_leaves_read();
+        assert!(read <= 2, "{needle:?}: {read} value leaves read");
+        found.push(want);
+    }
+    assert_eq!(found[found.len() - 2..], [0, 3_000]);
+}
+
+/// Zoned dates whose two columns are cut in leaves that never line up, by
+/// another writer, after dates without a timezone, which fill one of them:
+/// every search and every lookup answers as in memory.
+#[tokio::test]
+async fn zoned_dates_cut_in_other_leaves_are_searched_alike() {
+    let mut terms: Vec<String> = (0..500)
+        .map(|i| format!("\"{}\"^^<{XSD}date>", day(i)))
+        .collect();
+    terms.extend(zoned_days(3_000));
+    let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+    let resident = TermDictionary::compress_windowed(plain, 1_000).unwrap();
+    let columns = [(ValueColumn::Date, 300), (ValueColumn::TzOffset, 170)];
+    let fbd = columns_in_leaves(&resident, &columns).await;
+    assert_eq!(fbd.debug_window_count(), 4);
+    assert_eq!(fbd.debug_value_leaves("date"), 12, "3,500 rows in 300s");
+    assert_eq!(fbd.debug_value_leaves("tz_offset"), 21, "and in 170s");
+
+    let section = resident.sections().section(1);
+    let every = section.valued();
+    assert_eq!(every, 500..3_500);
+    let values = values_of(&terms[500..]);
+    for (at, needle) in values.iter().enumerate().step_by(29) {
+        for (inclusive, start) in [(false, 0), (true, 0), (false, at / 2), (true, at / 2)] {
+            let bits = needle.order_bits() + u128::from(inclusive);
+            let below = |value: TermValue| value.order_bits() < bits;
+            let part = values[start..].partition_point(|&value| below(value));
+            let want = every.start + (start + part) as TermCode;
+            let codes = every.start + start as TermCode..every.end;
+            let got = resident.first_not(&section, codes.clone(), below).await;
+            assert_eq!(got.unwrap(), want, "{needle:?}");
+            let got = fbd.first_not(&section, codes, below).await;
+            assert_eq!(got.unwrap(), want, "{needle:?}");
+        }
+    }
+    for i in (0..1_000).step_by(13) {
+        // Present, and absent: of a moment a term has, and of one none has.
+        for timezone in ["+14:00", "Z", "-12:00", "+00:00", "+13:59", "-05:00"] {
+            let needle = format!("\"{}{timezone}\"^^<{XSD}date>", day(i));
+            let at = terms.partition_point(|term| cmp_terms(term, &needle).is_lt());
+            let held = (terms.get(at) == Some(&needle)).then_some(at as TermCode);
+            assert_eq!(resident.encode_exact(&needle), held, "{needle}");
+            assert_eq!(fbd.encode_exact(&needle).await.unwrap(), held, "{needle}");
+            assert_eq!(resident.lower_bound(&needle), at as TermCode, "{needle}");
+            let bound = fbd.lower_bound(&needle).await.unwrap();
+            assert_eq!(bound, at as TermCode, "{needle}");
+        }
+    }
+    let present: Vec<&str> = terms.iter().map(String::as_str).collect();
+    let codes: Vec<Option<TermCode>> = (0..3_500).map(Some).collect();
+    assert_eq!(resident.encode_many(&present).unwrap(), codes);
+    assert_eq!(fbd.encode_many(&present).await.unwrap(), codes);
+}
+
+/// The file of [`dates`] in one window, its column `missing`, `date` or
+/// `tz_offset`, null at the row of code 5, a valued date with a timezone.
+async fn dates_missing(missing: ValueColumn) -> NativeStoreFile {
+    use crate::io::container::{
+        BufferedComponentSource, NativeComponentWrite, dict_child_strategy,
+    };
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::struct_::{StructArray, StructArrayExt as _};
+    use vortex_array::validity::Validity;
+    use vortex_array::{ArrayRef, IntoArray as _};
+
+    let terms = dates();
+    let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+    let resident = TermDictionary::compress_windowed(plain, 100).unwrap();
+    let chunks = resident.child_chunks().unwrap();
+    let mut ctx = VORTEX_SESSION.create_execution_ctx();
+    let [chunk] = chunks.as_slice() else {
+        panic!("{} windows", chunks.len());
+    };
+    let chunk = chunk.clone().execute::<StructArray>(&mut ctx).unwrap();
+    let names: Vec<&str> = chunk.names().iter().map(|name| name.as_ref()).collect();
+    assert_eq!(names, ["_dict_term", "date", "tz_offset"]);
+    let mut fields: Vec<ArrayRef> = chunk.iter_unmasked_fields().cloned().collect();
+    let mut cells = DATE_CELLS;
+    match missing {
+        ValueColumn::Date => {
+            cells[5].0 = None;
+            let days = cells.map(|(day, _)| day);
+            fields[1] = PrimitiveArray::from_option_iter(days).into_array();
+        }
+        ValueColumn::TzOffset => {
+            cells[5].1 = None;
+            let offsets = cells.map(|(_, tz_offset)| tz_offset);
+            fields[2] = PrimitiveArray::from_option_iter(offsets).into_array();
+        }
+        other => panic!("a date fills no {} column", other.name()),
+    }
+    let chunk = StructArray::try_new(names.into(), fields, terms.len(), Validity::NonNullable);
+    let write = NativeComponentWrite::new(
+        resident.to_write().unwrap().descriptor.clone(),
+        Arc::new(BufferedComponentSource::try_new(vec![chunk.unwrap().into_array()]).unwrap()),
+        dict_child_strategy(std::iter::empty()),
+    )
+    .unwrap();
+    let bytes = crate::tests::write_dict_only_store_as(&resident, write).await;
+    crate::tests::open_native_bytes(bytes)
+}
+
+/// A valued date with a timezone whose day or offset is null in the file is
+/// a `Deserialization` error where the cell is read: by code, by a lookup and
+/// by a search of the file, and as the file is loaded whole.
+#[tokio::test]
+async fn a_cell_missing_at_a_zoned_date_is_an_error() {
+    for (missing, whole) in [
+        (ValueColumn::TzOffset, ValueColumn::Date),
+        (ValueColumn::Date, ValueColumn::TzOffset),
+    ] {
+        let native = dates_missing(missing).await;
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        let terms = dates();
+        let refused = |error: Option<VortexRdfError>| {
+            let error = error.expect("a null cell read as a value");
+            assert!(
+                matches!(error, VortexRdfError::Deserialization(_)),
+                "{error}"
+            );
+            let column = format!("{} column", missing.name());
+            assert!(error.to_string().contains(&column), "{error}");
+        };
+        refused(fbd.values_of_codes(missing, &[5]).await.err());
+        refused(fbd.values_of_range(missing, 0..9).await.err());
+        refused(fbd.encode(&terms[5]).await.err());
+        refused(fbd.lower_bound(&terms[6]).await.err());
+        let sections = fbd.sections();
+        let zoned = sections.section(1);
+        refused(fbd.value_of(&zoned, 5).await.err());
+        let search = fbd.first_not(&zoned, 4..8, |value| {
+            value.order_bits() < TermKey::of(&terms[6]).value().unwrap().order_bits()
+        });
+        refused(search.await.err());
+        // The other column is whole.
+        let cells = fbd.values_of_range(whole, 0..9).await.unwrap();
+        assert_eq!(rows_of(&cells), date_rows(whole));
+
+        let reader = native
+            .component_reader(crate::io::container::DICT_COMPONENT_NAME)
+            .unwrap()
+            .expect("a dictionary child");
+        let loaded = TermDictionary::from_child_reader(
+            reader,
+            native.dict_sections().clone(),
+            native.dict_bracketed_iris(),
+        );
+        refused(loaded.await.err());
+    }
+    // The dates without a timezone fill no offset.
+    let native = dates_missing(ValueColumn::TzOffset).await;
+    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+    assert_eq!(fbd.encode(&dates()[1]).await.unwrap(), Some(1));
 }
 
 /// The values of a list of codes, in any order and repeated, and of a range
@@ -501,6 +813,45 @@ async fn values_by_code_are_those_of_the_resident_dictionary() {
         }
         assert_eq!(rec.take_count(&Event::TermDecompressed), 0);
         assert_eq!(fbd.debug_windows_requested(), 0, "a term window asked for");
+    }
+}
+
+/// A dateTime's instant and its offset read by code out of the file's two
+/// columns as out of memory: a list's and a range's, null where a term has
+/// none, whatever other valued terms are before them.
+#[tokio::test]
+async fn a_datetimes_columns_read_by_code() {
+    for (terms, before) in [(datetimes(), 0), (datetimes_after_integers(), 2)] {
+        let (native, _) = native_over(&terms, 2).await;
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        let len = terms.len() as TermCode;
+        for column in [ValueColumn::Datetime, ValueColumn::TzOffset] {
+            let mut want = datetime_rows(column, before);
+            let range = fbd.values_of_range(column, 0..len).await.unwrap();
+            assert_eq!(rows_of(&range), want, "{column:?}");
+            let codes: Vec<TermCode> = (0..len).rev().collect();
+            let list = fbd.values_of_codes(column, &codes).await.unwrap();
+            want.reverse();
+            assert_eq!(rows_of(&list), want, "{column:?}");
+        }
+    }
+}
+
+/// A date's day as written and its offset read by code out of the file's two
+/// columns as out of memory: a list's and a range's, null where a term has
+/// none.
+#[tokio::test]
+async fn a_dates_columns_read_by_code() {
+    let (native, _) = native_over(&dates(), 2).await;
+    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+    for column in [ValueColumn::Date, ValueColumn::TzOffset] {
+        let mut want = date_rows(column);
+        let range = fbd.values_of_range(column, 0..9).await.unwrap();
+        assert_eq!(rows_of(&range), want, "{column:?}");
+        let codes: Vec<TermCode> = (0..9).rev().collect();
+        let list = fbd.values_of_codes(column, &codes).await.unwrap();
+        want.reverse();
+        assert_eq!(rows_of(&list), want, "{column:?}");
     }
 }
 
@@ -593,7 +944,7 @@ fn two_sections_in_a_leaf() -> TermDictionary {
 #[tokio::test]
 async fn a_leaf_of_two_sections_is_read_once() {
     let resident = two_sections_in_a_leaf();
-    let native = native_int_leaves_of_300(&resident).await;
+    let native = native_in_leaves(&resident, &INT_IN_300S).await;
     let codes: Vec<TermCode> = (0..201).rev().collect();
     for budget in [VALUE_CACHE_BYTES, 0] {
         let fbd = FileBackedDict::open_with_budgets(&native, 4 << 20, budget)
@@ -675,7 +1026,7 @@ async fn a_ranges_values_are_read_from_leaves_cut_anywhere() {
         (integers, 0..11_000, 34),
         (two_sections_in_a_leaf(), 0..201, 1),
     ] {
-        let fbd = int_column_in_leaves_of_300(&resident).await;
+        let fbd = columns_in_leaves(&resident, &INT_IN_300S).await;
         let got = fbd
             .values_of_range(ValueColumn::Int, codes.clone())
             .await
@@ -688,7 +1039,7 @@ async fn a_ranges_values_are_read_from_leaves_cut_anywhere() {
     }
     // With no leaf kept, a second ask for the leaf is a second read.
     let resident = two_sections_in_a_leaf();
-    let native = native_int_leaves_of_300(&resident).await;
+    let native = native_in_leaves(&resident, &INT_IN_300S).await;
     let fbd = FileBackedDict::open_with_budgets(&native, 4 << 20, 0)
         .await
         .unwrap()

@@ -5,6 +5,7 @@
 use super::escaping::escaped_literal_cases;
 use super::*;
 use crate::store::layouts::dictionary::order::cmp_terms;
+use crate::store::layouts::dictionary::order::testing::day;
 use crate::store::{CaseMap, DictReader, TermPredicate, TextOptions};
 use oxrdf::{BlankNode, Literal};
 use std::collections::HashSet;
@@ -53,6 +54,28 @@ fn mixed_kind_quads() -> Vec<Quad> {
             GraphName::DefaultGraph,
         ),
     ];
+    // Dates and dateTimes, with a timezone and without, one of each datatype
+    // of a form it does not allow.
+    let temporal = [
+        ("2008-06-19", oxrdf::vocab::xsd::DATE),
+        ("2008-06-20", oxrdf::vocab::xsd::DATE),
+        ("2008-06-31", oxrdf::vocab::xsd::DATE),
+        ("2008-06-19-12:00", oxrdf::vocab::xsd::DATE),
+        ("2008-06-20+14:00", oxrdf::vocab::xsd::DATE),
+        ("2008-06-20T00:00:00", oxrdf::vocab::xsd::DATE_TIME),
+        ("2008-06-20T12:30:00.5", oxrdf::vocab::xsd::DATE_TIME),
+        ("yesterday", oxrdf::vocab::xsd::DATE_TIME),
+        ("2008-06-20T00:00:00Z", oxrdf::vocab::xsd::DATE_TIME),
+        ("2008-06-20T02:00:00+02:00", oxrdf::vocab::xsd::DATE_TIME),
+    ];
+    quads.extend(temporal.map(|(lexical, datatype)| {
+        Quad::new(
+            s(2),
+            iri("when"),
+            Term::Literal(Literal::new_typed_literal(lexical, datatype)),
+            GraphName::DefaultGraph,
+        )
+    }));
     quads.extend(modular_quads(12, 3, 4));
     quads
 }
@@ -513,8 +536,8 @@ async fn assert_reader_matches_snapshot(reader: &DictReader, oracle: &DictSnapsh
 }
 
 /// The predicates a caller asks for the code ranges of: by kind, datatype
-/// and language, by value, by an IRI's prefix, by a term's text, and
-/// conjunctions of them.
+/// and language, by a number or a date, by an IRI's prefix, by a term's text,
+/// and conjunctions of them.
 fn ranged_predicates() -> Vec<TermPredicate> {
     let parsed = |kind, arg| TermPredicate::parse(kind, arg).unwrap();
     let as_str = TextOptions {
@@ -534,6 +557,18 @@ fn ranged_predicates() -> Vec<TermPredicate> {
         parsed("num_ge", "3.5"),
         parsed("num_ne", "42"),
         TermPredicate::All(vec![parsed("num_ge", "2"), parsed("num_lt", "1e2")]),
+        parsed("date_ge", "2008-06-20"),
+        parsed("datetime_lt", "2008-06-20T12:30:00"),
+        parsed("datetime_ne", "2008-06-20T00:00:00Z"),
+        TermPredicate::All(vec![
+            parsed("date_ge", "2008-06-19"),
+            parsed("date_lt", "2008-06-20"),
+        ]),
+        // Bounds of which no date meets both, one having a timezone.
+        TermPredicate::All(vec![
+            parsed("date_ge", "2008-06-19"),
+            parsed("date_lt", "2008-06-20Z"),
+        ]),
         text("str_prefix", "http://example.org/s0"),
         TermPredicate::All(vec![
             parsed("is_iri", ""),
@@ -634,36 +669,27 @@ fn valued_object_quads() -> Vec<Quad> {
         .collect()
 }
 
-/// An engine's filter on a slot, read as one keep: the code ranges the
-/// predicate passes, beside the codes `filter_codes` passes of those it
-/// leaves undecided, kept together ([`Keep::ranges`]). The kept rows are
-/// those whose object the predicate holds for, term by term, in the view's
-/// order and a probe's, under either residency; a comparison passes a range
-/// of each datatype's numbers, so its keep holds several.
-#[tokio::test]
-async fn test_passed_ranges_keep_the_rows_their_terms_pass() {
+/// An engine's filter on a slot, read as one keep: the code ranges each of
+/// `predicates` passes, beside the codes `filter_codes` passes of those it
+/// leaves undecided, kept together ([`Keep::ranges`]). Over a store of
+/// `quads`, whose predicates are [`valued_object_quads`]', the kept rows are
+/// checked to be those whose object the predicate holds for, term by term, in
+/// the view's order and a probe's, under either residency. Returns, for each
+/// keep, how many ranges it holds (0 for a set of codes) and how many rows it
+/// kept.
+async fn passed_ranges_keep(quads: Vec<Quad>, predicates: &[TermPredicate]) -> Vec<(usize, usize)> {
     use crate::store::layouts::dictionary::predicates::Verdict;
     use crate::{CodePattern, Keep, Probe, QuadColumn};
 
     let (_dir, path) = write_store_file(
-        valued_object_quads(),
+        quads,
         LayoutStrategy::Dictionary,
         vec![IndexType::SecondaryByCopy],
     )
     .await;
     let resident = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
     let file_backed = VortexRdfStore::from_file(&path).await.unwrap();
-    let parsed = |kind, arg| TermPredicate::parse(kind, arg).unwrap();
-    let predicates = [
-        parsed("num_ge", "20"),
-        parsed("num_lt", "30.5"),
-        parsed("num_ne", "21"),
-        TermPredicate::All(vec![parsed("num_ge", "10"), parsed("num_lt", "4e1")]),
-        parsed("datatype", "http://www.w3.org/2001/XMLSchema#decimal"),
-        parsed("datatype", "http://www.w3.org/2001/XMLSchema#string"),
-        parsed("contains", "\"v1\""),
-    ];
-    let mut several = 0;
+    let mut keeps = Vec::new();
     for (tag, store) in [("resident", &resident), ("file-backed", &file_backed)] {
         let reader = store.dict_reader().unwrap();
         let terms = all_terms(&reader).await;
@@ -677,20 +703,23 @@ async fn test_passed_ranges_keep_the_rows_their_terms_pass() {
         let pattern = CodePattern::new(None, Some(p1), None, None);
         let of_p1 = probe_rows(store, &Probe::from(pattern)).await;
         assert_eq!(of_p1.len(), 80, "{tag}: the predicate's rows");
-        for predicate in &predicates {
+        for predicate in predicates {
             let tag = format!("{tag}: {predicate}");
             let ranges = reader.filter_ranges(predicate).await.unwrap();
             let asked: Vec<TermCode> = ranges.undecided.iter().cloned().flatten().collect();
             let (also_passed, _) = reader.filter_codes(predicate, &asked).await.unwrap();
             let singles = also_passed.iter().map(|&code| code..code + 1);
             let keep = Keep::ranges(ranges.passed.iter().cloned().chain(singles));
-            if let Keep::Ranges(kept) = &keep {
-                several += usize::from(kept.iter().len() >= 3);
-            }
+            let held = match &keep {
+                Keep::Ranges(held) => held.iter().len(),
+                Keep::Range(..) => 1,
+                Keep::Set(_) => 0,
+            };
             let holds =
                 |row: &&[TermCode; 4]| predicate.eval(&terms[row[2] as usize]) == Verdict::True;
             let want: Vec<_> = rows.iter().filter(holds).copied().collect();
             assert!(!want.is_empty() && want.len() < rows.len(), "{tag}");
+            keeps.push((held, want.len()));
             let kept = every.keep(QuadColumn::O, &keep).await.unwrap();
             assert_eq!(row_list(&kept).await, want, "{tag}: the view's rows");
             assert_eq!(kept.size().await.unwrap(), want.len(), "{tag}: size");
@@ -704,9 +733,64 @@ async fn test_passed_ranges_keep_the_rows_their_terms_pass() {
             );
         }
     }
+    keeps
+}
+
+/// The rows an engine keeps by a predicate's passed ranges are those whose
+/// term it holds for; a comparison passes a range of each datatype's numbers,
+/// so its keep holds several.
+#[tokio::test]
+async fn test_passed_ranges_keep_the_rows_their_terms_pass() {
+    let parsed = |kind, arg| TermPredicate::parse(kind, arg).unwrap();
+    let predicates = [
+        parsed("num_ge", "20"),
+        parsed("num_lt", "30.5"),
+        parsed("num_ne", "21"),
+        TermPredicate::All(vec![parsed("num_ge", "10"), parsed("num_lt", "4e1")]),
+        parsed("datatype", "http://www.w3.org/2001/XMLSchema#decimal"),
+        parsed("datatype", "http://www.w3.org/2001/XMLSchema#string"),
+        parsed("contains", "\"v1\""),
+    ];
+    let keeps = passed_ranges_keep(valued_object_quads(), &predicates).await;
     // The keeps of `>=`, `<` and their conjunction, a range a datatype,
     // under either residency; `!=` passes two, either side of its number.
+    let several = keeps.iter().filter(|(ranges, _)| *ranges >= 3).count();
     assert_eq!(several, 6, "the keeps of three ranges or more");
+}
+
+/// 240 quads whose objects are the first 120 days of the fixtures' run, each
+/// as an `xsd:date` in quad `2 * n` and as the `xsd:dateTime` it starts at in
+/// the next, under the predicates and subjects of [`valued_object_quads`].
+fn dated_object_quads() -> Vec<Quad> {
+    (0..240)
+        .map(|i| {
+            let day = day(i / 2);
+            let object = if i % 2 == 0 {
+                Literal::new_typed_literal(day, oxrdf::vocab::xsd::DATE)
+            } else {
+                Literal::new_typed_literal(format!("{day}T00:00:00"), oxrdf::vocab::xsd::DATE_TIME)
+            };
+            Quad::new(
+                iri_subject(&format!("s{:02}", i % 12)),
+                iri(&format!("p{}", i % 3)),
+                Term::Literal(object),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect()
+}
+
+/// A window of dates keeps the rows of its days by one code range, and no
+/// row of a dateTime in it.
+#[tokio::test]
+async fn test_a_date_windows_ranges_keep_its_rows() {
+    assert_eq!([day(40), day(80)], ["2000-02-13", "2000-03-25"]);
+    let window = TermPredicate::All(vec![
+        TermPredicate::parse("date_ge", "2000-02-13").unwrap(),
+        TermPredicate::parse("date_lt", "2000-03-25").unwrap(),
+    ]);
+    let keeps = passed_ranges_keep(dated_object_quads(), &[window]).await;
+    assert_eq!(keeps, [(1, 40); 2], "one range of 40 rows, each residency");
 }
 
 /// A resident reader is the snapshot behind an async surface: every method

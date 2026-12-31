@@ -115,10 +115,12 @@ async fn a_dictionary_of_columns_this_version_cannot_read_is_refused_at_open() {
             "a column this version does not know",
             Box::new(move |descriptor, fields| {
                 let rows = fields[0].1.len();
-                fields.push(("date".into(), nulls(nullable(PType::I64), rows)));
-                descriptor.rules.insert("date".into(), "xsd-date".into());
+                fields.push(("duration".into(), nulls(nullable(PType::I64), rows)));
+                descriptor
+                    .rules
+                    .insert("duration".into(), "xsd-duration".into());
             }),
-            "does not know: date",
+            "does not know: duration",
         ),
         (
             "valued terms of a column that is not there",
@@ -159,6 +161,60 @@ async fn a_dictionary_of_columns_this_version_cannot_read_is_refused_at_open() {
     let (_dir, path) = temp_store_file(&bytes);
     VortexRdfStore::from_bytes(&bytes).await.unwrap();
     VortexRdfStore::from_file(&path).await.unwrap();
+}
+
+/// A file whose dates have no column, every one counted in its section's
+/// tail or not, is refused at open, whichever way it opens: its type
+/// section map names no column where a reader looks for `date`.
+#[tokio::test]
+async fn a_file_whose_dates_have_no_column_is_refused_at_open() {
+    use crate::store::layouts::dictionary::TermDictionary;
+    use crate::store::layouts::dictionary::order::testing::dates;
+    use vortex_array::arrays::VarBinViewArray;
+
+    // The dates without a timezone: one section, of two valued terms.
+    let terms = &dates()[..4];
+    let dict = TermDictionary::from_sorted_column(VarBinViewArray::from_iter_str(
+        terms.iter().map(String::as_str),
+    ))
+    .unwrap();
+    let write = dict.to_write().unwrap();
+    for tail in [2, 4] {
+        let columnless: Change = Box::new(move |descriptor, fields| {
+            fields.retain(|(name, _)| name != "date");
+            descriptor.rules.remove("date");
+            let sections = descriptor.sections.as_ref().expect("a type section map");
+            let mut json = serde_json::to_value(sections).unwrap();
+            let run = json["runs"][0].as_object_mut().unwrap();
+            run.remove("column");
+            json["tails"][0] = tail.into();
+            descriptor.sections = Some(serde_json::from_value(json).unwrap());
+        });
+        let bytes = unstamped_store_bytes(
+            vec![bare_code_quad_array(&[0])],
+            vec![changed(&write, &columnless).await],
+        )
+        .await;
+        let (_dir, path) = temp_store_file(&bytes);
+        for (how, opened) in [
+            ("from bytes", VortexRdfStore::from_bytes(&bytes).await),
+            ("from a file", VortexRdfStore::from_file(&path).await),
+            (
+                "from a file into memory",
+                VortexRdfStore::from_file_in_memory(&path).await,
+            ),
+        ] {
+            let error = opened.err().unwrap_or_else(|| panic!("opened {how}"));
+            assert!(
+                matches!(error, VortexRdfError::Deserialization(_)),
+                "{how}: {error}"
+            );
+            assert!(
+                error.to_string().contains("terms' values in date"),
+                "{how}: {error}"
+            );
+        }
+    }
 }
 
 /// A value column is read by its rows, whatever the chunks it was written
@@ -344,9 +400,11 @@ async fn values_at_other_rows_than_the_valued_terms_are_refused() {
 /// Every build writes each valued term's value in the column of its type.
 /// In the dictionary child each writes, read whole as any reader of the
 /// file reads it, the row of a valued term holds the value its spelling
-/// gives, in the column its section names, and null in every other; the
-/// row of any other term is null in all. Inside a section's valued part the
-/// values do not descend with the code.
+/// gives, in the column its section names, and its offset in `tz_offset`
+/// where it has a timezone, and null in every other; the row of any other
+/// term is null in all. Inside a section's valued part the terms' values do
+/// not descend with the code: a date with a timezone stands by its first
+/// moment, which its day and its offset give together.
 #[tokio::test]
 async fn every_build_writes_each_valued_terms_value_in_its_column() {
     use std::collections::BTreeSet;
@@ -360,8 +418,8 @@ async fn every_build_writes_each_valued_terms_value_in_its_column() {
     let want = terms_of(&quads);
     let filled: BTreeSet<&str> = want
         .iter()
-        .filter_map(|term| TermKey::of(term).value())
-        .map(|value| value.column().name())
+        .flat_map(|term| TermKey::of(term).cells().collect::<Vec<_>>())
+        .map(|cell| cell.column().name())
         .collect();
     assert_eq!(
         filled.len(),
@@ -403,8 +461,8 @@ async fn every_build_writes_each_valued_terms_value_in_its_column() {
                 .iter()
                 .map(|term| {
                     TermKey::of(term)
-                        .value()
-                        .filter(|value| value.column() == column)
+                        .cells()
+                        .find(|cell| cell.column() == column)
                 })
                 .collect();
             assert!(
@@ -412,17 +470,21 @@ async fn every_build_writes_each_valued_terms_value_in_its_column() {
                 "{name}: other values in the {} column",
                 column.name()
             );
-            // By value inside each valued part of the column.
+            // By value inside each valued part of the column. The offsets
+            // stand beside the values their part is sorted by.
             let mut parts = 0;
             for section in native.dict_sections().iter() {
-                if section.column() != Some(column) || section.valued().is_empty() {
+                if !section.holds(column) || section.valued().is_empty() {
                     continue;
                 }
                 parts += 1;
+                if section.column() != Some(column) {
+                    continue;
+                }
                 let valued = section.valued();
-                let ranks: Vec<u128> = held[valued.start as usize..valued.end as usize]
+                let ranks: Vec<u128> = want[valued.start as usize..valued.end as usize]
                     .iter()
-                    .map(|value| value.expect("a valued term's value").order_bits())
+                    .map(|term| TermKey::of(term).value().expect("a value").order_bits())
                     .collect();
                 assert!(
                     ranks.windows(2).all(|pair| pair[0] <= pair[1]),
@@ -464,7 +526,7 @@ async fn every_build_reads_its_values_back_by_code() {
         assert!(file.is_file_backed() && !memory.is_file_backed());
         let snapshot = memory.snapshot().unwrap();
         for column in ValueColumn::ALL {
-            let of = |term: &String| TermKey::of(term).value().filter(|v| v.column() == column);
+            let of = |term: &String| TermKey::of(term).cells().find(|c| c.column() == column);
             let mut want: Vec<_> = terms.iter().map(of).collect();
             assert!(want.iter().any(Option::is_some), "{name}: {column:?}");
             let range = snapshot.values_of_range(column, 0..len).unwrap();

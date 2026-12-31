@@ -90,8 +90,8 @@ pub(crate) struct Windows {
 /// ([`compress_window`]). A filling window's terms are copied, each once as
 /// it arrives, into the column the compressor reads ([`TermColumn`]); a
 /// dictionary of one window compresses whole. Each term's key is read as it
-/// arrives, for the sections the terms fall in and for the value a valued
-/// term's column holds, which goes to the sink with the term's window.
+/// arrives, for the sections the terms fall in and for what a valued term's
+/// columns hold, which goes to the sink with the term's window.
 pub(crate) struct WindowBuilder<S> {
     window: usize,
     sink: S,
@@ -146,16 +146,17 @@ impl<S: WindowSink> WindowBuilder<S> {
             self.last = Some(term.to_owned());
         }
         self.sections.push(&key);
-        if let Some(value) = key.value() {
-            debug_assert_eq!(
-                key.column(),
-                Some(value.column()),
-                "{term:?} has a value of another column than its section's"
-            );
-            if let TermValue::Decimal(units) = value {
+        debug_assert!(
+            key.cells()
+                .next()
+                .is_none_or(|value| key.column() == Some(value.column())),
+            "{term:?} has a value of another column than its section's"
+        );
+        for cell in key.cells() {
+            if let TermValue::Decimal(units) = cell {
                 self.decimals.note(units);
             }
-            self.values.push(value);
+            self.values.push(cell);
         }
         self.terms.push(term);
         if self.terms.len() == self.window {

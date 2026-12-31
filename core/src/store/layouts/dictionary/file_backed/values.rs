@@ -7,7 +7,9 @@
 //! ([`VALUE_CACHE_BYTES`] per open file). A search of a section's values
 //! asks the windows' bounds first, whose terms give their values with no
 //! read, so it reads the leaves of one window's rows at most: one leaf, in
-//! a file this crate wrote, whose leaves hold one window's values each.
+//! a file this crate wrote, whose leaves hold one window's values each. The
+//! dates with a timezone sort by their first moments, which take a day and
+//! an offset, so a search of them reads two such leaves, one of each column.
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -26,12 +28,12 @@ use crate::session::VORTEX_SESSION;
 use crate::store::array::trusted_str;
 use crate::store::schema::TermCode;
 
-use super::super::order::{TermKey, TermValue, TypeSection, ValueColumn};
+use super::super::order::{OrderedBy, TermKey, TermValue, TypeSection, ValueColumn};
 use super::super::values::by_code::{
     CodeValuesBuilder, check_range, valued_positions, valued_runs,
 };
-use super::super::values::{CodeValues, ColumnValues, DecimalShape, Piece, pieces};
-use super::super::verdicts::{VerdictReads, column_of};
+use super::super::values::{CodeValues, ColumnValues, DecimalShape, Piece, ZonedDates, pieces};
+use super::super::verdicts::{VerdictReads, order_of};
 use super::super::window_search::{Bounded, WindowBounds as _, search_bounds};
 use super::cache::ByteLru;
 use super::grouped::Grouped;
@@ -39,8 +41,8 @@ use super::{FileBackedDict, Windows};
 
 /// The charge one open file's kept value leaves may hold: their values'
 /// bytes plus [`VALUE_ENTRY_OVERHEAD`] each, the least recently used
-/// dropped first. A leaf of 65,536 values is 512 KiB of integers, doubles
-/// or numbers and 1 MiB of decimals, so seven or three fit.
+/// dropped first. A leaf of 65,536 values is 512 KiB of integers, doubles,
+/// numbers or dateTimes and 1 MiB of decimals, so seven or three fit.
 pub(super) const VALUE_CACHE_BYTES: usize = 4 << 20;
 
 /// What each kept leaf is charged beyond its values' bytes: its `Arc`, its
@@ -112,6 +114,36 @@ impl LeafValues {
         let (ranks, held) = self.runs.get(at)?;
         ranks.contains(&rank).then(|| (ranks.clone(), *held))
     }
+}
+
+/// The run of valued rows of a decoded leaf that holds one rank.
+struct HeldRun {
+    leaf: Arc<LeafValues>,
+    /// The ranks of the run's terms.
+    ranks: Range<usize>,
+    /// Where the run's values start among the leaf's.
+    first: usize,
+}
+
+impl HeldRun {
+    /// Where the values of `ranks`, terms of the run, are among the leaf's.
+    fn values_of(&self, ranks: &Range<usize>) -> Range<usize> {
+        let first = self.first + (ranks.start - self.ranks.start);
+        first..first + ranks.len()
+    }
+}
+
+/// The zoned dates `ranks`, whose rows both a run of days and a run of
+/// offsets hold.
+fn zoned_dates<'a>(
+    days: &'a HeldRun,
+    offsets: &'a HeldRun,
+    ranks: &Range<usize>,
+) -> ZonedDates<'a> {
+    ZonedDates::new(
+        &days.leaf.values.date()[days.values_of(ranks)],
+        &offsets.leaf.values.tz_offset()[offsets.values_of(ranks)],
+    )
 }
 
 /// A file-backed dictionary's value columns: each one's leaves, and the
@@ -390,16 +422,45 @@ impl Windows {
             .buffered(available_parallelism().max(4))
     }
 
-    /// The value of the term at `rank`, a valued term of a section of
-    /// `column`: one leaf read at most.
-    async fn value_at(&self, column: ValueColumn, rank: usize) -> Result<TermValue> {
+    /// The run of valued rows of `column` that holds the row of the term at
+    /// `rank`, a valued term of a section that fills the column, in its
+    /// decoded leaf: one leaf read at most. A `Deserialization` error when
+    /// the row holds no value.
+    async fn held_run(&self, column: ValueColumn, rank: usize) -> Result<HeldRun> {
         let leaf = self.value_leaf(column, rank).await?;
-        leaf.run_of(rank)
-            .and_then(|(ranks, held)| leaf.values.get(column, held + (rank - ranks.start)))
-            .ok_or_else(|| no_value(column, rank))
+        let (ranks, first) = leaf.run_of(rank).ok_or_else(|| no_value(column, rank))?;
+        Ok(HeldRun { leaf, ranks, first })
     }
 
-    /// Among `ranks`, a run of the valued terms of one section of `column`:
+    /// The runs of days and of offsets that hold the row of the term at
+    /// `rank`, a date with a timezone: one leaf of each column read at most,
+    /// the two reads overlapped.
+    async fn zoned_runs(&self, rank: usize) -> Result<(HeldRun, HeldRun)> {
+        futures::try_join!(
+            self.held_run(ValueColumn::Date, rank),
+            self.held_run(ValueColumn::TzOffset, rank)
+        )
+    }
+
+    /// The value of the term at `rank`, a valued term of a section ordered
+    /// `by`: one leaf read at most of each column its value is in.
+    async fn value_at(&self, by: OrderedBy, rank: usize) -> Result<TermValue> {
+        let one = rank..rank + 1;
+        match by {
+            OrderedBy::Column(column) => {
+                let run = self.held_run(column, rank).await?;
+                let value = run.leaf.values.get(column, run.values_of(&one).start);
+                value.ok_or_else(|| no_value(column, rank))
+            }
+            OrderedBy::ZonedDates => {
+                let (days, offsets) = self.zoned_runs(rank).await?;
+                let value = zoned_dates(&days, &offsets, &one).get(0);
+                value.ok_or_else(|| no_value(ValueColumn::Date, rank))
+            }
+        }
+    }
+
+    /// Among `ranks`, a run of the valued terms of one section ordered `by`:
     /// the rank of the first whose value is not `below`, the run's end
     /// when every one's is. `below` holds for the values of the run's first
     /// terms and for none after them. The windows' bounds are asked first:
@@ -408,12 +469,12 @@ impl Windows {
     /// one window's rows, whose leaves alone are read.
     async fn first_value_not(
         &self,
-        column: ValueColumn,
+        by: OrderedBy,
         ranks: Range<usize>,
         below: &(impl Fn(TermValue) -> bool + Sync),
     ) -> Result<usize> {
         // A bound in the run is a valued term of the section, so its key
-        // holds the value its row has in the column.
+        // holds the value its row has in the columns.
         let bound = |term: &[u8]| match TermKey::of(trusted_str(term)).value() {
             Some(value) if below(value) => Ordering::Less,
             _ => Ordering::Greater,
@@ -422,7 +483,7 @@ impl Windows {
             Bounded::Answered(Ok(rank) | Err(rank)) => Ok(rank),
             Bounded::Inside { w, rows } => {
                 let (start, _) = self.extent(w);
-                self.first_in_leaves(column, start + rows.start..start + rows.end, below)
+                self.first_in_leaves(by, start + rows.start..start + rows.end, below)
                     .await
             }
         }
@@ -432,23 +493,38 @@ impl Windows {
     /// leaf holding the middle of the run is read and its rows of the run
     /// searched, and where every one of them is on one side of the answer
     /// the run is cut there, so a run in one leaf reads that leaf and a run
-    /// in several a bisection of them.
+    /// in several a bisection of them. Of zoned dates, the leaf of each of
+    /// the two columns is read, and the rows both hold are searched.
     async fn first_in_leaves(
         &self,
-        column: ValueColumn,
+        by: OrderedBy,
         ranks: Range<usize>,
         below: &(impl Fn(TermValue) -> bool + Sync),
     ) -> Result<usize> {
         let (mut lo, mut hi) = (ranks.start, ranks.end);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let leaf = self.value_leaf(column, mid).await?;
-            let (run, held) = leaf.run_of(mid).ok_or_else(|| no_value(column, mid))?;
-            let part = lo.max(run.start)..hi.min(run.end);
-            let at = |rank: usize| held + (rank - run.start);
-            let values = at(part.start)..at(part.end);
-            let first = leaf.values.first_not(column, values.clone(), below);
-            let first = part.start + (first - values.start);
+            // The rows searched, which hold `mid`, and how many of them are
+            // before the answer.
+            let (part, before) = match by {
+                OrderedBy::Column(column) => {
+                    let run = self.held_run(column, mid).await?;
+                    let part = lo.max(run.ranks.start)..hi.min(run.ranks.end);
+                    let values = run.values_of(&part);
+                    let start = values.start;
+                    let first = run.leaf.values.first_not(column, values, below);
+                    (part, first - start)
+                }
+                OrderedBy::ZonedDates => {
+                    let (days, offsets) = self.zoned_runs(mid).await?;
+                    let start = lo.max(days.ranks.start).max(offsets.ranks.start);
+                    let end = hi.min(days.ranks.end).min(offsets.ranks.end);
+                    let part = start..end;
+                    let before = zoned_dates(&days, &offsets, &part).first_not(below);
+                    (part, before)
+                }
+            };
+            let first = part.start + before;
             if first == part.start && part.start > lo {
                 hi = part.start;
             } else if first == part.end && part.end < hi {
@@ -460,22 +536,21 @@ impl Windows {
         Ok(lo)
     }
 
-    /// Among `ranks`, a run of one window's valued terms of one section of
-    /// `value`'s column, which ascend: the run of those of `value`, and no
-    /// rank, where it would stand, when none is. `-0.0` equals `0.0`, as in
-    /// the dictionary's order.
+    /// Among `ranks`, a run of one window's valued terms of the section
+    /// `value` would be in, which ascend: the run of those of `value`, and
+    /// no rank, where it would stand, when none is. `-0.0` equals `0.0`, and
+    /// two dates that start at one moment are equal, as in the dictionary's
+    /// order.
     pub(super) async fn equal_values(
         &self,
         ranks: Range<usize>,
         value: TermValue,
     ) -> Result<Range<usize>> {
-        let (column, bits) = (value.column(), value.order_bits());
+        let (by, bits) = (value.ordered_by(), value.order_bits());
         let lower = |held: TermValue| held.order_bits() < bits;
-        let first = self.first_in_leaves(column, ranks.clone(), &lower).await?;
+        let first = self.first_in_leaves(by, ranks.clone(), &lower).await?;
         let equal = |held: TermValue| held.order_bits() == bits;
-        let past = self
-            .first_in_leaves(column, first..ranks.end, &equal)
-            .await?;
+        let past = self.first_in_leaves(by, first..ranks.end, &equal).await?;
         Ok(first..past)
     }
 }
@@ -559,9 +634,9 @@ impl FileBackedDict {
 
 impl VerdictReads for FileBackedDict {
     async fn value_of(&self, section: &TypeSection<'_>, code: TermCode) -> Result<TermValue> {
-        let column = column_of(section, &(code..code + 1))?;
+        let by = order_of(section, &(code..code + 1))?;
         let ranks = self.0.code_space.ranks_of(code..code + 1);
-        self.0.value_at(column, ranks.start).await
+        self.0.value_at(by, ranks.start).await
     }
 
     async fn first_not(
@@ -573,10 +648,10 @@ impl VerdictReads for FileBackedDict {
         if codes.is_empty() {
             return Ok(codes.start);
         }
-        let column = column_of(section, &codes)?;
+        let by = order_of(section, &codes)?;
         let code_space = self.0.code_space;
         let ranks = code_space.ranks_of(codes);
-        let first = self.0.first_value_not(column, ranks, &below).await?;
+        let first = self.0.first_value_not(by, ranks, &below).await?;
         Ok(code_space.code_at(first))
     }
 

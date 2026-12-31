@@ -177,8 +177,23 @@ impl TermDict {
     /// a number compares by value after XPath's type promotion (an
     /// `xsd:float` is single precision), ordering a literal without a
     /// numeric value or testing it with `num_eq` fails, and a value an
-    /// engine may hold apart from the spec is undecided. An unknown kind or an invalid argument or
-    /// option raises `ValueError`.
+    /// engine may hold apart from the spec is undecided. The date and
+    /// dateTime kinds (`date_lt`, `date_le`, `date_gt`, `date_ge`, `date_eq`,
+    /// `date_ne` and the same six under `datetime_`) compare with an
+    /// `xsd:date` or `xsd:dateTime` constant, an N-Triples literal of that
+    /// datatype or its bare lexical form: two values that both have a
+    /// timezone as instants (a date by its first moment), two that both have
+    /// none in local time, and where only one has a timezone every operator
+    /// is undecided. A value the dictionary does not hold (a dateTime finer
+    /// than a microsecond, a date or dateTime out of the stored range) is
+    /// undecided, and a constant out of that range leaves every value
+    /// undecided. A dateTime constant between two microseconds, as an
+    /// engine's `NOW()` can be, leaves a term at either decided only where
+    /// both give one verdict. Ordering a literal of another datatype or one
+    /// whose form its datatype does not allow fails, and so does `_eq`, while
+    /// `_ne` leaves both undecided; an `xsd:dateTimeStamp` is undecided
+    /// against a dateTime. `_native.pyi` has the exact rules. An unknown kind
+    /// or an invalid argument or option raises `ValueError`.
     #[pyo3(signature = (kind, arg, codes, *, flags = "", case = None, as_str = false))]
     // The parameters are the Python signature.
     #[allow(clippy::too_many_arguments)]

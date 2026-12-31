@@ -4,12 +4,14 @@
 //! term's spelling, with a three-valued [`Verdict`]. Verdicts are
 //! conservative: `True` or `False` only where the SPARQL semantics over the
 //! stored spelling are total, `Unknown` otherwise (a number the value model
-//! cannot hold, or one an engine may hold apart from the spec; a regex
-//! outside the native subset; a case mapping of non-ASCII text), for a full
-//! SPARQL engine to decide. A caller never gets a wrong definite answer.
-//! The numeric kinds follow SPARQL 1.1, as the `numeric` submodule details;
-//! the others follow rdflib 7.6 where it reads a term in its own way. Over
-//! candidate codes, a code its part of its type section decides
+//! cannot hold, or one an engine may hold apart from the spec; a date with a
+//! timezone against one without; a regex outside the native subset; a case
+//! mapping of non-ASCII text), for a full SPARQL engine to decide. A caller
+//! never gets a wrong definite answer.
+//! The numeric kinds follow SPARQL 1.1, as the `numeric` submodule details,
+//! and the `date_*` and `datetime_*` kinds compare moments, as `temporal`
+//! details; the others follow rdflib 7.6 where it reads a term in its own
+//! way. Over candidate codes, a code its part of its type section decides
 //! ([`TermPredicate::part_verdict`]) is not read.
 
 use std::cmp::Ordering;
@@ -19,10 +21,13 @@ use std::ops::Range;
 use crate::error::{Result, VortexRdfError};
 use crate::store::schema::TermCode;
 
+use super::order::TermValue;
+
 mod literal;
 mod numeric;
 mod regex_filter;
 mod sections;
+mod temporal;
 #[cfg(test)]
 pub(crate) mod testing;
 mod text;
@@ -31,11 +36,13 @@ use self::literal::kind_of;
 pub(crate) use self::literal::{Kind, LiteralView, lang_matches};
 pub use self::numeric::Number;
 pub(crate) use self::numeric::{
-    NumericType, NumericValue, decimal_has_long_fraction, numeric_type, numeric_value,
+    NumericType, NumericValue, Standing, decimal_has_long_fraction, numeric_type, numeric_value,
     spelled_number,
 };
 use self::regex_filter::RegexTest;
 pub(crate) use self::sections::PartVerdict;
+pub use self::temporal::Temporal;
+pub(crate) use self::temporal::{Moment, Reading, TemporalType, read_temporal, temporal_type};
 pub use self::text::{CaseMap, TextOptions, TextPredicate};
 use self::text::{TextConstant, TextTest};
 
@@ -108,7 +115,7 @@ pub enum Verdict {
     Unknown,
 }
 
-/// A numeric comparison operator.
+/// The operator of a numeric or a temporal comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NumOp {
     Lt,
@@ -119,8 +126,9 @@ pub enum NumOp {
     Ne,
 }
 
-/// Every numeric operator: `parse` finds a `num_*` kind's operator here by
-/// its [`kind`](NumOp::kind).
+/// Every operator: `parse` finds the operator of a `num_*` kind here by its
+/// [`kind`](NumOp::kind), and that of a `date_*` or a `datetime_*` kind by
+/// [`TemporalType::kind`].
 const NUM_OPS: [NumOp; 6] = [
     NumOp::Lt,
     NumOp::Le,
@@ -141,6 +149,13 @@ impl NumOp {
             NumOp::Eq => "num_eq",
             NumOp::Ne => "num_ne",
         }
+    }
+
+    /// The verdict for an IRI or a blank node against a constant: comparing
+    /// a non-literal is a type error, and `=` and `!=` fall back to term
+    /// (in)equality, which cannot hold.
+    fn on_non_literal(self) -> Verdict {
+        Verdict::from(self == NumOp::Ne)
     }
 
     /// The verdict for an ordering `ord` of the term against the constant.
@@ -189,6 +204,18 @@ pub enum TermPredicate {
     /// may part from the spec, and for `!=` on a literal without a numeric
     /// value.
     Num(NumOp, Number),
+    /// `?x <op> <xsd:date or xsd:dateTime constant>`: two values of the
+    /// constant's datatype compare as the moments they name, a date by its
+    /// first, when both have a timezone or both have none, and are
+    /// undecided otherwise. An ordering of, or `=` with, a literal of
+    /// another datatype or a lexical form its datatype does not allow is
+    /// false (a type error), and `!=` with it undecided; an IRI or a blank
+    /// node answers as under [`Num`](Self::Num). Undecided too: a value
+    /// outside the range of 64-bit microseconds or 32-bit days, a term finer
+    /// than a microsecond, either microsecond beside a constant that is,
+    /// where taking the constant for one or the other changes the answer,
+    /// and an `xsd:dateTimeStamp` against a dateTime.
+    Temporal(NumOp, Temporal),
     /// A string kind: `str_prefix`, `contains`, `strstarts`, `strends`
     /// (and `regex`), read on the term's text under the [`TextOptions`] it
     /// was parsed with.
@@ -214,7 +241,7 @@ pub enum TermPredicate {
 ///     match predicate {
 ///         IsLiteral | IsIri | IsBlank => {}
 ///         Datatype(..) | Lang(..) | LangMatches(..) => {}
-///         Num(..) | Text(..) | All(..) => {}
+///         Num(..) | Temporal(..) | Text(..) | All(..) => {}
 ///         _ => {}
 ///     }
 /// }
@@ -230,12 +257,52 @@ pub enum TermPredicate {
 ///     match predicate {
 ///         IsLiteral | IsIri | IsBlank => {}
 ///         Datatype(..) | Lang(..) | LangMatches(..) => {}
-///         Num(..) | Text(..) | All(..) => {}
+///         Num(..) | Temporal(..) | Text(..) | All(..) => {}
 ///     }
 /// }
 /// ```
 #[cfg(doctest)]
 struct TermPredicateIsNonExhaustive;
+
+/// A predicate that compares a term's value with a constant, for the
+/// searches of a value column that place its verdicts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Comparison<'p> {
+    /// [`TermPredicate::Num`].
+    Number(NumOp, &'p Number),
+    /// [`TermPredicate::Temporal`].
+    Temporal(NumOp, &'p Temporal),
+}
+
+impl Comparison<'_> {
+    /// The operator, which gives a [standing](Self::standing) its verdict.
+    pub(crate) fn op(self) -> NumOp {
+        match self {
+            Comparison::Number(op, _) | Comparison::Temporal(op, _) => op,
+        }
+    }
+
+    /// Where `value`, one of a section whose values decide the comparison,
+    /// stands against the constant; `None` for a value of a column the
+    /// constant is not compared with.
+    pub(crate) fn standing(self, value: TermValue) -> Option<Standing> {
+        match self {
+            Comparison::Number(_, number) => number.standing(value),
+            Comparison::Temporal(_, constant) => constant.standing(value),
+        }
+    }
+
+    /// Whether the standings of a section's values do not descend as the
+    /// values ascend: always for dates and dateTimes, and for numbers as
+    /// [`Number::standings_ascend`] says of a section that holds long
+    /// fractions (`long_fractions`) or none.
+    pub(crate) fn standings_ascend(self, long_fractions: bool) -> bool {
+        match self {
+            Comparison::Number(_, number) => number.standings_ascend(long_fractions),
+            Comparison::Temporal(..) => true,
+        }
+    }
+}
 
 /// `f` on the literal `spelling` parses to; `False` for a spelling of
 /// another kind (a type error), `Unknown` for a literal that does not parse.
@@ -265,8 +332,10 @@ impl TermPredicate {
     /// `num_lt` … `num_ne` (an N-Triples numeric literal such as
     /// `"5"^^<http://www.w3.org/2001/XMLSchema#integer>`, or a bare number
     /// typed by its syntax: `5` is an integer, `1.5` a decimal, `1e3` a
-    /// double). `case`/`as_str` on a non-string kind and `flags` on any kind
-    /// but `regex` are errors. Every refusal is an
+    /// double), and `date_lt` … `date_ne` and `datetime_lt` … `datetime_ne`
+    /// (an N-Triples literal of `xsd:date` or `xsd:dateTime`, or its bare
+    /// lexical form). `case`/`as_str` on a non-string kind and `flags` on
+    /// any kind but `regex` are errors. Every refusal is an
     /// [`InvalidInput`](VortexRdfError::InvalidInput) error.
     pub fn parse_with(kind: &str, arg: &str, options: &TextOptions) -> Result<Self> {
         let invalid = |msg: String| VortexRdfError::InvalidInput(msg);
@@ -313,11 +382,27 @@ impl TermPredicate {
                 TermPredicate::LangMatches(arg.to_owned())
             }
             other => {
+                let temporal = TemporalType::ALL.into_iter().find_map(|ty| {
+                    let op = NUM_OPS.into_iter().find(|op| ty.kind(*op) == other)?;
+                    Some((ty, op))
+                });
+                if let Some((ty, op)) = temporal {
+                    let constant = Temporal::parse(ty, arg).ok_or_else(|| {
+                        invalid(format!(
+                            "{other} predicate needs an xsd:{} constant, got {arg:?}",
+                            ty.local()
+                        ))
+                    })?;
+                    return Ok(TermPredicate::Temporal(op, constant));
+                }
                 let Some(op) = NUM_OPS.into_iter().find(|op| op.kind() == other) else {
                     return Err(invalid(format!(
                         "unknown term predicate kind {other:?}; expected one of is_literal, \
                          is_iri, is_blank, datatype, lang, lang_matches, num_lt, num_le, num_gt, \
-                         num_ge, num_eq, num_ne, str_prefix, contains, strstarts, strends, regex"
+                         num_ge, num_eq, num_ne, date_lt, date_le, date_gt, date_ge, date_eq, \
+                         date_ne, datetime_lt, datetime_le, datetime_gt, datetime_ge, \
+                         datetime_eq, datetime_ne, str_prefix, contains, strstarts, strends, \
+                         regex"
                     )));
                 };
                 let number = Number::parse(arg).ok_or_else(|| {
@@ -364,18 +449,14 @@ impl TermPredicate {
                 // `langMatches("", range)` is false for every range.
                 None => Verdict::False,
             }),
-            TermPredicate::Num(op, number) => {
-                if kind != Kind::Literal {
-                    // Comparing a non-literal is a type error; `=` and `!=`
-                    // fall back to term (in)equality, which cannot hold.
-                    return match op {
-                        NumOp::Ne => Verdict::True,
-                        _ => Verdict::False,
-                    };
-                }
-                number
-                    .compare_spelling(*op, spelling)
-                    .unwrap_or_else(|| on_literal(kind, spelling, |lit| number.compare(*op, lit)))
+            TermPredicate::Num(op, _) | TermPredicate::Temporal(op, _) if kind != Kind::Literal => {
+                op.on_non_literal()
+            }
+            TermPredicate::Num(op, number) => number
+                .compare_spelling(*op, spelling)
+                .unwrap_or_else(|| on_literal(kind, spelling, |lit| number.compare(*op, lit))),
+            TermPredicate::Temporal(op, constant) => {
+                on_literal(kind, spelling, |lit| constant.compare(*op, lit))
             }
             TermPredicate::Text(text) => text.eval(spelling, kind, scratch),
             TermPredicate::All(members) => {
@@ -392,6 +473,24 @@ impl TermPredicate {
         }
     }
 
+    /// The comparison of a term's value the predicate is; `None` for any
+    /// other predicate, a conjunction included, whose members are asked one
+    /// by one.
+    pub(crate) fn comparison(&self) -> Option<Comparison<'_>> {
+        match self {
+            TermPredicate::Num(op, number) => Some(Comparison::Number(*op, number)),
+            TermPredicate::Temporal(op, constant) => Some(Comparison::Temporal(*op, constant)),
+            TermPredicate::IsLiteral
+            | TermPredicate::IsIri
+            | TermPredicate::IsBlank
+            | TermPredicate::Datatype(_)
+            | TermPredicate::Lang(_)
+            | TermPredicate::LangMatches(_)
+            | TermPredicate::Text(_)
+            | TermPredicate::All(_) => None,
+        }
+    }
+
     /// The prefix an IRI's `STR()` text must start with to pass, when that
     /// is the whole test ([`TextPredicate::iri_prefix`]); `None` for any
     /// other predicate, a conjunction included, whose other members may
@@ -403,9 +502,9 @@ impl TermPredicate {
         }
     }
 
-    /// The `(kind, arg)` pair [`Display`](fmt::Display) prints. The kind
-    /// and numeric predicates print a pair `parse` accepts back; a string
-    /// kind's `arg` also names its options (` [lower]`, ` [upper]`,
+    /// The `(kind, arg)` pair [`Display`](fmt::Display) prints. The kind,
+    /// numeric and temporal predicates print a pair `parse` accepts back; a
+    /// string kind's `arg` also names its options (` [lower]`, ` [upper]`,
     /// ` [str]`) and quotes its constant for reading, not for parsing; a
     /// conjunction prints `all` and its members, which `parse` does not
     /// read.
@@ -418,6 +517,7 @@ impl TermPredicate {
             TermPredicate::Lang(tag) => ("lang", tag.clone()),
             TermPredicate::LangMatches(range) => ("lang_matches", range.clone()),
             TermPredicate::Num(op, number) => (op.kind(), number.canonical()),
+            TermPredicate::Temporal(op, constant) => (constant.kind(*op), constant.canonical()),
             TermPredicate::Text(text) => text.canonical(),
             TermPredicate::All(members) => {
                 let members: Vec<String> = members.iter().map(ToString::to_string).collect();

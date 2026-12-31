@@ -12,7 +12,9 @@ use super::*;
 use crate::error::Result;
 use crate::session::VORTEX_SESSION;
 use crate::store::layouts::dictionary::TermDictionary;
-use crate::store::layouts::dictionary::order::testing::{generated_terms, in_order, mixed_terms};
+use crate::store::layouts::dictionary::order::testing::{
+    dates, datetimes, generated_terms, in_order, mixed_terms,
+};
 use crate::store::layouts::dictionary::order::{TermKey, TypeSectionMap};
 use crate::store::layouts::dictionary::storage::COL_DICT_TERM;
 use crate::store::layouts::dictionary::windows::tests::built;
@@ -39,8 +41,8 @@ impl WindowSink for Recorded {
 pub(crate) fn values_of(terms: &[String]) -> ColumnValues {
     let mut values = ColumnValues::default();
     for term in terms {
-        if let Some(value) = TermKey::of(term).value() {
-            values.push(value);
+        for cell in TermKey::of(term).cells() {
+            values.push(cell);
         }
     }
     values
@@ -194,7 +196,8 @@ fn a_columns_pieces_are_cut_where_a_valued_part_starts_and_ends() {
 
 /// A term of every column, a tail and two terms of no column: by code, a
 /// string, a boolean, a decimal, a double, a float, an `xsd:int`, an
-/// `xsd:integer` and one without a value, a number and an IRI.
+/// `xsd:integer` and one without a value, a date and a dateTime with a
+/// timezone, a number and an IRI.
 fn a_term_of_every_column() -> Vec<String> {
     in_order(vec![
         "\"x\"".into(),
@@ -205,6 +208,8 @@ fn a_term_of_every_column() -> Vec<String> {
         typed("2", "int"),
         typed("1", "integer"),
         typed("one", "integer"),
+        typed("2008-06-20+14:00", "date"),
+        typed("2008-06-20T02:00:00+02:00", "dateTime"),
         "\"7\"^^<http://example.org/USD>".into(),
         "<http://example.org/a>".into(),
     ])
@@ -250,6 +255,9 @@ pub(crate) fn value_of(column: ValueColumn, scalar: &Scalar) -> Option<TermValue
         ValueColumn::Float => TermValue::Float(scalar.as_primitive().typed_value().unwrap()),
         ValueColumn::Double => TermValue::Double(scalar.as_primitive().typed_value().unwrap()),
         ValueColumn::Number => TermValue::Number(scalar.as_primitive().typed_value().unwrap()),
+        ValueColumn::Datetime => TermValue::Datetime(scalar.as_primitive().typed_value().unwrap()),
+        ValueColumn::Date => TermValue::Date(scalar.as_primitive().typed_value().unwrap()),
+        ValueColumn::TzOffset => TermValue::TzOffset(scalar.as_primitive().typed_value().unwrap()),
     })
 }
 
@@ -288,6 +296,9 @@ fn a_dictionary_writes_a_field_per_column_its_terms_fill() {
         ("float", DType::Primitive(PType::F32, nullable)),
         ("double", DType::Primitive(PType::F64, nullable)),
         ("number", DType::Primitive(PType::F64, nullable)),
+        ("datetime", DType::Primitive(PType::I64, nullable)),
+        ("date", DType::Primitive(PType::I32, nullable)),
+        ("tz_offset", DType::Primitive(PType::I16, nullable)),
     ]);
     assert_eq!(every.descriptor.dtype, want);
     assert_eq!(every.source.dtype(), &want);
@@ -300,6 +311,9 @@ fn a_dictionary_writes_a_field_per_column_its_terms_fill() {
             ("float", "xsd-float"),
             ("double", "xsd-double"),
             ("number", "spelled-number"),
+            ("datetime", "xsd-datetime-micros"),
+            ("date", "xsd-date"),
+            ("tz_offset", "xsd-timezone"),
         ])
     );
 
@@ -336,6 +350,61 @@ fn a_dictionary_writes_a_field_per_column_its_terms_fill() {
     }
 }
 
+/// Terms that have a value and none a timezone fill the `datetime` column
+/// alone: no field is written for the offsets.
+#[test]
+fn a_dictionary_of_unzoned_datetimes_has_no_offset_field() {
+    let dict = dictionary_of(&datetimes()[..5], 2).to_write().unwrap();
+    let fields = dict.descriptor.dtype.as_struct_fields_opt().unwrap();
+    let names: Vec<&str> = fields.names().iter().map(|name| name.as_ref()).collect();
+    assert_eq!(names, [COL_DICT_TERM, "datetime"]);
+}
+
+/// The sections of a dictionary name a value and an offset for each valued
+/// date or dateTime with a timezone, so a child that holds no `tz_offset`
+/// column is refused, whatever else it holds.
+#[test]
+fn columns_missing_an_offset_are_refused() {
+    let field = |column: ValueColumn, ptype| {
+        (
+            column.name(),
+            column.rule(),
+            DType::Primitive(ptype, Nullability::Nullable),
+        )
+    };
+    let declared = |terms: &[String], columns: &[(&str, &str, DType)]| {
+        let sections = TypeSectionMap::of_terms(terms.iter().map(String::as_str), 0).unwrap();
+        let mut names = vec![COL_DICT_TERM];
+        let mut dtypes = vec![DType::Utf8(Nullability::NonNullable)];
+        for (name, _, dtype) in columns {
+            names.push(name);
+            dtypes.push(dtype.clone());
+        }
+        let child = DType::Struct(
+            StructFields::new(names.into(), dtypes),
+            Nullability::NonNullable,
+        );
+        let rules = columns
+            .iter()
+            .map(|&(name, rule, _)| (name.to_owned(), rule.to_owned()))
+            .collect();
+        ValueFields::declared(&child, &rules, &sections)
+    };
+    let tz_offset = field(ValueColumn::TzOffset, PType::I16);
+    for (terms, values) in [
+        (datetimes(), field(ValueColumn::Datetime, PType::I64)),
+        (dates(), field(ValueColumn::Date, PType::I32)),
+    ] {
+        declared(&terms, &[values.clone(), tz_offset.clone()]).unwrap();
+        let error = declared(&terms, &[values]).unwrap_err();
+        assert!(
+            matches!(error, VortexRdfError::Deserialization(_)),
+            "{error}"
+        );
+        assert!(error.to_string().contains("tz_offset"), "{error}");
+    }
+}
+
 /// A dictionary hands its child over a chunk a window: the window's terms,
 /// and in each column the value of each of its valued terms at the term's
 /// row, null at every other row.
@@ -366,8 +435,8 @@ fn a_chunk_holds_each_valued_terms_value_at_its_row() {
                 for row in 0..chunk.len() {
                     let term = &terms[first + row];
                     let want = TermKey::of(term)
-                        .value()
-                        .filter(|value| value.column() == column);
+                        .cells()
+                        .find(|cell| cell.column() == column);
                     let got = value_of(column, &field.execute_scalar(row, &mut ctx).unwrap());
                     // As spelled: a negative zero is not a zero.
                     assert_eq!(
@@ -470,30 +539,32 @@ async fn leaves_of(
 async fn a_written_value_columns_leaves_are_all_null_or_all_values() {
     use crate::tests::{dict_term_column, open_native_bytes, write_dict_only_store};
     use Piece::{Null, Values};
-    use ValueColumn::{Boolean, Decimal, Double, Float, Int, Number};
+    use ValueColumn::{Boolean, Date, Datetime, Decimal, Double, Float, Int, Number, TzOffset};
 
-    // A term of every column, in windows of 4, 4 and 2: the integers' two
-    // valued parts are in the second.
-    let terms = a_term_of_every_column();
-    let mut ten = vec![a_term_of_every_column()];
+    // A term of every column, in three windows of 4: the integers' two
+    // valued parts are in the second, the offsets' two in the third.
+    let mut cases = vec![a_term_of_every_column()];
     // Ten integers after a string, then a tail and an IRI, in windows of 4:
     // the valued part spans three.
     let mut spanning: Vec<String> = (1..=10).map(|i| typed(&i.to_string(), "integer")).collect();
     spanning.extend(["\"a\"".into(), typed("x", "integer"), "<b>".into()]);
-    ten.push(in_order(spanning));
+    cases.push(in_order(spanning));
     let want: [Vec<(ValueColumn, Vec<Piece>)>; 2] = [
         vec![
-            (Boolean, vec![Null(1), Values(1), Null(8)]),
-            (Int, vec![Null(5), Values(1), Values(1), Null(3)]),
-            (Decimal, vec![Null(2), Values(1), Null(7)]),
-            (Float, vec![Null(4), Values(1), Null(5)]),
-            (Double, vec![Null(3), Values(1), Null(6)]),
-            (Number, vec![Null(8), Values(1), Null(1)]),
+            (Boolean, vec![Null(1), Values(1), Null(10)]),
+            (Int, vec![Null(5), Values(1), Values(1), Null(5)]),
+            (Decimal, vec![Null(2), Values(1), Null(9)]),
+            (Float, vec![Null(4), Values(1), Null(7)]),
+            (Double, vec![Null(3), Values(1), Null(8)]),
+            (Number, vec![Null(10), Values(1), Null(1)]),
+            (Datetime, vec![Null(9), Values(1), Null(2)]),
+            (Date, vec![Null(8), Values(1), Null(3)]),
+            (TzOffset, vec![Null(8), Values(1), Values(1), Null(2)]),
         ],
         vec![(Int, vec![Null(1), Values(3), Values(4), Values(3), Null(2)])],
     ];
-    assert_eq!(terms.len(), 10);
-    for (terms, want) in ten.into_iter().zip(want) {
+    assert_eq!(cases[0].len(), 12);
+    for (terms, want) in cases.into_iter().zip(want) {
         let dict = dictionary_of(&terms, 4);
 
         let native = open_native_bytes(write_dict_only_store(&dict).await);
@@ -513,8 +584,8 @@ async fn a_written_value_columns_leaves_are_all_null_or_all_values() {
                 .iter()
                 .map(|term| {
                     TermKey::of(term)
-                        .value()
-                        .filter(|value| value.column() == column)
+                        .cells()
+                        .find(|cell| cell.column() == column)
                 })
                 .collect();
             assert_eq!(format!("{values:?}"), format!("{held:?}"), "{column:?}");
@@ -617,4 +688,53 @@ fn a_dictionary_gives_each_valued_codes_value() {
             assert_eq!(dict.value_at(base.wrapping_sub(1)), None);
         }
     }
+}
+
+/// Zoned dates are searched by the first moments their two columns give:
+/// the first that a test does not hold for, and the run of one moment,
+/// wherever the run of dates starts in each column.
+#[test]
+fn a_run_of_zoned_dates_is_searched_by_first_moments() {
+    let mut values = values_of(&dates());
+    values.push(TermValue::TzOffset(7)); // a dateTime's, of no date
+    // The dates without a timezone are the first two of `date`.
+    let run = values.zoned_dates(2..6, 0..4);
+    let date = |day, tz_offset| TermValue::ZonedDate { day, tz_offset };
+    let held = [
+        date(14_049, -600),
+        date(14_050, 840),
+        date(14_049, -720),
+        date(14_050, 0),
+    ];
+    for (at, value) in held.into_iter().enumerate() {
+        assert_eq!(run.get(at), Some(value));
+    }
+    assert_eq!(run.get(4), None);
+    let below = |needle: TermValue| run.first_not(|value| value.order_bits() < needle.order_bits());
+    // One moment, of the first two dates, spelled a third way.
+    assert_eq!(below(date(14_049, -600)), 0);
+    assert_eq!(run.equal_run(date(14_049, -600)), 0..2);
+    assert_eq!(run.equal_run(date(14_050, 840)), 0..2);
+    assert_eq!(run.equal_run(date(14_049, -720)), 2..3);
+    assert_eq!(run.equal_run(date(14_050, 0)), 3..4);
+    // Before the first, between two and after the last.
+    assert_eq!(run.equal_run(date(14_049, 0)), 0..0);
+    assert_eq!(run.equal_run(date(14_050, 800)), 2..2);
+    assert_eq!(run.equal_run(date(14_051, 0)), 4..4);
+}
+
+/// A window's values come back from the bytes a spill file holds them in,
+/// column by column; bytes of another length are none.
+#[test]
+fn a_windows_values_come_back_from_their_bytes() {
+    let values = values_of(&in_order(mixed_terms()));
+    for column in ValueColumn::ALL {
+        assert!(values.len(column) > 0, "{column:?}");
+    }
+    let mut bytes = Vec::new();
+    values.encode_into(&mut bytes);
+    assert_eq!(bytes.len(), ColumnValues::encoded_len(values.counts()));
+    let back = ColumnValues::decode(values.counts(), &bytes).unwrap();
+    assert_eq!(format!("{back:?}"), format!("{values:?}"));
+    assert_eq!(ColumnValues::decode(values.counts(), &bytes[1..]), None);
 }

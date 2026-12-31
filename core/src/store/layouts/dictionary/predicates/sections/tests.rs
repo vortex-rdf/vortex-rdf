@@ -37,8 +37,10 @@ fn part_and_value_verdicts_agree_with_eval() {
     assert!(by_value > 10_000, "{by_value} verdicts by value");
 }
 
-/// No predicate but a string kind reads a term outside a numeric section's
-/// tail, and there only a numeric comparison does.
+/// No predicate but a string kind reads a term outside two tails: a numeric
+/// section's, which only a numeric comparison reads, and that of the dates
+/// or the dateTimes without a timezone, which only a comparison with a
+/// constant of the section's datatype does.
 #[test]
 fn only_a_tail_and_a_text_predicate_read_terms() {
     fn reads_text(predicate: &TermPredicate) -> bool {
@@ -55,6 +57,21 @@ fn only_a_tail_and_a_text_predicate_read_terms() {
             _ => false,
         }
     }
+    fn compares_moments(predicate: &TermPredicate, datatype: &str) -> bool {
+        match predicate {
+            TermPredicate::Temporal(op, constant) => {
+                let local = match constant.kind(*op).split_once('_') {
+                    Some(("datetime", _)) => "dateTime",
+                    _ => "date",
+                };
+                datatype == xsd(local)
+            }
+            TermPredicate::All(members) => members
+                .iter()
+                .any(|member| compares_moments(member, datatype)),
+            _ => false,
+        }
+    }
     let spellings = spellings();
     for predicate in predicates() {
         if reads_text(&predicate) {
@@ -64,12 +81,14 @@ fn only_a_tail_and_a_text_predicate_read_terms() {
             let key = TermKey::of(spelling);
             let part = predicate.part_verdict(key.class(), key.label(), key.valued());
             if part == PartVerdict::ByText {
-                assert!(
-                    key.class() == TermClass::Numeric
-                        && !key.valued()
-                        && compares_numbers(&predicate),
-                    "{predicate} reads {spelling:?}"
-                );
+                let reads = match key.class() {
+                    TermClass::Numeric => !key.valued() && compares_numbers(&predicate),
+                    TermClass::Temporal => {
+                        !key.valued() && compares_moments(&predicate, key.label())
+                    }
+                    _ => false,
+                };
+                assert!(reads, "{predicate} reads {spelling:?}");
             }
         }
     }
@@ -81,7 +100,7 @@ fn parts_are_decided_as_their_class_and_label_say() {
     use PartVerdict::{All, ByText, ByValue};
     use TermClass::{
         Blank, Boolean, Datatype, DefaultGraph, Foreign, Iri, LangString, Malformed, Numeric,
-        String as Str, Temporal,
+        String as Str, Temporal, TemporalZoned,
     };
     use Verdict::{False, True, Unknown};
     let int = xsd("integer");
@@ -89,6 +108,10 @@ fn parts_are_decided_as_their_class_and_label_say() {
     let boolean = xsd("boolean");
     let date = xsd("date");
     let time = xsd("time");
+    let datetime = xsd("dateTime");
+    let stamp = xsd("dateTimeStamp");
+    let day = "2008-06-20";
+    let instant = "2008-06-20T00:00:00Z";
     let escaped = format!("{XSD}\\u0069nteger");
     let plain = |kind: &str, arg: &str| text(kind, arg, false, None);
     let as_str = |kind: &str, arg: &str| text(kind, arg, true, None);
@@ -189,6 +212,80 @@ fn parts_are_decided_as_their_class_and_label_say() {
             false,
             ByText,
         ),
+        (p("date_lt", day), Temporal, &date, false, ByText),
+        (p("date_ne", day), Temporal, &date, false, ByText),
+        (p("date_lt", day), Temporal, &datetime, false, All(False)),
+        (p("date_ne", day), Temporal, &datetime, false, All(Unknown)),
+        (p("date_lt", day), Datatype, &stamp, false, All(False)),
+        (
+            p("date_lt", day),
+            TemporalZoned,
+            &datetime,
+            true,
+            All(False),
+        ),
+        (
+            p("datetime_eq", instant),
+            Temporal,
+            &datetime,
+            true,
+            All(Unknown),
+        ),
+        (
+            p("datetime_eq", instant),
+            TemporalZoned,
+            &datetime,
+            true,
+            ByValue,
+        ),
+        (
+            p("datetime_eq", instant),
+            TemporalZoned,
+            &datetime,
+            false,
+            All(Unknown),
+        ),
+        (
+            p("datetime_eq", instant),
+            Temporal,
+            &datetime,
+            false,
+            ByText,
+        ),
+        (
+            p("datetime_eq", instant),
+            Temporal,
+            &date,
+            false,
+            All(False),
+        ),
+        (
+            p("datetime_eq", instant),
+            Datatype,
+            &stamp,
+            false,
+            All(Unknown),
+        ),
+        (
+            p("datetime_eq", instant),
+            Datatype,
+            &escaped,
+            true,
+            All(Unknown),
+        ),
+        (p("datetime_eq", instant), Numeric, &int, true, All(False)),
+        (p("datetime_ne", instant), Str, "", true, All(Unknown)),
+        (
+            p("datetime_eq", instant),
+            Malformed,
+            "",
+            false,
+            All(Unknown),
+        ),
+        (p("datetime_eq", instant), Iri, "", true, All(False)),
+        (p("datetime_ne", instant), Iri, "", true, All(True)),
+        (p("date_ne", day), Blank, "", true, All(True)),
+        (p("date_ne", day), Foreign, "", false, All(Unknown)),
         (plain("contains", "\"a\""), Str, "", true, ByText),
         (plain("contains", "\"a\""), Str, "", false, All(Unknown)),
         (plain("contains", "\"a\""), LangString, "en", true, ByText),
@@ -209,6 +306,20 @@ fn parts_are_decided_as_their_class_and_label_say() {
             All(False),
         ),
         (plain("contains", "\"a\""), Temporal, &date, false, ByText),
+        (
+            plain("contains", "\"a\""),
+            TemporalZoned,
+            &datetime,
+            true,
+            All(False),
+        ),
+        (
+            plain("contains", "\"a\""),
+            TemporalZoned,
+            &datetime,
+            false,
+            ByText,
+        ),
         (plain("contains", "\"a\""), Datatype, USD, true, All(False)),
         (
             plain("contains", "\"a\""),
@@ -248,6 +359,13 @@ fn parts_are_decided_as_their_class_and_label_say() {
             Temporal,
             &date,
             false,
+            All(Unknown),
+        ),
+        (
+            as_str("contains", "\"a\""),
+            TemporalZoned,
+            &datetime,
+            true,
             All(Unknown),
         ),
         (
@@ -370,5 +488,52 @@ fn parts_are_decided_as_their_class_and_label_say() {
             want,
             "{predicate} over {class:?} {label:?}, valued: {valued}"
         );
+    }
+}
+
+/// Of the sections of a constant's own datatype, the values zoned as the
+/// constant is decide by their value, and any other by none; the tail of the
+/// terms with no timezone is read, since it holds the forms the datatype does
+/// not allow too, and every term of the other tail is undecided. A section of
+/// the other datatype is decided whole.
+#[test]
+fn parts_of_a_temporal_section_are_decided_as_stated() {
+    use PartVerdict::{All, ByText, ByValue};
+    use Verdict::{False, Unknown};
+    let unzoned = [ByValue, ByText, All(Unknown), All(Unknown)];
+    let zoned = [All(Unknown), ByText, ByValue, All(Unknown)];
+    let out_of_range = [All(Unknown), ByText, All(Unknown), All(Unknown)];
+    for (ty, constant, want) in [
+        ("date", "2008-06-20", unzoned),
+        ("date", "2008-06-20Z", zoned),
+        ("date", "2008-06-20+14:00", zoned),
+        ("date", "5881580-07-12", out_of_range),
+        ("date", "5881580-07-12Z", out_of_range),
+        ("datetime", "2008-06-20T00:00:00", unzoned),
+        ("datetime", "2008-06-20T00:00:00Z", zoned),
+        ("datetime", "2008-06-20T00:00:00.1234567", unzoned),
+        ("datetime", "2008-06-20T00:00:00.1234567Z", zoned),
+        ("datetime", "294248-01-01T00:00:00", out_of_range),
+        ("datetime", "294248-01-01T00:00:00Z", out_of_range),
+    ] {
+        let (own, other) = match ty {
+            "date" => (xsd("date"), xsd("dateTime")),
+            _ => (xsd("dateTime"), xsd("date")),
+        };
+        for op in ["lt", "le", "gt", "ge", "eq", "ne"] {
+            let predicate = p(&format!("{ty}_{op}"), constant);
+            let parts = |label: &str| {
+                [
+                    (TermClass::Temporal, true),
+                    (TermClass::Temporal, false),
+                    (TermClass::TemporalZoned, true),
+                    (TermClass::TemporalZoned, false),
+                ]
+                .map(|(class, valued)| predicate.part_verdict(class, label, valued))
+            };
+            assert_eq!(parts(&own), want, "{predicate}");
+            let whole = All(if op == "ne" { Unknown } else { False });
+            assert_eq!(parts(&other), [whole; 4], "{predicate} on {other}");
+        }
     }
 }

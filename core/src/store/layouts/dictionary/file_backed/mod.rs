@@ -249,7 +249,7 @@ impl FileBackedDict {
 
     /// The rows of window `w` a needle of `value` may be at among `rows`,
     /// the rows its bounds left ([`Bounded::Inside`]): those of the terms
-    /// of that value, which the leaf of its section's value column gives
+    /// of that value, which the leaves of its section's value columns give
     /// with no term read ([`Windows::equal_values`]); no row, where the
     /// needle would stand, when no term has the value. Every row for a
     /// needle with no value.

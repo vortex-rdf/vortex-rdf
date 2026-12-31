@@ -1244,7 +1244,7 @@ restrictions need no list of codes:
 
 | Restriction | Keep | Where the codes come from |
 |---|---|---|
-| A term kind, a language tag or a datatype | One range | `DictReader::kind_ranges`, `DictReader::sections` |
+| A term kind, a language tag or a datatype | One range, or two for `xsd:date` and for `xsd:dateTime` (without and with a timezone) | `DictReader::kind_ranges`, `DictReader::sections` |
 | An IRI namespace | One range | `DictReader::prefix_range` |
 | A term filter over the whole dictionary | Several ranges, such as a numeric comparison's one in each numeric type's section | `DictReader::filter_ranges` ([§15.4](#154-predicates-and-the-dictionary-handle)) |
 | A term filter over the codes a query found | A set | `DictReader::filter_codes` |
@@ -1345,7 +1345,7 @@ ones. A keep can also [exclude zones from a pending comparison](../core/src/stor
 
 #### Several ranges
 
-[`Keep::ranges`](../core/src/store/query/keep/codes.rs#L99) accepts ranges
+[`Keep::ranges`](../core/src/store/query/keep/codes.rs#L100) accepts ranges
 in any order. It joins those that overlap or touch and drops empty ones.
 One remaining range becomes `Keep::Range`. Ranges of one or two codes each
 become a set, because a set takes one search per code and a range takes
@@ -1355,7 +1355,7 @@ read, in the order of the run they are read from.
 | Step | What several ranges do |
 |---|---|
 | Check bounds | Bounds inside one range hold only allowed codes. Bounds between two ranges, or outside them all, hold none. |
-| Search a sorted column | Search twice per range, each range from the run before it. [Cost rules](../core/src/store/query/keep/codes.rs#L207 "searched_codes") count two codes per range. |
+| Search a sorted column | Search twice per range, each range from the run before it. [Cost rules](../core/src/store/query/keep/codes.rs#L208 "searched_codes") count two codes per range. |
 | Narrow a [located run](interfaces.md#4-narrowing-natively) | Cut it to the span from the first range's start to the last one's end, then test the rows in it. The general match takes over where its searches cost less than that test. |
 | Restrict the subjects of a copy sorted by another key | Wait for the pass. A set can be located in the base and one range can move the run there, but several ranges do neither. |
 | [List from an index](#155-a-set-or-range-listed-from-its-slots-own-index) | Read one slice per range. |
@@ -1501,14 +1501,26 @@ is read, in the first way that applies
   gets the same one: a kind, a datatype, a language tag or a `langMatches`
   range for every term; a numeric comparison for every term that is no
   number (an IRI or a blank node fails it, and passes `!=`; a literal of
-  no numeric datatype fails it, and is undecided under `!=`); a string test
-  for every term it reads no text of (an IRI or a blank node outside
-  `STR()`, a literal that is no string and whose lexical form decodes).
-- **Its code, among a numeric section's valued terms.** A section's valued
-  part ascends by value, so the values a comparison passes are one run of
-  its codes, or two under `!=`, and those it leaves undecided (an integer
-  from 2^53 on against a double, say) are runs of their own. The runs'
-  ends are found by binary searches of the section's value column
+  no numeric datatype fails it, and is undecided under `!=`); a comparison
+  with a date or a dateTime in the same way for every term that is no
+  literal of the constant's datatype (an `xsd:dateTimeStamp` is undecided
+  against a dateTime), and, of the literals that are, for every value with a
+  timezone where the constant has none, or without one where it has one, for
+  every value where the constant is out of the columns' range, and for every
+  allowed form with a timezone that the columns do not hold (all undecided);
+  a string test for every term it reads no text of (an IRI or a blank node
+  outside `STR()`, a literal that is no string and whose lexical form
+  decodes).
+- **Its code, among the valued terms of a section a comparison's constant is
+  compared with.** These are the numeric sections for a number, and for a
+  date or a dateTime the section of its datatype whose values have a
+  timezone where the constant has one and none where it has none. A
+  section's valued part ascends by value (a date with a timezone by its
+  first moment), so the values a comparison passes are one run of its codes,
+  or two under `!=`, and those it leaves undecided (an integer from 2^53 on
+  against a double, say, or the microseconds either side of a dateTime
+  constant that is between two) are runs of their own. The runs' ends are
+  found by binary searches of the section's values in its columns
   ([file-format.md §5.3](file-format.md#53-the-value-columns)), a few
   values read however many candidates the section holds, and a candidate
   takes the verdict of the run its code is in. Where the verdicts do not
@@ -1522,87 +1534,98 @@ is read, in the first way that applies
   dictionary records its IRIs bracketed (`bracketed_iris`,
   [file-format.md §3](file-format.md#3-the-store-root-vortex-rdfstorev2)).
 
-Every other candidate's spelling is read and evaluated, each once: a
-numeric section's tail (a lexical form with no value in the column), and
-the terms a string test reads the text of. No verdict is memoized. A
-conjunction (`TermPredicate::All`, built from predicates, never parsed) is
-one predicate: false when a member is, else undecided when a member is,
-else true. Its members cut a section's codes one by one, so a range such
-as `?x > 5 && ?x < 10` passes the one run of codes between its bounds, and
-a candidate a member fails by its section or its code is never read; any
-other is read once and evaluated member by member, stopping at the first
-that fails it.
+Every other candidate's spelling is read and evaluated, each once: a numeric
+section's tail (a lexical form with no value in the column) under a numeric
+comparison, the tail of the dates or of the dateTimes without a timezone
+(which holds the forms the datatype does not allow) under a comparison with a
+constant of their datatype, and the terms a string test reads the text of. No
+verdict is memoized. A conjunction (`TermPredicate::All`, built from
+predicates, never parsed) is one predicate: false when a member is, else
+undecided when a member is, else true. Its members cut a section's codes one
+by one, so a range such as `?x > 5 && ?x < 10` passes the one run of codes
+between its bounds, and a candidate a member fails by its section or its code
+is never read; any other is read once and evaluated member by member, stopping
+at the first that fails it.
 
-`filter_ranges(&TermPredicate)` answers the same question for every code
-of the dictionary at once, with no candidate and no term read but the few
-a prefix's bounds are searched among
-([`FilterRanges`](../core/src/store/layouts/dictionary/verdicts.rs#L363)): the
+`filter_ranges(&TermPredicate)` answers the same question for every code of
+the dictionary at once, with no candidate and no term read but the few a
+prefix's bounds are searched among
+([`FilterRanges`](../core/src/store/layouts/dictionary/verdicts.rs#L362)): the
 code ranges whose terms pass and the ranges left undecided, each list
 ascending with a code between any two of its ranges, and every other code
 failing. The passed ranges are the runs above with a true verdict: whole
-sections, a comparison's run in each numeric section, a prefix's IRIs. The
-undecided ones are the codes `filter_codes` reads a term or a value for,
-and those it leaves to the engine. An engine keeps its rows by the passed
-ranges (`Keep::ranges`,
-[§15.1](#151-keep--a-code-set-or-range-per-column)) and asks
-`filter_codes` only about the codes its rows hold in the undecided ranges.
-A file-backed dictionary reads, of a value column, only the leaves where a
+sections, a numeric comparison's run in each numeric section, a date
+comparison's in its one section (so a window of dates,
+`?x >= from && ?x < to`, is one code range), a prefix's IRIs. The undecided
+ones are the codes `filter_codes` reads a term or a value for, and those it
+leaves to the engine. An engine keeps its rows by the passed ranges
+(`Keep::ranges`, [§15.1](#151-keep--a-code-set-or-range-per-column)) and asks
+`filter_codes` only about the codes its rows hold in the undecided ranges. A
+file-backed dictionary reads, of a value column, only the leaves where a
 comparison's runs end, kept decoded in a cache of their own
 ([file-format.md §5.4](file-format.md#54-how-it-is-stored)).
 
 Kinds:
 `is_literal`, `is_iri`, `is_blank`, `datatype`, `lang`,
-`lang_matches`, `num_*`, and the string kinds `str_prefix`,
-`contains`, `strstarts`, `strends`, `regex` with `TextOptions` (`case`,
-`as_str`, regex `flags`). Verdicts are conservative: a candidate passes or
-fails only where the native rule is certain, and is undecided wherever the
-engine may read it differently.
+`lang_matches`, `num_*`, `date_*`, `datetime_*`, and the string kinds
+`str_prefix`, `contains`, `strstarts`, `strends`, `regex` with `TextOptions`
+(`case`, `as_str`, regex `flags`). Verdicts are conservative: a candidate
+passes or fails only where the native rule is certain, and is undecided
+wherever the engine may read it differently.
 
-The handle also gives the order the codes rank the terms in.
-`sections()` is the dictionary's type section map
-([`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs#L94),
+The handle also gives the order the codes rank the terms in. `sections()` is
+the dictionary's type section map
+([`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs#L126),
 [file-format.md §5.2](file-format.md#52-the-type-section-map)), which both
 residencies hold, so no call on it reads a term: the sections in code order,
 each the terms of one class and of one language tag or datatype
-([`TypeSection`](../core/src/store/layouts/dictionary/order/sections.rs#L115):
+([`TypeSection`](../core/src/store/layouts/dictionary/order/sections.rs#L147):
 its `class`, its `label`, its `codes`, split into the `valued` part, in the
-value's order, and the `tail`, and the value `column` its valued terms
-fill). `find(class, label)` gives the section of a tag or a datatype,
-`codes_of_class` the range of a class, `section_of_code` the section a code
-is in, and `lang_range(range)` the sections whose tags `langMatches` matches
-against a range, beside those it leaves undecided.
-`kind_ranges()` is read off the same map. `lower_bound(term)` is the code of
-the first term not below `term` in the order, `term` standing where its own
-type and value put it; `prefix_range(prefix)` is the range of a term kind
-(`"`, `<`, `_`) or of the IRIs or blank nodes spelled with a longer prefix,
-which sort by their text. The literals spelled with a longer prefix are not
-one range, since literals sort by type and value: an `InvalidInput` error.
-A lookup first bounds its term to its section's part, read off the map, and
-searches there: a term that has a value is found by the value, in its
-section's column, and terms are decompressed only among those of that
-value, to tell their spellings apart; any other term is searched by the
-terms, in the windows the part spans
+value's order, and the `tail`, and the value `column` its valued terms fill,
+which `columns` gives with the `tz_offset` of a section of dates or dateTimes
+with a timezone). `find(class, label)` gives the section of a tag or a
+datatype in a class (`xsd:date` and `xsd:dateTime` have one each in `Temporal`
+and in `TemporalZoned`), `codes_of_class` the range of a class,
+`section_of_code` the section a code is in, and `lang_range(range)` the
+sections whose tags `langMatches` matches against a range, beside those it
+leaves undecided. `kind_ranges()` is read off the same map.
+`lower_bound(term)` is the code of the first term not below `term` in the
+order, `term` standing where its own type and value put it;
+`prefix_range(prefix)` is the range of a term kind (`"`, `<`, `_`) or of the
+IRIs or blank nodes spelled with a longer prefix, which sort by their text.
+The literals spelled with a longer prefix are not one range, since literals
+sort by type and value: an `InvalidInput` error. A lookup first bounds its
+term to its section's part, read off the map, and searches there: a term that
+has a value is found by the value, in its section's column (a date with a
+timezone by its first moment, in `date` and `tz_offset`), and terms are
+decompressed only among those of that value, to tell their spellings apart;
+any other term is searched by the terms, in the windows the part spans
 ([file-format.md §5.4](file-format.md#54-how-it-is-stored)).
 
 The handle reads a value column by code, so an aggregate or an expression
-takes a literal's value with no term decoded. `values_of_codes(column,
-codes)` answers for a list of codes, a row a code in the list's order, in any
-order and with repeats; `values_of_range(column, codes)` answers for a range
-of codes, a row for every code, ascending. `column` is a `ValueColumn`, the
-one `TypeSection::column` names for a section. Both answer a
+takes a literal's value with no term decoded. `values_of_codes(column, codes)`
+answers for a list of codes, a row a code in the list's order, in any order
+and with repeats; `values_of_range(column, codes)` answers for a range of
+codes, a row for every code, ascending. `column` is a `ValueColumn`, the one
+`TypeSection::column` names for a section or `tz_offset`. Both answer a
 [`CodeValues`](../core/src/store/layouts/dictionary/values/by_code.rs#L25):
 the values in the column's type, a
 [`ValueBuffer`](../core/src/store/layouts/dictionary/values/by_code.rs#L35),
 beside their validity. `boolean` reads as `bool`, `int` as `i64`, `float` as
-`f32`, `double` and `number` as `f64`, and `decimal` as `i128` whole numbers
-of 10^-`scale`, at the column's precision and scale. A code is null where it
-has no value in the column: a code in a tail, a code in a section of another
-column or of none, and every code for a column the dictionary does not hold.
-A null row's value is 0 or `false`. Inside a section's `valued` range every
-row of the section's column is set and none descends, so a caller can search
-it; a range over anything else is the column's slice, with a row per code.
-Equal values keep separate codes (the integers `"10"` and `"010"`), so a read
-by code is exact per term. A code outside the dictionary is an `InvalidInput`
+`f32`, `double` and `number` as `f64`, `decimal` as `i128` whole numbers of
+10^-`scale`, at the column's precision and scale, `datetime` as `i64`
+microseconds from 1970, `date` as `i32` days from 1970, the day as written,
+and `tz_offset` as `i16` minutes east of UTC. A code is null where it has no
+value in the column: a code in a tail, a code in a section of another column
+or of none, and every code for a column the dictionary does not hold. A null
+row's value is 0 or `false`. Inside a section's `valued` range every row of
+the section's `column` is set and none descends, so a caller can search it,
+but in a section of dates with a timezone: their days may descend, and what
+ascends is the first moment, `date * 1440 - tz_offset` in minutes. The
+timezones beside a column are set and in no order; a range over anything else
+is the column's slice, with a row per code. Equal values keep separate codes
+(the integers `"10"` and `"010"`, one instant in two timezones), so a read by
+code is exact per term. A code outside the dictionary is an `InvalidInput`
 error, where `decode_many` answers `None`; so is a range that is reversed or
 leaves the dictionary. A file-backed dictionary reads only the leaves that
 hold the asked codes' values, each once per call, through the cache of decoded
@@ -1627,14 +1650,43 @@ fraction and more than 15 significant digits against one, and a decimal
 against a float where rounding it once (as the spec does) and through a double
 (as Oxigraph does) give different verdicts; a constant past 64 bits or 18
 fractional digits leaves every number undecided. A definite verdict is also
-the one Oxigraph gives. The other kinds follow rdflib 7.6 where it reads a
-term in its own way.
+the one Oxigraph gives.
+
+The `date_*` and `datetime_*` kinds (`_lt`, `_le`, `_gt`, `_ge`, `_eq`, `_ne`)
+compare a term with an `xsd:date` or an `xsd:dateTime` constant, given as an
+N-Triples literal of that datatype or as its bare lexical form. Two values of
+the datatype that both have a timezone compare as instants, a date by its
+first moment, and two that both have none compare in local time; where only
+one of the two has a timezone, every operator is undecided. The allowed forms
+are XSD 1.1's, with no surrounding whitespace: a year of four digits or more,
+padded with zeros to four at most, with an optional `-`, `0000` being 1 BCE; a
+month and a day the proleptic Gregorian calendar has; in a dateTime a time to
+the second with an optional fraction, `24:00:00` being the next day's first
+moment; and an optional timezone, `Z` or up to 14 hours either way. An
+allowed value is not held where a dateTime's microseconds from 1970 are past
+64 bits (in UTC when it has a timezone) or its fraction has a non-zero digit
+past the sixth, and where a date's days from 1970 are past 32 bits: such a
+term is undecided against any constant of its datatype, and a constant out of
+that range leaves every allowed value undecided. A dateTime constant with
+such a fraction, as an engine's `NOW()` can be, is compared all the same: it
+is between two microseconds, a reader that keeps microseconds takes it for
+one of them, and a term at either is decided only where both readings give
+one verdict. Ordering a literal of another datatype (a date against a
+dateTime included) or one whose form its datatype does not allow fails, and
+so does `=`; `!=` leaves both undecided. An `xsd:dateTimeStamp` is undecided
+against a dateTime constant under every operator, and so are a lexical form
+of the constant's datatype whose escapes do not decode, a datatype IRI
+spelled with escapes and a literal that does not split. An IRI or a blank
+node passes `!=` and fails the rest.
+
+The other kinds follow rdflib 7.6 where it reads a term in its own way.
 The rules are in the
 [`predicates`](../core/src/store/layouts/dictionary/predicates/mod.rs) module,
-its [`numeric.rs`](../core/src/store/layouts/dictionary/predicates/numeric.rs)
+its [`numeric.rs`](../core/src/store/layouts/dictionary/predicates/numeric.rs),
+[`temporal.rs`](../core/src/store/layouts/dictionary/predicates/temporal.rs)
 and [`regex_filter/mod.rs`](../core/src/store/layouts/dictionary/predicates/regex_filter/mod.rs),
-checked against Oxigraph (the numeric kinds) and rdflib (the others) by
-`python/tests/test_filter_codes_differential.py`.
+the numeric, date and dateTime kinds checked against Oxigraph and the string
+and term kinds against rdflib by `python/tests/test_filter_codes_differential.py`.
 
 ---
 
@@ -1737,7 +1789,7 @@ window, stream or capped count also merges first to preserve order.
 | `size`, `size_capped`, `exists`, `selection_count` | [`core/src/store/read/count.rs`](../core/src/store/read/count.rs) |
 | `Probe` (with `Probe::parse`, `Probe::from_slots`), `count_many`, `default_lookahead`, `run_probe`, `count_probe` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs), [`batch/probe.rs`](../core/src/store/query/batch/probe.rs) |
 | `DictReader`, `DictSnapshot`, `sections`, `prefix_range`, tolerant `encode` | [`core/src/store/layouts/dictionary/handles.rs`](../core/src/store/layouts/dictionary/handles.rs), [`order/sections.rs`](../core/src/store/layouts/dictionary/order/sections.rs), [`order/key.rs`](../core/src/store/layouts/dictionary/order/key.rs), [`term_dict.rs`](../core/src/store/layouts/dictionary/term_dict.rs) |
-| `TermPredicate`, `Verdict`, `KindRanges`, the verdict rules, the regex subset | [`core/src/store/layouts/dictionary/predicates/mod.rs`](../core/src/store/layouts/dictionary/predicates/mod.rs), [`numeric.rs`](../core/src/store/layouts/dictionary/predicates/numeric.rs), [`literal.rs`](../core/src/store/layouts/dictionary/predicates/literal.rs), [`text.rs`](../core/src/store/layouts/dictionary/predicates/text.rs), [`regex_filter/mod.rs`](../core/src/store/layouts/dictionary/predicates/regex_filter/mod.rs) |
+| `TermPredicate`, `Verdict`, `KindRanges`, the verdict rules, the regex subset | [`core/src/store/layouts/dictionary/predicates/mod.rs`](../core/src/store/layouts/dictionary/predicates/mod.rs), [`numeric.rs`](../core/src/store/layouts/dictionary/predicates/numeric.rs), [`temporal.rs`](../core/src/store/layouts/dictionary/predicates/temporal.rs), [`literal.rs`](../core/src/store/layouts/dictionary/predicates/literal.rs), [`text.rs`](../core/src/store/layouts/dictionary/predicates/text.rs), [`regex_filter/mod.rs`](../core/src/store/layouts/dictionary/predicates/regex_filter/mod.rs) |
 | The RDF/XSD datatype IRIs the predicates and the TypedObject layout share | [`core/src/common/vocab.rs`](../core/src/common/vocab.rs) |
 | Column kernels (`distinct_first_seen`, `value_counts`, `take`, `equi_join_indices`) | [`core/src/columns/mod.rs`](../core/src/columns/mod.rs), [`join.rs`](../core/src/columns/join.rs) |
 | `join_count`: a join's pair count, from the counting pass alone, no pair allocated | [`core/src/columns/join.rs`](../core/src/columns/join.rs) |
