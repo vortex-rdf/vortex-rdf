@@ -123,10 +123,10 @@ fn rows_read(rec: &Recorder) -> Vec<Event> {
 /// The bounds of every column are those of the rows read whole: each index
 /// set, built in memory, read into memory and on file; patterns binding no
 /// slot, each slot, five sets of them and a code past the dictionary; as
-/// they are, windowed (inside the match, to no row and past its end) and
-/// kept on `o` and `s`. So are those of a view as the receiver, a
+/// they are, windowed (inside the match, to no row and past its end), kept
+/// on `o` and `s`, and both. So are those of a view as the receiver, a
 /// predicate's match and that match kept to a range of objects, which no
-/// located run answers.
+/// located run answers, so a probe of it that binds a term keeps the term.
 #[tokio::test]
 async fn test_code_bounds_equal_the_rows_read_whole() {
     const MASKS: [u8; 10] = [
@@ -157,6 +157,12 @@ async fn test_code_bounds_equal_the_rows_read_whole() {
                     probe().keep(QuadColumn::O, Keep::ranges([1..3, 60..70])),
                     probe().keep(QuadColumn::O, Keep::set([2])),
                     probe().keep(QuadColumn::S, Keep::range(150..400)),
+                    probe()
+                        .keep(QuadColumn::O, Keep::range(2..4))
+                        .window(3, Some(100)),
+                    probe()
+                        .keep(QuadColumn::S, Keep::range(150..400))
+                        .window(2, Some(5)),
                 ] {
                     assert_bounds_of_rows(store, &narrowed, &tag).await;
                 }
@@ -172,6 +178,7 @@ async fn test_code_bounds_equal_the_rows_read_whole() {
                 for probe in [
                     Probe::default(),
                     probe_of([Some(first), None, None, None]),
+                    Probe::new(Some(iri_subject("s000")), None, None, None),
                     Probe::default().keep(QuadColumn::S, Keep::range(150..400)),
                 ] {
                     assert_bounds_of_rows(&view, &probe, &tag).await;
@@ -303,6 +310,80 @@ async fn test_a_reference_run_ends_only_its_subjects() {
             assert_eq!(code_bounds(store, probe, column).await, Some(want), "{tag}");
             assert_eq!(ends_read(&rec), ends, "{tag}");
             assert_eq!(passes(&rec), passed, "{tag}");
+        }
+    }
+}
+
+/// A by-reference run over a base not sorted by subject (an unstamped file
+/// of the quads rotated by 7 rows, so that a predicate's first row and its
+/// last hold neither its least nor its greatest subject) has no ends, not
+/// even for its subjects: they take a pass, and every column's bounds are
+/// those of the rows read whole.
+#[tokio::test]
+async fn test_a_reference_run_over_an_unsorted_base_has_no_ends() {
+    let (_dir, path) = write_unsorted_reference_store_file(&aggregate_quads(), 7).await;
+    let stores = [
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+        (
+            "read into memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+    ];
+    let whole = of_predicate(P0);
+    for (residency, store) in &stores {
+        for probe in [
+            whole.clone(),
+            whole.clone().window(3, Some(100)),
+            whole.clone().window(450, Some(900)),
+        ] {
+            assert_bounds_of_rows(store, &probe, residency).await;
+            let rec = Recorder::start();
+            code_bounds(store, &probe, QuadColumn::S).await.unwrap();
+            assert!(ends_read(&rec).is_empty(), "{residency}: {probe:?}");
+            assert_eq!(passes(&rec), [false], "{residency}: {probe:?}");
+        }
+        assert_eq!(
+            code_bounds(store, &whole, QuadColumn::S).await,
+            Some((109, 608)),
+            "{residency}"
+        );
+    }
+}
+
+/// A probe of terms is answered as the probe of their codes: every column's
+/// bounds on each index set and residency, a predicate's objects by copy at
+/// the run's two ends alone. A term the dictionary lacks has no bounds in
+/// any column, and no run or pass is read for it.
+#[tokio::test]
+async fn test_a_probe_of_terms_is_read_as_its_codes_are() {
+    let quads = aggregate_quads();
+    let of_term = |p: &str| Probe::new(None, Some(iri(p)), None, None);
+    let (terms, lacking) = (of_term("p0"), of_term("p9"));
+    for indexes in index_sets() {
+        let copied = indexes.contains(&IndexType::SecondaryByCopy);
+        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes.clone()).await;
+        for (residency, store) in &stores {
+            let tag = format!("{indexes:?}, {residency}");
+            assert_bounds_of_rows(store, &terms, &tag).await;
+            for column in QuadColumn::ALL {
+                let of_codes = code_bounds(store, &of_predicate(P0), column).await;
+                let rec = Recorder::start();
+                let bounds = code_bounds(store, &terms, column).await;
+                assert!(bounds.is_some(), "{tag}: {column:?}");
+                assert_eq!(bounds, of_codes, "{tag}: {column:?}");
+                if copied && column == QuadColumn::O && locate_enabled() {
+                    assert_eq!(ends_read(&rec), [(0, 1999)], "{tag}");
+                    assert_eq!(rows_read(&rec), Vec::<Event>::new(), "{tag}");
+                }
+                drop(rec);
+                let rec = Recorder::start();
+                let bounds = code_bounds(store, &lacking, column).await;
+                assert_eq!(bounds, None, "{tag}: {column:?} of a term it lacks");
+                if locate_enabled() {
+                    assert!(ends_read(&rec).is_empty(), "{tag}: a run's ends read");
+                    assert!(passes(&rec).is_empty(), "{tag}: a pass");
+                }
+            }
         }
     }
 }
