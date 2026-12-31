@@ -265,7 +265,7 @@ async fn built_quads(built: BuiltArray) -> Vec<crate::store::SharedQuad> {
 /// time. Its built array holds the one batch's quads.
 #[tokio::test]
 async fn string_layout_files_are_the_same_in_one_batch_or_many() {
-    let share = cost_of(&batch_quads()[..4]);
+    let share = cost_of(&batch_quads()[..3]);
     for layout in [LayoutStrategy::Default, LayoutStrategy::TypedObject] {
         for indexes in index_sets() {
             let one = raw_stream(batch_quads());
@@ -404,6 +404,38 @@ async fn a_batch_closes_exactly_at_its_share() {
     let rec = Recorder::start();
     store_bytes_from(raw_stream(quads), LAYOUT, vec![], sizes(DEFAULT_FAN_IN)).await;
     assert_eq!(closed(&rec).first(), Some(&terms.len()));
+}
+
+/// Every batch has about the room the first had, wherever the share falls:
+/// all but the last hold at least half as many terms, so a build closes few
+/// more batches than its terms fill. The interner's allocations grow in
+/// steps, and the case to watch is a share between what the terms cost
+/// before a step and what the grown allocations cost by themselves: kept for
+/// the next batch, they would leave it no room, and every quad would close a
+/// batch. A share a byte past what a number of quads cost falls there at
+/// each step. The shares start at eight quads, past which the terms of the
+/// quad that closes a batch are few beside the batch's.
+#[tokio::test]
+async fn every_batch_holds_about_as_many_terms_as_the_first() {
+    let quads = spread_quads();
+    for quads_under in 8..=60 {
+        let _share = ForcedTermShare::set(cost_of(&quads[..quads_under]) + 1);
+        let rec = Recorder::start();
+        sorted_stream::build_array(
+            raw_stream(quads.clone()),
+            LAYOUT,
+            vec![],
+            sizes(DEFAULT_FAN_IN),
+        )
+        .await
+        .unwrap();
+        let closed = closed(&rec);
+        let full = &closed[..closed.len() - 1];
+        assert!(
+            full.iter().all(|&terms| 2 * terms >= full[0]),
+            "a share past {quads_under} quads: {closed:?}"
+        );
+    }
 }
 
 /// A term every batch holds is one term of the dictionary: one predicate
@@ -631,7 +663,7 @@ async fn the_term_merge_opens_at_most_fan_in_runs() {
 /// gone.
 #[tokio::test]
 async fn a_batched_build_leaves_no_spill_files() {
-    let _share = ForcedTermShare::set(cost_of(&batch_quads()[..4]));
+    let _share = ForcedTermShare::set(cost_of(&batch_quads()[..3]));
     let blocks = &["term_blocks.bin", "term_blocks_index.bin"][..];
     for (layout, kept) in [
         (LayoutStrategy::Dictionary, &["dict_windows.bin"][..]),

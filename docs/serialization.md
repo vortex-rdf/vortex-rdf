@@ -307,12 +307,15 @@ buffer as a run, full or not, so every run's ids come from one batch; writes
 its terms in the build's term order (`terms_N.bin`) and each id's rank among
 them (`rank_of_N.bin`); under the string layouts, folds its terms into the
 sample the block store's symbol table is trained on (below); and clears the
-interner for the next batch, whose ids start again from 0, keeping its
-allocations. A term larger than the whole term share is not refused: the
-quad that brings it closes its batch, and the next quad opens another. A term past 4 GiB is a `Serialization`
-error, a spilled term's length being a `u32`. A build that closes no batch,
-as every build whose terms fit the term share, holds its terms until the
-freeze, as below.
+interner for the next batch, whose ids start again from 0
+([`clear`](../core/src/store/builders/interner.rs#L250)). Its allocations are
+kept, shrunk to the terms the batch held: the growth that takes a batch past
+the share can leave allocations that cost the share by themselves, which
+would close a batch at every quad after it. A term larger than the whole term
+share is not refused: the quad that brings it closes its batch, and the next
+quad opens another. A term past 4 GiB is a `Serialization` error, a spilled
+term's length being a `u32`. A build that closes no batch, as every build
+whose terms fit the term share, holds its terms until the freeze, as below.
 
 **Freeze, one batch.** The interner's
 [`finish`](../core/src/store/builders/interner.rs#L200) sorts the terms once, in
