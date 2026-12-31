@@ -8,14 +8,13 @@ import org.vortexrdf.bench.Adapter;
 import org.vortexrdf.bench.AdapterContract;
 
 /**
- * The contract over all six Vortex builds. Needs this tree's release builds:
- * {@code -Dvortexrdf.library=target/release/libvortex_rdf_jni.so -Dvortexrdf.cli=target/release/vortex-rdf-cli}.
+ * The contract over all six Vortex builds. Needs this tree's release library:
+ * {@code -Dvortexrdf.library=target/release/libvortex_rdf_jni.so}.
  */
 class VortexAdapterTest extends AdapterContract {
 	@BeforeAll
-	static void nativeBuilds() {
+	static void nativeLibrary() {
 		assumeTrue(System.getProperty("vortexrdf.library") != null, "set -Dvortexrdf.library");
-		assumeTrue(System.getProperty("vortexrdf.cli") != null, "set -Dvortexrdf.cli");
 	}
 
 	@Override

@@ -4,7 +4,7 @@
 //! up as (its links, its permissions); a store this process cannot write is
 //! never replaced.
 
-use crate::error::{Result, path_error};
+use crate::error::{Result, VortexRdfError, path_error};
 
 /// A store file about to be written all-or-nothing: the path has been checked,
 /// the file that takes the bytes is open, and nothing has been built yet.
@@ -59,7 +59,9 @@ use crate::error::{Result, path_error};
 /// The temp file is removed on every way out that does not rename it: an
 /// error from `write`, a failed rename, a panic, or this value being dropped
 /// (including by the future that holds it being dropped, at any step of
-/// `create`).
+/// `create` or `write`). The rename is synchronous, in the poll that completes
+/// `write`: a caller that drops the write sooner, to cancel it, never finds
+/// the old file replaced.
 pub(crate) struct PendingStore {
     /// The path the caller named, for error messages.
     path: std::path::PathBuf,
@@ -207,19 +209,22 @@ impl PendingStore {
 
     /// Fill the file with `write` and, for a temp file, rename it over the
     /// file it replaces. If `write` fails, or the rename does, the temp file is
-    /// removed and the old file is as it was.
+    /// removed and the old file is as it was. An I/O failure of either names
+    /// the path.
     pub(crate) async fn write<F, Fut>(self, write: F) -> Result<()>
     where
         F: FnOnce(tokio::fs::File) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
         let Self { path, sink, file } = self;
+        write(file).await.map_err(|e| match e {
+            VortexRdfError::Io(e) => path_error("write", &path, e),
+            e => e,
+        })?;
         match sink {
-            Sink::InPlace => write(file).await,
+            Sink::InPlace => Ok(()),
             Sink::Replace { target, tmp } => {
-                write(file).await?;
-                tokio::fs::rename(tmp.path(), &target)
-                    .await
+                std::fs::rename(tmp.path(), &target)
                     .map_err(|e| path_error("replace", &path, e))?;
                 // Renamed into place: there is no temp file left to remove.
                 tmp.persist();

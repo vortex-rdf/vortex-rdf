@@ -173,6 +173,11 @@ pub(crate) struct BuiltStream {
     /// (`MemoryPlan::write_concurrency`). `None`, a store's parts, writes as
     /// Vortex does by default: a chunk a core, nothing held back.
     pub(crate) write_concurrency: Option<std::num::NonZeroUsize>,
+    /// The run directory the rest of the stream reads: whoever consumes the
+    /// stream keeps this until it is done, and the directory goes with it.
+    /// `None`, a store's parts, reads no runs.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) runs: Option<spill::RunsRemoval>,
 }
 
 /// The Dictionary layout's term dictionary as a build hands it on: in

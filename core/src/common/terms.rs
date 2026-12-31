@@ -6,10 +6,11 @@ use crate::common::quad::RawQuad;
 use crate::error::{Result, VortexRdfError};
 
 use std::borrow::Cow;
+use std::io::ErrorKind;
 
 use futures::{Stream, stream};
 use oxrdf::{BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
-use oxrdfio::{RdfFormat, RdfParser};
+use oxrdfio::{RdfFormat, RdfParseError, RdfParser};
 
 /// Where a term spelling comes from, which decides how much of it the
 /// parsers validate. The parsers that take a `Trust` are `#[inline(always)]`,
@@ -351,17 +352,35 @@ pub(crate) fn canonical_spelling(spelling: &str) -> Result<String> {
 /// The quads of an RDF document read from `reader` in `format`, as
 /// [`RawQuad`]s: each parsed `Quad` is converted and dropped at once, so no
 /// second copy of its terms stays alive. A parse error is a
-/// [`Deserialization`](VortexRdfError::Deserialization) item.
+/// [`Deserialization`](VortexRdfError::Deserialization) item, and a read of
+/// `reader` that fails an [`Io`](VortexRdfError::Io) one. The parser is given
+/// no base IRI. The document is trusted: JSON-LD objects or RDF/XML entities
+/// nested deep enough overflow the stack or the memory.
 pub fn parse_quads_from_reader<R: std::io::Read + Send + 'static>(
     reader: R,
     format: RdfFormat,
 ) -> impl Stream<Item = Result<RawQuad>> {
     let parser = RdfParser::from_format(format);
-    let iter = parser.for_reader(reader).map(|x| {
-        x.map(|q| RawQuad::from_quad(&q))
-            .map_err(|e| VortexRdfError::Deserialization(format!("Parse error: {}", e)))
-    });
-    stream::iter(iter)
+    let quads = parser
+        .for_reader(reader)
+        .map(|quad| quad.map(|q| RawQuad::from_quad(&q)).map_err(parse_error));
+    stream::iter(quads)
+}
+
+/// The store's error for a parser's: its reader's own, kind kept, or the
+/// document's. A term longer than the 16 MiB the N-Triples, Turtle and JSON-LD
+/// parsers buffer is the document's too, though they report it as an I/O error
+/// they make themselves, of kind `OutOfMemory`; the system's own error of that
+/// kind has a code.
+fn parse_error(error: RdfParseError) -> VortexRdfError {
+    match error {
+        RdfParseError::Io(e)
+            if e.kind() != ErrorKind::OutOfMemory || e.raw_os_error().is_some() =>
+        {
+            VortexRdfError::Io(e)
+        }
+        error => VortexRdfError::Deserialization(format!("Parse error: {error}")),
+    }
 }
 
 /// Mechanism tests for the parsers above: term parsing from serialized

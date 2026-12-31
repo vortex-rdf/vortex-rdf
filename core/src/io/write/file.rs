@@ -65,8 +65,8 @@ where
 /// memory budget.
 ///
 /// The store is written to a temporary file beside `path` and renamed into
-/// place once complete. If the write fails, an existing file is left untouched
-/// and a new one is not created.
+/// place once complete. If the write fails, or this future is dropped before it
+/// completes, an existing file is left untouched and a new one is not created.
 pub async fn quads_stream_to_vortex_file<S>(
     quads: S,
     path: &std::path::Path,

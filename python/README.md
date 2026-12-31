@@ -1,7 +1,7 @@
 # Vortex-RDF for Python
 [![PyPI](https://img.shields.io/pypi/v/vortex-rdf.svg)](https://pypi.org/project/vortex-rdf/)
 
-Convert RDF files to [Vortex-RDF](../README.md) stores and query them without loading the whole dataset into memory. Open stores are read-only.
+Convert RDF files to [Vortex-RDF](../README.md) stores and query them without loading the whole dataset into memory. `VortexRdfStore.from_rdf` builds a store in memory from RDF already in memory, with no file. An open store is read-only: to change a dataset, build its store anew.
 
 To run SPARQL queries through rdflib, use [`vortex-rdflib`](https://pypi.org/project/vortex-rdflib/), a separate package built on these bindings.
 
@@ -163,6 +163,29 @@ You choose these only once: a store file remembers its layout and indexes.
 | the old file is open on Linux or macOS | the open store keeps reading the old data |
 | the old file is open on Windows | you get an `OSError`: first release the store, its dictionary and its columns |
 | the old file is read-only | you get a `PermissionError` |
+
+### Building in memory
+
+```python
+VortexRdfStore.from_rdf(data, format, *, layout="dictionary", indexes=[])   # RDF in memory -> open store
+```
+
+`from_rdf` builds an open store from an RDF document already in memory, the answer to a `CONSTRUCT` query or a test's data say, with no file in between. It answers as the file `serialize_rdf` writes of the same document does once `VortexRdfStore(path, in_memory=True)` has loaded it, but for the labels of blank nodes the document leaves unnamed (Turtle's `[]`), which every parse draws anew:
+
+```python
+store = VortexRdfStore.from_rdf(response.content, "turtle")                 # UTF-8 bytes, or a str
+store = VortexRdfStore.from_rdf(graph.serialize(format="nt"), "ntriples")   # an rdflib graph
+```
+
+`data` is a `str`, `bytes` or a `bytearray`, and `format` is required. Python keeps a `str` that is not all ASCII a second time, as UTF-8, once it is read: give the bytes where you have them. To keep the store, write `store.to_bytes()` to a file: that is its `.vortex` file.
+
+### Input, memory and disk
+
+Build only from documents you trust, with either call: a few kilobytes of JSON-LD or RDF/XML made for it can end the process. A document's IRIs must be absolute, or relative to a base the document names itself; [docs/serialization.md §3.1](../docs/serialization.md#31-what-a-document-must-be) has what else it must be.
+
+Both calls keep a build's memory within a budget of 1 GiB, or of what the environment variable `VORTEX_RDF_BUILD_MEMORY` sets (`512M`, say); a JSON-LD document that is one object, rather than an array of nodes, comes on top of it ([§6.1](../docs/serialization.md#61-the-memory-budget)). A build of more than 1,048,576 quads, or of more terms than the budget holds, sorts them on disk, in files gone when the call ends: beside `output_path` for `serialize_rdf`, in the system's temporary directory for `from_rdf`, or in the directory `VORTEX_RDF_SPILL_DIR` names. A Ctrl-C during either call is raised only once the build is done.
+
+The budget does not bound the store `from_rdf` leaves. A `"default"` or `"typed-object"` one holds its terms uncompressed, which reads faster and takes many times the memory of the same store loaded from its file; `VortexRdfStore.from_bytes(store.to_bytes())` gives that smaller one.
 
 ## Files and memory
 

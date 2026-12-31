@@ -1,4 +1,4 @@
-"""Python bindings for Vortex-RDF: file-backed columnar RDF stores.
+"""Python bindings for Vortex-RDF: columnar RDF stores, in a file or in memory.
 
 This package is the native binding layer. For querying `.vortex` files with
 SPARQL through rdflib, use the `vortex-rdflib` package, which builds its

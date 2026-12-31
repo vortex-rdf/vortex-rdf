@@ -139,6 +139,14 @@ pub fn builds() -> Vec<Built> {
     ]
 }
 
+/// The quads as an N-Quads document, one a line, in their order: the spellings are its terms.
+pub fn nquads(quads: &[Quad]) -> String {
+    quads
+        .iter()
+        .map(|[s, p, o, g]| format!("{s} {p} {o} {g} .\n"))
+        .collect()
+}
+
 /// Writes the store and returns its path.
 pub fn write(dir: &std::path::Path, built: &Built, quads: &[Quad]) -> String {
     let path = dir.join(format!("{}.vortex", built.name));
