@@ -68,6 +68,15 @@ pub(crate) fn py_err(e: CoreError) -> PyErr {
     }
 }
 
+/// `names` as the choices a refusal of an unknown name gives: "a, b or c".
+pub(crate) fn one_of(names: impl IntoIterator<Item = &'static str>) -> String {
+    let names: Vec<&str> = names.into_iter().collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => names.concat(),
+    }
+}
+
 /// Builds the future `task` returns and drives it to completion on the
 /// bindings' [`runtime`], both with the GIL released, raising its error as
 /// [`py_err`] maps it. The future is pinned where it is built, so the

@@ -115,10 +115,17 @@ def test_a_section_is_found_by_code_label_class_and_language(typed_store):
     assert sections.find("numeric", XSD + "byte") is None
     assert indexes(sections.sections_of_class("numeric")) == [6, 7, 8, 9]
     assert sections.sections_of_class("foreign") == []
-    with pytest.raises(ValueError, match="unknown term class"):
-        sections.find("numbers", "")
-    with pytest.raises(ValueError, match="unknown term class"):
-        sections.sections_of_class("Numeric")
+    for name, lookup in [
+        ("numbers", lambda: sections.find("numbers", "")),
+        ("Numeric", lambda: sections.sections_of_class("Numeric")),
+    ]:
+        with pytest.raises(ValueError) as refusal:
+            lookup()
+        # Every class core has: the stub's `TypeSections` lists them too.
+        assert str(refusal.value) == (
+            f'unknown term class "{name}": expected default-graph, string, lang-string, boolean, '
+            "numeric, temporal, temporal-zoned, datatype, malformed, iri, blank or foreign"
+        )
 
     for language, passed, undecided in [
         ("en", [2, 3], []),

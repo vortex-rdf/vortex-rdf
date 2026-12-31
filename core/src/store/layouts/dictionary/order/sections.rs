@@ -54,7 +54,7 @@ pub enum ValueColumn {
 
 impl ValueColumn {
     /// Every column, in the order of their fields in the dictionary child.
-    pub(crate) const ALL: [ValueColumn; 9] = [
+    pub const ALL: [ValueColumn; 9] = [
         ValueColumn::Boolean,
         ValueColumn::Int,
         ValueColumn::Decimal,

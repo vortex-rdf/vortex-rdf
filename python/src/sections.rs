@@ -11,6 +11,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyIterator, PyList, PyTuple};
 use vortex_rdf_core::{DictReader, TermClass, TermCode, TypeSection as CoreSection, ValueColumn};
 
+use crate::one_of;
+
 /// A dictionary's sections in code order, a section being the terms of one
 /// class and one language tag or datatype. Sized and iterable; the lookups
 /// answer sections, each of which has its `index`. A handle on a file-backed
@@ -94,8 +96,8 @@ impl TypeSections {
 fn parse_class(name: &str) -> PyResult<TermClass> {
     TermClass::from_name(name).ok_or_else(|| {
         PyValueError::new_err(format!(
-            "unknown term class {name:?}: expected default-graph, string, lang-string, boolean, \
-             numeric, temporal, temporal-zoned, datatype, malformed, iri, blank or foreign"
+            "unknown term class {name:?}: expected {}",
+            one_of(TermClass::ALL.map(TermClass::name))
         ))
     })
 }

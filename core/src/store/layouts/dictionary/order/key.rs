@@ -60,7 +60,7 @@ pub enum TermClass {
 
 impl TermClass {
     /// Every class, in code order.
-    pub(crate) const ALL: [TermClass; 12] = [
+    pub const ALL: [TermClass; 12] = [
         TermClass::DefaultGraph,
         TermClass::String,
         TermClass::LangString,
