@@ -89,8 +89,9 @@ pub(crate) struct NativeStoreFile {
     /// column, held and bounded as the quad table's are.
     component_chunks: ChunkMemo<String>,
     /// The columns of the tables located runs read, each table resolved on
-    /// its first search (see `located_tables`).
-    located: LocatedTables,
+    /// its first search (see `located_tables`). A run borrows them; a stream
+    /// of one shares them, and may outlive the file's handle.
+    located: Arc<LocatedTables>,
     /// One bound tree per (scope, filter shape): see [`BoundExprMemo`].
     bound_exprs: Arc<BoundExprMemo>,
     /// Whether the file is read through a memory mapping, as the open found
@@ -257,7 +258,7 @@ impl NativeStoreFile {
             code_column_chunks: Default::default(),
             code_bounds: Default::default(),
             component_chunks: ChunkMemo::default(),
-            located: LocatedTables::default(),
+            located: Arc::default(),
             bound_exprs: Arc::new(BoundExprMemo::new()),
             mapped,
             bytes,
@@ -345,7 +346,7 @@ impl NativeStoreFile {
 
     /// The columns of the tables located runs read, each table resolved on
     /// its first search.
-    pub(crate) fn located_tables(&self) -> &LocatedTables {
+    pub(crate) fn located_tables(&self) -> &Arc<LocatedTables> {
         &self.located
     }
 

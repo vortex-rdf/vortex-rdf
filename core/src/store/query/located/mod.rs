@@ -40,7 +40,9 @@
 //! feature: without it (wasm) an in-memory store locates runs as a native one
 //! does.
 
+use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::Arc;
 
 use vortex_buffer::Buffer;
 
@@ -124,6 +126,8 @@ pub(in crate::store::query) enum PatternRows {
 /// length is the count of those rows, and a read of them starts from it, the
 /// pattern's run neither located nor cut again ([`rows`](Self::rows)).
 pub(in crate::store::query) struct CutRun {
+    /// The base's tables, which a read of the rows reads.
+    tables: Arc<LocatedTables>,
     codes: [Option<TermCode>; 4],
     positions: Range<u64>,
     table: RunTable,
@@ -131,11 +135,12 @@ pub(in crate::store::query) struct CutRun {
 
 impl CutRun {
     /// The cut `run` left, its keeps all applied.
-    fn of(run: LocatedRun) -> Self {
+    fn of(run: LocatedRun<'_>) -> Self {
         Self {
             codes: run.codes,
             positions: run.positions(),
             table: run.table,
+            tables: run.tables.into_owned(),
         }
     }
 
@@ -151,8 +156,9 @@ impl CutRun {
     /// ids it returns, and no other, read.
     pub(in crate::store::query) async fn rows(&self, reach: usize) -> Result<Vec<u64>> {
         let limit = (reach != usize::MAX).then_some(reach);
-        let table = self.table.clone();
-        let mut run = LocatedRun::new(self.codes, self.positions.clone(), table, Vec::new());
+        let (tables, table) = (Cow::Borrowed(&self.tables), self.table.clone());
+        let positions = self.positions.clone();
+        let mut run = LocatedRun::new(tables, self.codes, positions, table, Vec::new());
         Ok(run.window_ids(0, limit).await?.into_ids())
     }
 }
@@ -177,7 +183,7 @@ fn pattern_probe(
 /// pass over its ids: a reference run no subject range cut that checks a
 /// bound slot by row id
 /// ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)).
-fn passes_whole(run: &LocatedRun) -> bool {
+fn passes_whole(run: &LocatedRun<'_>) -> bool {
     matches!(run.table, RunTable::Reference { span: None, .. }) && run.checks_by_id()
 }
 
@@ -245,7 +251,7 @@ impl VortexRdfStore {
     /// where the run declines one. Narrowed here instead, the run would be
     /// copied on its way to its reader on every probe, keeps or none, rather
     /// than built where its reader keeps it.
-    async fn probe_run(&self, probe: &Probe) -> Result<Option<LocatedRun>> {
+    async fn probe_run(&self, probe: &Probe) -> Result<Option<LocatedRun<'_>>> {
         match probe.code_pattern() {
             Some(pattern) => self.located_run(pattern).await,
             None => Ok(None),
@@ -303,10 +309,11 @@ impl VortexRdfStore {
     /// keeps handed out in chunks of `batch_rows` rows but the last, or
     /// short where a pull has read as many rows of the run, and 4,096 at
     /// least, without filling one ([`LocatedRun::chunks`]). The run is
-    /// located now and read as the
-    /// stream is pulled; the stream holds its walk of the run, the rows kept
-    /// and not yet handed out, and handles to the file's columns, nothing on
-    /// the store.
+    /// located now and read as the stream is pulled; the stream holds its
+    /// walk of the run, the rows kept and not yet handed out, and handles to
+    /// what it reads: the base's tables ([`LocatedTables`]), the base's
+    /// statistics while they are still to ask, and the columns of a keep's
+    /// listing.
     pub(in crate::store::query) async fn located_chunks(
         &self,
         probe: &Probe,
@@ -412,7 +419,7 @@ impl VortexRdfStore {
     /// sorted table's positions are its own rows, in its own order: its run
     /// answers only where it moves to rows of the base, in base order, and
     /// declines once it does not.
-    fn reads_base_rows(&self, run: &LocatedRun, keeps: &[(QuadColumn, &Keep)]) -> bool {
+    fn reads_base_rows(&self, run: &LocatedRun<'_>, keeps: &[(QuadColumn, &Keep)]) -> bool {
         matches!(run.table, RunTable::Reference { .. })
             || run.may_move_to_base(self)
                 && keeps.iter().any(|(column, keep)| {
@@ -586,12 +593,87 @@ pub(crate) use plan::LocatedTables;
 
 #[cfg(test)]
 mod tests {
+    use super::plan::Tables;
     use super::{PatternRows, every_row_tested, locate_enabled};
-    use crate::store::indexes::IndexType;
+    use crate::store::VortexRdfStore;
+    use crate::store::indexes::{ALL_INDEX_TYPES, IndexType};
     use crate::store::query::keep::Keep;
     use crate::store::schema::QuadColumn;
     use crate::tests::{built_store, modular_quads};
-    use crate::{CodePattern, LayoutStrategy};
+    use crate::{CodePattern, LayoutStrategy, Probe};
+    use futures::TryStreamExt as _;
+
+    /// A located run borrows its base's tables, whatever table it is in and
+    /// whatever it checks: it counts no handle to them or to a column, as
+    /// threads reading one store at once would pass the count from core to
+    /// core. A stream, which may outlive the store handle, holds one.
+    /// Catches a run that keeps a handle of its own.
+    #[tokio::test]
+    async fn a_located_run_borrows_its_tables() {
+        if !locate_enabled() {
+            return;
+        }
+        let quads = modular_quads(300, 5, 7);
+        for indexes in [
+            vec![],
+            vec![IndexType::SecondaryByCopy],
+            vec![IndexType::SecondaryByReference],
+            ALL_INDEX_TYPES.to_vec(),
+        ] {
+            let layout = LayoutStrategy::Dictionary;
+            let memory = built_store(quads.clone(), layout, indexes.clone()).await;
+            let indexed = !indexes.is_empty();
+            borrows_its_tables(memory, indexed, &format!("in memory, {indexes:?}")).await;
+            #[cfg(feature = "file-io")]
+            {
+                let file = crate::tests::write_store_file(quads.clone(), layout, indexes.clone());
+                let (_dir, path) = file.await;
+                let file = VortexRdfStore::from_file(&path).await.unwrap();
+                borrows_its_tables(file, indexed, &format!("on file, {indexes:?}")).await;
+            }
+        }
+    }
+
+    /// Checks that no run `store` locates for the codes of one of its rows
+    /// counts a handle, and that a stream of one counts one, through which it
+    /// still reads once the store is dropped. `indexed`: the store has an
+    /// index.
+    async fn borrows_its_tables(store: VortexRdfStore, indexed: bool, tag: &str) {
+        let held = || {
+            let handles = Tables::of(&store).unwrap().handles();
+            handles.iter().map(|handles| handles - 1).sum::<usize>()
+        };
+        let row = Probe::from(CodePattern::default()).window(137, Some(1));
+        let row = store.probe_codes(&row).await.unwrap().map(|codes| codes[0]);
+        let mut located = 0;
+        for bound in 1..16 {
+            let slot = |i: usize| (bound & 1 << i != 0).then_some(row[i]);
+            let pattern = CodePattern::new(slot(0), slot(1), slot(2), slot(3));
+            if let Some(run) = store.located_run(pattern).await.unwrap() {
+                assert_eq!(held(), 0, "{tag}, {pattern:?}");
+                drop(run);
+                located += 1;
+            }
+        }
+        // A bound subject leads the quad table of every store, and an index
+        // leads with the predicate or the object: all but the graph alone.
+        let all = if indexed { 14 } else { 8 };
+        assert_eq!(located, all, "{tag}: patterns located");
+
+        let subject = Probe::from(CodePattern::new(Some(row[0]), None, None, None));
+        let open = || store.probe_code_chunks(&subject, &QuadColumn::ALL, 1);
+        let stream = open().await.unwrap();
+        assert_eq!(held(), 1, "{tag}: a stream's");
+        drop(stream);
+        assert_eq!(held(), 0, "{tag}: a dropped stream's");
+
+        let rows = store.count_probe(&subject).await.unwrap();
+        let stream = open().await.unwrap();
+        drop(store);
+        let chunks: Vec<_> = stream.try_collect().await.unwrap();
+        let read: usize = chunks.iter().map(|chunk| chunk[0].len()).sum();
+        assert_eq!(read, rows, "{tag}: a stream that outlives its store");
+    }
 
     /// A read of every row takes a reference run only where it tests
     /// nothing at the run's rows by row id: `(? p1 "object 1" ?)` by

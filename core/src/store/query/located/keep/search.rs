@@ -40,7 +40,7 @@ pub(super) enum Search {
     Unsearched,
 }
 
-impl LocatedRun {
+impl LocatedRun<'_> {
     /// How searching the run applies `keep` on `slot` ([`Search`]): on the
     /// slot a sorted run sorts, the run is narrowed to the keep's span, from
     /// the first row holding its first code to the last holding its last
@@ -83,10 +83,10 @@ impl LocatedRun {
     /// fewer rows either end code holds. `None` where the run does not sort
     /// `slot`, or a chunk declines a search.
     async fn span(&self, slot: usize, keep: &Keep) -> Result<Option<(Range<u64>, u64)>> {
-        let RunTable::Sorted { columns, table } = &self.table else {
+        let RunTable::Sorted { table } = self.table else {
             return Ok(None);
         };
-        if sorted_slot(*table, &self.codes) != Some(slot) {
+        if sorted_slot(table, &self.codes) != Some(slot) {
             return Ok(None);
         }
         let run = self.positions();
@@ -103,7 +103,7 @@ impl LocatedRun {
                 _ => return Ok(Some((run.start..run.start, 0))),
             },
         };
-        let Some([from, to]) = columns[slot].bounds_of(run, codes).await? else {
+        let Some([from, to]) = self.row_columns()[slot].bounds_of(run, codes).await? else {
             return Ok(None);
         };
         let end_rows = from
@@ -125,21 +125,17 @@ impl LocatedRun {
     /// search a chunk declines.
     async fn cut(&mut self, store: &VortexRdfStore, slot: usize, keep: &Keep) -> Result<bool> {
         let subject = QuadColumn::S.index();
-        let (
-            RunTable::Reference {
-                rid, quads, span, ..
-            },
-            &Keep::Range(lo, hi),
-        ) = (&self.table, keep)
+        let (RunTable::Reference { index, span }, &Keep::Range(lo, hi)) = (&self.table, keep)
         else {
             return Ok(false);
         };
         if slot != subject || !store.quads.subject_sorted() {
             return Ok(false);
         }
-        let Some(rows) = subject_rows(&quads[subject], [lo, hi]).await? else {
+        let Some(rows) = subject_rows(&self.row_columns()[subject], [lo, hi]).await? else {
             return Ok(false);
         };
+        let rid = self.tables.rid(*index);
         let ids = rid.bounds_of(self.positions(), [rows.start, rows.end]);
         let Some([from, to]) = ids.await? else {
             return Ok(false);
@@ -173,12 +169,12 @@ fn shared(a: &Range<u64>, b: &Range<u64>) -> Range<u64> {
 /// ([`run_move_now`](VortexRdfStore::run_move_now)). `None` where the run
 /// stays: a chunk declines a search, the move costs more, or the moved run
 /// is not admitted.
-pub(in crate::store::query::located) async fn moved_run(
+pub(in crate::store::query::located) async fn moved_run<'a>(
     codes: [Option<TermCode>; 4],
     range: [TermCode; 2],
     run_rows: u64,
-    tables: &Tables<'_>,
-) -> Result<Option<LocatedRun>> {
+    tables: &Tables<'a>,
+) -> Result<Option<LocatedRun<'a>>> {
     let Some(rows) = moving_rows(range, run_rows, tables).await? else {
         return Ok(None);
     };
@@ -188,16 +184,16 @@ pub(in crate::store::query::located) async fn moved_run(
 /// The quad table's run of `rows`, found for a move ([`moving_rows`]),
 /// checked against every bound slot of `codes` ([`sorted_run`]) and
 /// admitted as a planned run is ([`admit`]): `None` where it is not.
-pub(in crate::store::query::located) async fn moved_run_at(
+pub(in crate::store::query::located) async fn moved_run_at<'a>(
     codes: [Option<TermCode>; 4],
     rows: Range<u64>,
-    tables: &Tables<'_>,
-) -> Result<Option<LocatedRun>> {
-    let Some(quads) = tables.sorted(0) else {
-        return Ok(None);
-    };
+    tables: &Tables<'a>,
+) -> Result<Option<LocatedRun<'a>>> {
     // The quad table's run, led by no bound slot.
-    admit(sorted_run(codes, 0, 0, quads, rows), tables).await
+    match sorted_run(codes, 0, 0, rows, tables) {
+        Some(moved) => admit(moved, tables).await,
+        None => Ok(None),
+    }
 }
 
 /// The quad table's rows of the subject range `range` in `tables`' base,

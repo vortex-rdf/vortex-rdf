@@ -9,7 +9,6 @@ use std::ops::Range;
 
 use vortex_buffer::Buffer;
 
-use super::column::Column;
 use super::keep::{EveryRow, RunKept};
 use super::plan::sorted_slot;
 use super::run::{GAP_BLOCK, LocatedRun, RunTable};
@@ -46,15 +45,15 @@ pub(in crate::store::query) enum LocatedColumn<T> {
 impl VortexRdfStore {
     /// The run answering `probe` ([`probe_run`](Self::probe_run)), its keeps
     /// applied, for an aggregate of `column`, which the probe's pattern
-    /// leaves free, beside what reads the column at the run's ends: `None`
-    /// there where the column does not ascend along the run
-    /// ([`LocatedRun::ends_in`]) or a keep is left to test. `None` for both:
-    /// no located run answers the probe, or it declines a keep.
+    /// leaves free, beside whether the run's ends may bound the column: it
+    /// ascends along the run ([`LocatedRun::ascends_in`]) and no keep is left
+    /// to test. `None`: no located run answers the probe, or it declines a
+    /// keep.
     async fn aggregated_run(
         &self,
         probe: &Probe,
         column: QuadColumn,
-    ) -> Result<Option<(LocatedRun, Option<RunEnds>)>> {
+    ) -> Result<Option<(LocatedRun<'_>, bool)>> {
         let Some(mut run) = self.probe_run(probe).await? else {
             return Ok(None);
         };
@@ -64,11 +63,8 @@ impl VortexRdfStore {
             return Ok(None);
         }
         observe!(ProbeLocated);
-        let ends = match run.keeps.is_empty() {
-            true => run.ends_in(column, self.quads.subject_sorted()),
-            false => None,
-        };
-        Ok(Some((run, ends)))
+        let ascends = run.keeps.is_empty() && run.ascends_in(column, self.quads.subject_sorted());
+        Ok(Some((run, ascends)))
     }
 
     /// [`probe_code_bounds`](Self::probe_code_bounds) of a probe a located
@@ -85,14 +81,15 @@ impl VortexRdfStore {
         probe: &Probe,
         column: QuadColumn,
     ) -> Result<Option<LocatedColumn<Option<(TermCode, TermCode)>>>> {
-        let Some((mut run, ends)) = self.aggregated_run(probe, column).await? else {
+        let Some((mut run, ascends)) = self.aggregated_run(probe, column).await? else {
             return Ok(None);
         };
-        if let Some(ends) = ends {
+        if ascends {
             run.ask_statistics().await?;
             if run.exact() {
                 let window = run.exact_window(probe.offset, probe.limit);
-                return Ok(Some(LocatedColumn::Answer(ends.bounds(window).await?)));
+                let bounds = run.end_codes(column, window).await?;
+                return Ok(Some(LocatedColumn::Answer(bounds)));
             }
         }
         let codes = run.chunks(vec![column], pass_rows(), probe.offset, probe.limit);
@@ -110,13 +107,12 @@ impl VortexRdfStore {
         probe: &Probe,
         column: QuadColumn,
     ) -> Result<Option<LocatedColumn<(Buffer<TermCode>, Buffer<u64>)>>> {
-        let Some((mut run, ends)) = self.aggregated_run(probe, column).await? else {
+        let Some((mut run, ascends)) = self.aggregated_run(probe, column).await? else {
             return Ok(None);
         };
-        if let Some(ends) = ends.filter(|ends| ends.rid.is_none())
-            && let Some(counts) = self
-                .counts_at_boundaries(&mut run, &ends, probe, column)
-                .await?
+        if ascends
+            && matches!(run.table, RunTable::Sorted { .. })
+            && let Some(counts) = self.counts_at_boundaries(&mut run, probe, column).await?
         {
             return Ok(Some(LocatedColumn::Answer(counts)));
         }
@@ -125,8 +121,8 @@ impl VortexRdfStore {
     }
 
     /// The value counts of `column` over `probe`'s window of `run`, a sorted
-    /// table's that ascends in it, read through `ends`: a search for the end
-    /// of each code's rows ([`RunEnds::counts`]). `None` leaves them to a
+    /// table's that ascends in it: a search for the end of each code's rows
+    /// ([`LocatedRun::searched_counts`]). `None` leaves them to a
     /// pass: the window holds too few rows for one code's search, the run's
     /// statistics unasked and its ends unread; the statistics leave the run a
     /// check; the rows are too few for the codes they may hold
@@ -136,8 +132,7 @@ impl VortexRdfStore {
     /// does.
     async fn counts_at_boundaries(
         &self,
-        run: &mut LocatedRun,
-        ends: &RunEnds,
+        run: &mut LocatedRun<'_>,
         probe: &Probe,
         column: QuadColumn,
     ) -> Result<Option<(Buffer<TermCode>, Buffer<u64>)>> {
@@ -152,7 +147,7 @@ impl VortexRdfStore {
         }
         // Cut again: the statistics may have emptied the run.
         let window = run.exact_window(probe.offset, probe.limit);
-        let Some((least, greatest)) = ends.bounds(window.clone()).await? else {
+        let Some((least, greatest)) = run.end_codes(column, window.clone()).await? else {
             return Ok(None);
         };
         let rows = window.end - window.start;
@@ -168,7 +163,7 @@ impl VortexRdfStore {
         if !searches_pay(rows, distinct) {
             return Ok(None);
         }
-        ends.counts(window, least).await
+        run.searched_counts(column, window, least).await
     }
 }
 
@@ -197,49 +192,31 @@ fn rows_per_searched_code() -> u64 {
 /// rows).
 const ROWS_PER_SEARCHED_CODE: u64 = 750;
 
-impl LocatedRun {
-    /// What reads the codes of `column`, which the pattern leaves free, at
-    /// the run's ends, where they ascend along its positions: a sorted
-    /// table's in the key after the run's bound prefix ([`sorted_slot`]); a
-    /// reference run's, whose positions list ascending quad-table rows, in
-    /// the subject over a base sorted by subject (`subject_sorted`). `None`
-    /// for any other column of either, and for a listed run, whose positions
-    /// are in its list of rows.
-    fn ends_in(&self, column: QuadColumn, subject_sorted: bool) -> Option<RunEnds> {
-        let (ascends, rid) = match &self.table {
-            RunTable::Sorted { table, .. } => {
-                let sorted = sorted_slot(*table, &self.codes);
-                (sorted == Some(column.index()), None)
-            }
-            RunTable::Reference { rid, .. } => {
-                (subject_sorted && column == QuadColumn::S, Some(rid))
-            }
-            RunTable::Listed { .. } => (false, None),
-        };
-        let codes = &self.table.columns()[column.index()];
-        ascends.then(|| RunEnds {
-            rid: rid.cloned(),
-            codes: codes.clone(),
-        })
+impl LocatedRun<'_> {
+    /// Whether the codes of `column`, which the pattern leaves free, ascend
+    /// along the run's positions: a sorted table's in the key after the
+    /// run's bound prefix ([`sorted_slot`]); a reference run's, whose
+    /// positions list ascending quad-table rows, in the subject over a base
+    /// sorted by subject (`subject_sorted`). Not for any other column of
+    /// either, nor for a listed run, whose positions are in its list of rows.
+    fn ascends_in(&self, column: QuadColumn, subject_sorted: bool) -> bool {
+        match self.table {
+            RunTable::Sorted { table } => sorted_slot(table, &self.codes) == Some(column.index()),
+            RunTable::Reference { .. } => subject_sorted && column == QuadColumn::S,
+            RunTable::Listed { .. } => false,
+        }
     }
-}
 
-/// A column that ascends along a run's positions, read at a window's two
-/// ends ([`LocatedRun::ends_in`]).
-struct RunEnds {
-    /// A reference run's row ids, at its positions; `None` for a sorted
-    /// table's run, whose positions are the rows.
-    rid: Option<Column>,
-    /// The column's codes, at the rows.
-    codes: Column,
-}
-
-impl RunEnds {
-    /// The codes at the first and the last position of `window`, positions of
-    /// the run's table that all match: the column's bounds there. `None` for
-    /// an empty window, which reads nothing; a window of one row reads it
-    /// once.
-    async fn bounds(&self, window: Range<u64>) -> Result<Option<(TermCode, TermCode)>> {
+    /// The codes of `column`, which ascends along the run
+    /// ([`ascends_in`](Self::ascends_in)), at the first and the last position
+    /// of `window`, positions of the run's table that all match: the column's
+    /// bounds there. `None` for an empty window, which reads nothing; a
+    /// window of one row reads it once.
+    async fn end_codes(
+        &self,
+        column: QuadColumn,
+        window: Range<u64>,
+    ) -> Result<Option<(TermCode, TermCode)>> {
         if window.is_empty() {
             return Ok(None);
         }
@@ -247,31 +224,38 @@ impl RunEnds {
         observe!(RunEndsRead { first, last });
         let both = [first, last];
         let ends = if first == last { &both[..1] } else { &both[..] };
-        let codes = match &self.rid {
-            Some(rid) => self.codes.take(&rid.take(ends).await?).await?,
-            None => self.codes.take(ends).await?,
+        let column = &self.row_columns()[column.index()];
+        let codes = match self.table {
+            RunTable::Reference { index, .. } => {
+                let rows = self.tables.rid(index).take(ends).await?;
+                column.take(&rows).await?
+            }
+            RunTable::Sorted { .. } | RunTable::Listed { .. } => column.take(ends).await?,
         };
         Ok(codes.first().copied().zip(codes.last().copied()))
     }
 
-    /// The distinct codes at `window`, positions of a sorted table's run that
-    /// all match, whose first code is `first`, beside the rows of each: from
-    /// each code's first position, the end of its rows by a search of the
-    /// rest of the window, where the next code is read. `None` where a search
-    /// declines, or finds no row of the code it was given. On file it yields
-    /// to the runtime between codes, each counted as the rows of a pass it
-    /// costs as much as ([`rows_per_searched_code`]).
-    async fn counts(
+    /// The distinct codes of `column`, which ascends along the run
+    /// ([`ascends_in`](Self::ascends_in)), a sorted table's, at `window`,
+    /// positions of it that all match, whose first code is `first`, beside
+    /// the rows of each: from each code's first position, the end of its rows
+    /// by a search of the rest of the window, where the next code is read.
+    /// `None` where a search declines, or finds no row of the code it was
+    /// given. On file it yields to the runtime between codes, each counted as
+    /// the rows of a pass it costs as much as ([`rows_per_searched_code`]).
+    async fn searched_counts(
         &self,
+        column: QuadColumn,
         window: Range<u64>,
         first: TermCode,
     ) -> Result<Option<(Buffer<TermCode>, Buffer<u64>)>> {
+        let column = &self.row_columns()[column.index()];
         let (mut codes, mut counts) = (Vec::new(), Vec::new());
         let (mut start, mut code) = (window.start, first);
         #[cfg(feature = "file-io")]
-        let mut yields = self.codes.yields();
+        let mut yields = column.yields();
         loop {
-            let end = match self.codes.end_in(start..window.end, code).await? {
+            let end = match column.end_in(start..window.end, code).await? {
                 Some(end) if end > start => end,
                 _ => return Ok(None),
             };
@@ -285,7 +269,7 @@ impl RunEnds {
                 yields.count(rows_per_searched_code());
                 yields.pace().await;
             }
-            let Some(&next) = self.codes.take(&[end]).await?.first() else {
+            let Some(&next) = column.take(&[end]).await?.first() else {
                 return Ok(None);
             };
             (start, code) = (end, next);

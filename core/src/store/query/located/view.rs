@@ -12,7 +12,7 @@
 use vortex_buffer::Buffer;
 
 use super::locate_enabled;
-use super::plan::{Tables, sorted_table};
+use super::plan::Tables;
 use super::run::{LocatedRun, RowsRef, RunTable};
 use crate::error::Result;
 use crate::observe::observe;
@@ -30,21 +30,17 @@ impl VortexRdfStore {
     /// [`exact_run`](crate::store::view::selection::ViewSelection::exact_run)),
     /// over a quad table whose four columns have chunk probes. `None` for any
     /// other view.
-    fn view_run(&self) -> Option<LocatedRun> {
+    fn view_run(&self) -> Option<LocatedRun<'_>> {
         if !locate_enabled() || !self.is_code_view() {
             return None;
         }
         let positions = self.quads.selection.exact_run(self.quads.base_len())?;
         // The quad table, read at the run's positions whether or not it is
         // sorted: the run searches nothing.
-        let columns = Tables::of(self)?
-            .sorted(sorted_table(StoreTable::Quads)?)?
-            .clone();
         let table = RunTable::Sorted {
-            columns,
             table: StoreTable::Quads,
         };
-        Some(LocatedRun::new([None; 4], positions, table, Vec::new()))
+        Tables::of(self)?.run([None; 4], positions, table, Vec::new())
     }
 
     /// [`code_chunks`](Self::code_chunks) of a view of one run

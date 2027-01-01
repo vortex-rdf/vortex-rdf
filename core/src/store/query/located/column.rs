@@ -40,9 +40,9 @@ const SEARCHES_PER_LEAF: usize = 16;
 
 /// A code column of a table a located run reads, searched where the table
 /// sorts it. It holds no store, so a run's stream reads it after the store
-/// handle that found the run is gone. It is one pointer: a run and its
-/// checks hold several columns and move with every future that reads them,
-/// so a wider handle would cost every read its copies.
+/// handle that found the run is gone. It is one pointer: a listing and the
+/// rows it lists hold several columns and move with every future that reads
+/// them, so a wider handle would cost each of those its copies.
 #[derive(Clone)]
 pub(super) struct Column(Arc<Probes>);
 
@@ -58,6 +58,14 @@ enum Probes {
     },
     /// An in-memory column's probe, resolved once per base and shared.
     Memory(Arc<OwnedSortedProbe>),
+}
+
+#[cfg(test)]
+impl Column {
+    /// How many handles hold the column.
+    pub(super) fn handles(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
 }
 
 impl Column {
