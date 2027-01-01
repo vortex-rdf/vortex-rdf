@@ -771,11 +771,10 @@ class SelectionSums:
 class ProbeAnswers:
     """The answers of `VortexRdfStore.match_codes_many`, one per probe in
     input order: its four code columns ``(s, p, o, g)``, or None where the
-    code path does not apply. Each `__next__` waits, with the GIL released,
-    for the next answer; the probes run from the call on, at most 2 ×
-    `lookahead` of them running or answered but not yet pulled. The first
-    failing probe raises at its position and ends the iteration; dropping
-    the iterator aborts the probes still in flight."""
+    code path does not apply. Each `__next__`, with the GIL released, reads
+    the next answer, or waits for the thread that does. The first failing
+    probe raises at its position and ends the iteration; dropping the
+    iterator aborts the probes still in flight."""
 
     def __iter__(self) -> "ProbeAnswers": ...
     def __next__(self) -> Optional[Tuple[U64Column, U64Column, U64Column, U64Column]]: ...
@@ -1031,15 +1030,16 @@ class VortexRdfStore:
         ``p``, ``o``, ``g``, ``keep``, ``limit``, ``offset``. Every probe is
         parsed before any is evaluated, so a malformed one raises (a
         ``ValueError``, or a ``TypeError`` for a position of another type)
-        before any runs. The probes run concurrently
-        from the call on, whether or not the iterator is pulled: at most 2 ×
-        `lookahead` of them running or answered but not yet pulled.
-        `lookahead` is by default twice the machine's parallelism and at
-        least 64; ``0`` raises ``ValueError``; an explicit value is used as
-        given. The first failing probe in input order raises at its position
-        and the probes after it are aborted, as are the probes in flight
-        when the iterator is dropped. On a store whose rows have no codes
-        every answer is None and no probe runs."""
+        before any runs, and none runs before the iterator is first pulled.
+        A pull makes short reads itself and leaves longer ones to other
+        threads, which read side by side and go on between two pulls: at
+        most `lookahead` probes are started and not pulled. `lookahead` is
+        by default twice the machine's parallelism and at least 64; with
+        ``1`` the pulls make every read; ``0`` raises ``ValueError``; an
+        explicit value is used as given. The first failing probe in input
+        order raises at its position and the probes after it are aborted, as
+        are the probes in flight when the iterator is dropped. On a store
+        whose rows have no codes every answer is None and no probe runs."""
         ...
     def count_quads_many(
         self,
@@ -1048,8 +1048,9 @@ class VortexRdfStore:
         lookahead: Optional[int] = None,
     ) -> List[int]:
         """`count_quads` for a batch of probes (see `match_codes_many`), in
-        input order, in one GIL-released call. The probes run concurrently,
-        at most `lookahead` of them at a time (by default as for
+        input order, in one GIL-released call. It makes short counts itself
+        and leaves longer ones to other threads, side by side: at most
+        `lookahead` probes are started and not answered (by default as for
         `match_codes_many`; ``0`` raises ``ValueError``). The call raises the
         error of the first failing probe in input order and aborts the probes
         after it."""

@@ -1,6 +1,6 @@
 """Batch probes: answered in input order through a bounded window of
 probes in flight, and a failing probe raises its error (core's
-`tests/blocking_batch.rs` pins that it stops the rest)."""
+`blocking/batch/tests.rs` pins that it stops the rest)."""
 
 import sys
 

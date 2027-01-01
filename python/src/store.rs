@@ -356,11 +356,12 @@ impl VortexRdfStore {
     /// answering in input order. A probe is an `(s, p, o, g)` tuple of
     /// optional positions (as for [`Self::get_quads`]) or a dict with keys
     /// `s`, `p`, `o`, `g`, `keep`, `limit`, `offset`. Every probe is parsed
-    /// before any is evaluated, so a malformed one raises first. The probes
-    /// run concurrently on the bindings' runtime, each a task of its own, at
-    /// most `lookahead` of them at a time (by default
-    /// [`default_lookahead`]). The call raises the error of the first
-    /// failing probe in input order and aborts the probes after it.
+    /// before any is evaluated, so a malformed one raises first. The calling
+    /// thread makes the short counts, and tasks on the bindings' runtime the
+    /// longer ones, side by side: at most `lookahead` probes (by default
+    /// [`default_lookahead`]) are started and not answered. The call raises
+    /// the error of the first failing probe in input order and aborts the
+    /// probes after it.
     #[pyo3(signature = (probes, *, lookahead=None))]
     fn count_quads_many(
         &self,
@@ -370,12 +371,8 @@ impl VortexRdfStore {
     ) -> PyResult<Vec<usize>> {
         let lookahead = batch_lookahead(lookahead)?;
         let probes = parse_probes(probes)?;
-        py.detach(|| {
-            Batch::collect(&self.store, probes, lookahead, |store, probe| async move {
-                store.count_probe(&probe).await
-            })
-        })
-        .map_err(py_err)
+        py.detach(|| Batch::counts(&self.store, probes, lookahead).collect::<Result<_, _>>())
+            .map_err(py_err)
     }
 
     /// The least and the greatest code of `column` (`"s"`, `"p"`, `"o"` or
@@ -652,15 +649,15 @@ impl VortexRdfStore {
 
     /// [`Self::match_codes`] for a batch of probes, answered in input order
     /// by an iterator ([`ProbeAnswers`]; see [`Self::count_quads_many`] for
-    /// the probe forms). Every probe is parsed before any is evaluated. The
-    /// probes run concurrently on the bindings' runtime from the call on,
-    /// whether or not the iterator is pulled: at most 2 × `lookahead` of
-    /// them running or answered but not yet pulled (`lookahead` is by
-    /// default twice the machine's parallelism, at least 64). The first
-    /// failing probe in input order raises at its position, and the probes
-    /// after it are aborted, as are the probes in flight when the iterator
-    /// is dropped. On a store whose rows have no codes every answer is
-    /// `None` and no probe runs.
+    /// the probe forms). Every probe is parsed before any is evaluated, and
+    /// none runs before the first pull. The pulling thread makes the short
+    /// reads, and tasks on the bindings' runtime the longer ones, which go
+    /// on between two pulls: at most `lookahead` probes (by default twice
+    /// the machine's parallelism, at least 64) are started and not pulled.
+    /// The first failing probe in input order raises at its position, and
+    /// the probes after it are aborted, as are the probes in flight when the
+    /// iterator is dropped. On a store whose rows have no codes every answer
+    /// is `None` and no probe runs.
     #[pyo3(signature = (probes, *, lookahead=None))]
     fn match_codes_many(
         &self,
@@ -671,12 +668,7 @@ impl VortexRdfStore {
         let probes = parse_probes(probes)?;
         let len = probes.len();
         let answers: Answers = if self.store.is_code_view() {
-            Box::new(Batch::spawn(
-                &self.store,
-                probes,
-                lookahead,
-                |store, probe| async move { store.probe_codes(&probe).await.map(Some) },
-            ))
+            Box::new(Batch::codes(&self.store, probes, lookahead).map(|codes| codes.map(Some)))
         } else {
             Box::new(std::iter::repeat_with(|| Ok(None)).take(len))
         };

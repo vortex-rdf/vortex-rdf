@@ -311,10 +311,10 @@ pub(crate) type Answers =
 
 /// The answers of [`VortexRdfStore::match_codes_many`], one per probe in
 /// input order: its `(s, p, o, g)` code columns, or `None` where the code
-/// path does not apply. A bounded batch runs the probes from the call on;
-/// each `__next__` waits, GIL-released, for its next answer. The first
-/// failing probe raises at its position and ends the iteration, and dropping
-/// the iterator aborts the probes still in flight.
+/// path does not apply. Each `__next__`, GIL-released, reads the next answer
+/// or waits for the task that does. The first failing probe raises at its
+/// position and ends the iteration, and dropping the iterator aborts the
+/// probes still in flight.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct ProbeAnswers {
     answers: Mutex<Answers>,

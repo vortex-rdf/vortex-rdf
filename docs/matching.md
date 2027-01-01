@@ -1494,9 +1494,18 @@ parallelism, with a minimum of 64.
 | API | Execution |
 |---|---|
 | Rust `count_many` | Polls a bounded group on the calling task. File reads can overlap; in-memory counts run one at a time. The first failure in input order ends the batch. |
-| Python `count_quads_many`, Java `countMany` | Spawn one task per active probe and collect answers in order. Each answer frees a slot. |
-| Python `match_codes_many` | Yields one answer per pull. The driver can also buffer `lookahead` answers, so at most `2 * lookahead` probes are running or waiting for the consumer. |
+| Python `count_quads_many`, Java `countMany` | The calling thread finds each probe's rows and makes the short reads itself. A longer one is a task of its own, so several run side by side. |
+| Python `match_codes_many` | The same, with one answer per pull. No probe starts before the first pull. Tasks go on between pulls. |
 | JavaScript `matchCodesMany`, `countQuadsMany` | Run sequentially in WebAssembly. The iterator checks its optional `AbortSignal` before each pull. The count call returns an array. |
+
+A read is short when handing it to a task would take about as long
+([`AT_ONCE`](../core/src/blocking/batch.rs#L20)): up to 1,024 rows that lie
+side by side, or 64 scattered over the quad table. Once its own reads have
+taken the calling thread much longer than handing them over would
+([`PATIENCE`](../core/src/blocking/batch.rs#L33)), as when the store's file
+is not in memory, tasks find and read the rest of the batch. A batch of one
+probe, or with a `lookahead` of 1, has nothing to run side by side and uses
+no task.
 
 ### 15.4 Predicates and the dictionary handle
 

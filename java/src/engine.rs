@@ -84,14 +84,14 @@ impl Store {
         Ok(block_on(pin!(self.store.count_probe(probe)))? as u64)
     }
 
-    /// Each probe's [`count`](Self::count), in their order: each probe counted as a task of its own, so the probes
-    /// spread over the runtime's workers and a file-backed store overlaps their reads, at most `lookahead` (at least
-    /// one) of them running at a time ([`Batch::collect`]). The first probe in their order that fails answers its
-    /// error, and the probes after it are dropped.
+    /// Each probe's [`count`](Self::count), in their order: the calling thread makes the short ones, and tasks on the
+    /// runtime's workers the longer, side by side, so a file-backed store overlaps their reads. At most `lookahead`
+    /// probes (at least one) are started and not answered ([`Batch::counts`]). The first probe in their order that
+    /// fails answers its error, and the probes after it are dropped.
     pub fn count_many(&self, probes: Vec<Probe>, lookahead: usize) -> Result<Vec<u64>> {
-        Batch::collect(&self.store, probes, lookahead, |store, probe| async move {
-            Ok(store.count_probe(&probe).await? as u64)
-        })
+        Batch::counts(&self.store, probes, lookahead)
+            .map(|count| Ok(count? as u64))
+            .collect()
     }
 
     /// A probe's view statistics, core's [`VortexRdfStore::probe_statistics`]: those of the view Rust's

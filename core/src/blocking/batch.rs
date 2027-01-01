@@ -1,156 +1,218 @@
-//! A batch of probes run on the bindings' runtime, each probe a task of its
-//! own, through an ordered window of at most `lookahead` of them: answered
-//! whole ([`Batch::collect`]), or one answer per pull ([`Batch::spawn`]), a
-//! driver task keeping the window full between pulls. Either way the answers
-//! come back in input order. A binding's batch calls default `lookahead` to
-//! [`default_lookahead`](crate::default_lookahead).
+//! A batch of probes, answered in input order ([`Batch`]).
 
+use std::collections::VecDeque;
 use std::future::Future;
-use std::pin::{Pin, pin};
-use std::task::{Context, Poll};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::pin::pin;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use crate::Result;
-use futures::stream::{self, Stream, StreamExt, TryStreamExt};
-use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinHandle};
+use vortex_buffer::Buffer;
 
 use super::{block_on, runtime};
+use crate::observe::observe;
+use crate::{FoundProbe, Probe, Result, TermCode, VortexRdfStore};
 
-/// A spawned task's handle, which aborts the task when dropped before the
-/// task has finished. An abort only asks: a task that is running stops at its
-/// next await, which can be after the drop has returned.
-struct AbortOnDrop<T>(JoinHandle<T>);
+/// The most that a read which the calling thread makes itself costs
+/// ([`FoundProbe::read_cost`]): it takes about as long as a [`HAND_OVER`].
+const AT_ONCE: u64 = 1_024;
 
-impl<T> Drop for AbortOnDrop<T> {
+/// What it takes at most to hand a probe to a task and take back its answer.
+/// An unoptimised build, which takes up to a hundred times as long to find and
+/// read a probe, allows for that.
+const HAND_OVER: Duration = match cfg!(debug_assertions) {
+    true => Duration::from_millis(1),
+    false => Duration::from_micros(10),
+};
+
+/// How much longer the calling thread may take over the probes of a batch than
+/// to hand them over. A slow one proves little, for a read whose pages are in
+/// memory but in no cache of the processor takes longer as well.
+const PATIENCE: Duration = HAND_OVER.saturating_mul(20);
+
+/// The answers of a batch of probes, in input order, each waited for by the
+/// thread that pulls it. That thread finds the probes ([`FoundProbe`]) and
+/// makes the short reads itself, as a single call would. A longer one is made
+/// by a task on the bindings' runtime, so that several run side by side, and
+/// go on between two pulls. Where it has none to run beside it, in a batch of
+/// one probe or with a `lookahead` of one, the thread makes that read too.
+///
+/// A probe starts once the answers before it are handed out, or while the
+/// thread waits for one that a task reads, when up to `lookahead` probes (at
+/// least one) are started and not handed out. So nothing starts before the
+/// first pull. The first probe in input order that fails ends the batch, with
+/// its error or with its panic, which is raised in the thread that pulls. The
+/// tasks of a batch that has ended, or is dropped, are aborted.
+pub struct Batch<T> {
+    /// The answers still to come; `None` once the batch has ended or failed.
+    window: Option<Window<T>>,
+}
+
+/// The probes of a batch whose answers are still to come.
+struct Window<T> {
+    /// Those that have not started, each of which starts as it is taken.
+    rest: Box<dyn Iterator<Item = Started<T>> + Send>,
+    /// Those that have, in input order.
+    started: VecDeque<Started<T>>,
+    /// The most of them.
+    lookahead: usize,
+}
+
+/// A probe that has started.
+enum Started<T> {
+    /// Answered by the thread that pulls. A panic there waits for the answers
+    /// before it, as an error does.
+    Answered(thread::Result<Result<T>>),
+    /// Left to a task.
+    Reading(Reading<T>),
+}
+
+/// A task that reads a probe, aborted when dropped before it has finished. An
+/// abort only asks: a task that is running stops at its next await, which can
+/// be after the drop has returned.
+struct Reading<T>(JoinHandle<Result<T>>);
+
+impl<T> Drop for Reading<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
 
-impl<T> Future for AbortOnDrop<T> {
-    type Output = std::result::Result<T, JoinError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0).poll(cx)
+impl Batch<usize> {
+    /// The count of each of `probes` on `store`, as
+    /// [`count_probe`](VortexRdfStore::count_probe) gives it.
+    pub fn counts(store: &Arc<VortexRdfStore>, probes: Vec<Probe>, lookahead: usize) -> Self {
+        Self::of(
+            store,
+            probes,
+            lookahead,
+            |found| (found.count_cost() <= AT_ONCE).then(|| block_on(pin!(found.count()))),
+            |store, probe| async move { store.count_probe(&probe).await },
+        )
     }
 }
 
-/// A spawned probe's outcome as it joins: its answer, or how its task
-/// failed.
-type Joined<T> = std::result::Result<Result<T>, JoinError>;
-
-/// A joined task's output: its own, or its panic, re-raised here. A task
-/// fails to join for no other reason, since only what would have joined it
-/// aborts it.
-fn joined<T>(joined: Joined<T>) -> Result<T> {
-    joined.unwrap_or_else(|failed| std::panic::resume_unwind(failed.into_panic()))
-}
-
-/// The window a batch reads: `task` of each probe, with `shared` cloned into
-/// it, spawned on the bindings' runtime as a task of its own once the window
-/// reaches it, at most `lookahead` (at least one) of them spawned and not
-/// yet taken, and their outcomes taken in input order. So the probes spread
-/// over the runtime's workers (an in-memory match is CPU work; a file-backed
-/// one overlaps its reads). Dropping the window aborts the probes in it and
-/// spawns none of the rest.
-fn window<S, P, F, Fut, T>(
-    shared: &S,
-    probes: Vec<P>,
-    lookahead: usize,
-    task: F,
-) -> impl Stream<Item = Joined<T>> + Send + 'static
-where
-    S: Clone + Send + 'static,
-    P: Send + 'static,
-    F: Fn(S, P) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<T>> + Send + 'static,
-    T: Send + 'static,
-{
-    let shared = shared.clone();
-    stream::iter(probes)
-        .map(move |probe| AbortOnDrop(runtime().spawn(task(shared.clone(), probe))))
-        .buffered(lookahead.max(1))
-}
-
-/// The answers of a batch of probes, pulled in input order. A driver task,
-/// spawned with the batch, takes the outcomes off the batch's window and
-/// forwards each, in input order, into a channel of `lookahead` answers:
-/// the window refills as soon as a probe answers, whether or not anyone is
-/// pulling, until the channel is full. So at most 2 × `lookahead` probes are
-/// running or answered but not yet pulled: the channel's, the one in the
-/// driver's hand, and the window's, which lacks that one while the driver
-/// waits to hand it over. The driver forwards a failure and stops,
-/// dropping the window. Dropping the batch aborts the driver, which drops
-/// the window and so aborts the probes in it.
-pub struct Batch<T> {
-    /// The outcomes the driver forwards, in input order.
-    outcomes: mpsc::Receiver<Joined<T>>,
-    /// Aborts the driver when the batch is dropped.
-    _driver: AbortOnDrop<()>,
+impl Batch<[Buffer<TermCode>; 4]> {
+    /// The code columns of each of `probes` on `store`, as
+    /// [`probe_codes`](VortexRdfStore::probe_codes) gives them.
+    pub fn codes(store: &Arc<VortexRdfStore>, probes: Vec<Probe>, lookahead: usize) -> Self {
+        Self::of(
+            store,
+            probes,
+            lookahead,
+            |found| (found.read_cost() <= AT_ONCE).then(|| block_on(pin!(found.codes()))),
+            |store, probe| async move { store.probe_codes(&probe).await },
+        )
+    }
 }
 
 impl<T: Send + 'static> Batch<T> {
-    /// A batch running `task` for each probe, with `shared` cloned into every
-    /// task and at most `lookahead` probes (at least one) in flight. The
-    /// driver starts at once, spawning the first window.
-    pub fn spawn<S, P, F, Fut>(shared: &S, probes: Vec<P>, lookahead: usize, task: F) -> Self
+    /// The answers of `probes` on `store`: of a probe found, `at_once` if its
+    /// read is short, and else `read`, in a task.
+    fn of<F>(
+        store: &Arc<VortexRdfStore>,
+        probes: Vec<Probe>,
+        lookahead: usize,
+        at_once: fn(&mut FoundProbe<'_>) -> Option<Result<T>>,
+        read: impl Fn(Arc<VortexRdfStore>, Probe) -> F + Send + 'static,
+    ) -> Self
     where
-        S: Clone + Send + 'static,
-        P: Send + 'static,
-        F: Fn(S, P) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T>> + Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
     {
-        // A batch never holds more answers than probes, and an empty one
-        // still needs a channel.
-        let (sender, outcomes) = mpsc::channel(lookahead.min(probes.len()).max(1));
-        let window = window(shared, probes, lookahead, task);
-        let driver = runtime().spawn(async move {
-            let mut window = pin!(window);
-            while let Some(joined) = window.next().await {
-                let failed = !matches!(joined, Ok(Ok(_)));
-                if sender.send(joined).await.is_err() || failed {
-                    break;
-                }
-            }
-        });
-        Batch {
-            outcomes,
-            _driver: AbortOnDrop(driver),
-        }
+        let (here, tasks) = (Arc::clone(store), Arc::clone(store));
+        Self::new(
+            probes,
+            lookahead,
+            move |probe| match block_on(pin!(here.find_probe(probe))) {
+                Ok(mut found) => at_once(&mut found),
+                Err(error) => Some(Err(error)),
+            },
+            move |probe| read(Arc::clone(&tasks), probe),
+        )
     }
 
-    /// Every answer of `task` over `probes`, in input order, or the error of
-    /// the first probe in input order that fails: the probes run as
-    /// [`spawn`](Self::spawn) runs them, at most `lookahead` (at least one)
-    /// at a time, while the calling thread waits for the whole batch, with no
-    /// driver: the window refills as the calling thread takes each answer. A
-    /// failure drops the window, aborting the probes in it, and spawns none
-    /// of the rest; a probe that panics re-raises its panic on the calling
-    /// thread, as it would from a single call.
-    pub fn collect<S, P, F, Fut>(
-        shared: &S,
+    /// The answers of `probes`: of each, what `here` answers on the calling
+    /// thread, or else what `read` reads in a task. Once `here` has tried the
+    /// thread's [`PATIENCE`], tasks read the rest: those may have to wait for
+    /// the store's file too, and tasks wait side by side.
+    fn new<P, F>(
         probes: Vec<P>,
         lookahead: usize,
-        task: F,
-    ) -> Result<Vec<T>>
+        here: impl Fn(&P) -> Option<Result<T>> + Send + 'static,
+        read: impl Fn(P) -> F + Send + 'static,
+    ) -> Self
     where
-        S: Clone + Send + 'static,
         P: Send + 'static,
-        F: Fn(S, P) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T>> + Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
     {
-        let window = window(shared, probes, lookahead, task);
-        block_on(pin!(window.map(joined).try_collect()))
+        // No two probes can run at once: a task would only be waited for.
+        let alone = probes.len().min(lookahead) <= 1;
+        let mut behind = Duration::ZERO;
+        let start = move |probe| {
+            if alone {
+                return Started::Answered(Ok(block_on(pin!(read(probe)))));
+            }
+            if behind <= PATIENCE {
+                let since = Instant::now();
+                let answer = catch_unwind(AssertUnwindSafe(|| here(&probe)));
+                // A quick probe makes up for some of a slow one.
+                behind = (behind + since.elapsed()).saturating_sub(HAND_OVER);
+                if let Some(answer) = answer.transpose() {
+                    return Started::Answered(answer);
+                }
+            }
+            observe!(ProbeSpawned);
+            Started::Reading(Reading(runtime().spawn(read(probe))))
+        };
+        let window = Window {
+            rest: Box::new(probes.into_iter().map(start)),
+            started: VecDeque::new(),
+            lookahead: lookahead.max(1),
+        };
+        Batch {
+            window: Some(window),
+        }
     }
 }
 
-/// The answers in input order, each waited for on the calling thread. An
-/// error is the last, since the driver stops at it, and so is a probe's
-/// panic, re-raised there.
+impl<T> Window<T> {
+    fn next(&mut self) -> Option<Result<T>> {
+        while self.started.len() < self.lookahead
+            && !matches!(self.started.front(), Some(Started::Answered(_)))
+        {
+            let Some(started) = self.rest.next() else {
+                break;
+            };
+            self.started.push_back(started);
+        }
+        let answer = match self.started.pop_front()? {
+            Started::Answered(answer) => answer,
+            // Nothing aborts a task that is waited for, so one that gives no
+            // answer has panicked.
+            Started::Reading(mut reading) => {
+                block_on(pin!(&mut reading.0)).map_err(JoinError::into_panic)
+            }
+        };
+        Some(answer.unwrap_or_else(|panicked| resume_unwind(panicked)))
+    }
+}
+
 impl<T> Iterator for Batch<T> {
     type Item = Result<T>;
 
     fn next(&mut self) -> Option<Result<T>> {
-        block_on(pin!(self.outcomes.recv())).map(joined)
+        // Put back only to be pulled again: its end, an error or a panic
+        // drops the window.
+        let mut window = self.window.take()?;
+        let answer = window.next()?;
+        if answer.is_ok() {
+            self.window = Some(window);
+        }
+        Some(answer)
     }
 }
+
+#[cfg(test)]
+mod tests;

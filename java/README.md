@@ -212,7 +212,7 @@ boolean found = store.count(names.limit(1)) > 0;       // true: there is at leas
 | `keepRange(position, start, end)` | accept only the codes from `start` up to, but not including, `end` |
 | `keepRanges(position, ranges)` | accept only the codes in one of several [`TermDictionary.CodeRange`s](#filters-over-code-ranges), given in any order. An empty list accepts nothing. |
 
-`countMany` counts several probes in parallel and returns the results in the same order:
+`countMany` counts several probes in one call, long ones in parallel, and returns the results in the same order:
 
 ```java
 Probe alice = Probe.of("<http://ex.org/alice>", null, null, null);

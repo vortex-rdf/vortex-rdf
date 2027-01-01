@@ -1,11 +1,10 @@
 //! How the native bindings, Python's and Java's, wait for a store's async
 //! reads: for one read ([`block_on`]), for a stream's next item
-//! ([`pull_next`]), or for a batch of probes run through a bounded, ordered
-//! window on the bindings' runtime ([`Batch`]), answered whole or one probe
-//! per pull. A call waits until what it reads is done: nothing stops it from
-//! another thread, and a caller that wants to stop checks between calls.
-//! Free of any binding's types. Behind the `blocking` feature, which the
-//! wasm build never enables.
+//! ([`pull_next`]), or for the next answer of a batch of probes ([`Batch`]).
+//! A call waits until what it reads is done: nothing stops it from another
+//! thread, and a caller that wants to stop checks between calls. Free of any
+//! binding's types. Behind the `blocking` feature, which the wasm build never
+//! enables.
 
 mod batch;
 

@@ -12,12 +12,13 @@ use crate::store::VortexRdfStore;
 use crate::store::query::batch::Coded;
 use crate::store::schema::TermCode;
 
-/// The most rows of a brief read ([`FoundProbe`]) where they lie side by side.
-const BRIEF_ROWS: u64 = 4_096;
+/// The most that a brief read ([`FoundProbe`]) costs, in rows that lie side by
+/// side.
+const BRIEF: u64 = 4_096;
 
-/// The most rows of a brief read where they lie scattered over the quad
-/// table: reading one then takes about ten times as long.
-const BRIEF_SCATTERED_ROWS: u64 = 256;
+/// What a row that lies scattered over the quad table costs, in rows that lie
+/// side by side.
+const SCATTERED_ROW: u64 = 16;
 
 /// A probe whose rows are found and not read yet
 /// ([`find_probe`](VortexRdfStore::find_probe)): it says whether a read of
@@ -93,21 +94,29 @@ impl FoundProbe<'_> {
 
     /// Whether [`count`](Self::count) is brief.
     pub fn counts_briefly(&self) -> bool {
-        self.is_brief(self.rows_to_count())
+        self.count_cost() <= BRIEF
     }
 
     /// Whether [`codes`](Self::codes) is brief.
     pub fn reads_briefly(&self) -> bool {
-        self.is_brief(self.rows_to_read())
+        self.read_cost() <= BRIEF
     }
 
-    /// Whether a read of `rows` of its rows at most is brief.
-    fn is_brief(&self, rows: Option<u64>) -> bool {
-        let most = match self.scattered() {
-            true => BRIEF_SCATTERED_ROWS,
-            false => BRIEF_ROWS,
-        };
-        rows.is_some_and(|rows| rows <= most)
+    /// What [`count`](Self::count) costs at most, in rows that lie side by
+    /// side: `u64::MAX` where that is not known.
+    pub(crate) fn count_cost(&self) -> u64 {
+        self.cost(self.rows_to_count())
+    }
+
+    /// What [`codes`](Self::codes) costs at most, likewise.
+    pub(crate) fn read_cost(&self) -> u64 {
+        self.cost(self.rows_to_read())
+    }
+
+    /// What it costs to read `rows` of its rows.
+    fn cost(&self, rows: Option<u64>) -> u64 {
+        let row = if self.scattered() { SCATTERED_ROW } else { 1 };
+        rows.map_or(u64::MAX, |rows| rows.saturating_mul(row))
     }
 
     /// How many rows [`count`](Self::count) reads at most: none of a run

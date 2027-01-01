@@ -52,6 +52,8 @@ mod pending_keeps;
 mod planned_keeps;
 mod predicate_counts;
 mod predicates;
+#[cfg(feature = "blocking")]
+mod probe_batches;
 mod roundtrip;
 mod row_limit;
 mod same_path;

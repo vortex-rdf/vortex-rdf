@@ -398,11 +398,11 @@ public final class VortexRdfStore implements AutoCloseable {
 	}
 
 	/**
-	 * {@return each probe's {@link #count(Probe)}, in their order} Every probe is checked before any is counted. Each
-	 * is then counted as a task of its own, so the probes spread over the library's threads and a file store overlaps
-	 * their reads, with at most a lookahead of them running at a time: twice the machine's processors, and at least 64
-	 * ({@link #countMany(List, int)} sets it). The first probe in their order whose count fails throws, and the probes
-	 * after it are dropped.
+	 * {@return each probe's {@link #count(Probe)}, in their order} Every probe is checked before any is counted. The
+	 * calling thread then makes the short counts, and the library's threads the longer ones, side by side, so a file
+	 * store overlaps their reads. At most a lookahead of probes runs at a time: twice the machine's processors, and at
+	 * least 64 ({@link #countMany(List, int)} sets it). The first probe in their order whose count fails throws, and
+	 * the probes after it are dropped.
 	 *
 	 * @param probes the probes; none null
 	 */
@@ -413,7 +413,7 @@ public final class VortexRdfStore implements AutoCloseable {
 	/**
 	 * {@return {@link #countMany(List)} with at most {@code lookahead} probes running at a time} A probe's count waiting
 	 * for an earlier one to be taken holds its place in that window, so at most that many probes are running or counted
-	 * and not yet taken at once.
+	 * and not yet taken at once. With a lookahead of 1 the calling thread makes every count.
 	 *
 	 * @param probes the probes; none null
 	 * @param lookahead the most probes running at a time, at least 1

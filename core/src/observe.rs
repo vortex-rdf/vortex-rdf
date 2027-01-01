@@ -357,6 +357,9 @@ pub(crate) enum Event {
     /// A probe's count, window or chunks answered from the located run of
     /// its pattern (`probe_run`), not through the general match.
     ProbeLocated,
+    /// A probe of a batch left to a task to read (`blocking::batch`).
+    #[cfg(feature = "blocking")]
+    ProbeSpawned,
     /// A view's code read answered from its rows read as a located run of
     /// the quad table (`located/view.rs`), not through the base read: rows
     /// that are one run of base rows, neither served nor filtered.
