@@ -43,14 +43,6 @@ pub enum VortexRdfError {
     /// a document holds never raises it.
     #[error("Invalid input: {0}")]
     InvalidInput(String),
-
-    /// A read or a build its cancel token stopped before it completed (the
-    /// `blocking` feature's `Token`, which the Python and Java bindings race
-    /// their reads with, and Java its builds): the work it had in flight is
-    /// dropped. Also a read whose task the runtime aborted before it
-    /// completed.
-    #[error("cancelled")]
-    Cancelled,
 }
 
 impl VortexRdfError {
@@ -64,7 +56,6 @@ impl VortexRdfError {
             Self::Deserialization(m) => Self::Deserialization(m.clone()),
             Self::InvalidOperation(m) => Self::InvalidOperation(m.clone()),
             Self::InvalidInput(m) => Self::InvalidInput(m.clone()),
-            Self::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -188,7 +179,6 @@ mod tests {
                 VortexRdfError::Deserialization("code past the dictionary".to_owned()),
                 VortexRdfError::InvalidOperation("no term dictionary".to_owned()),
                 VortexRdfError::InvalidInput("bad term".to_owned()),
-                VortexRdfError::Cancelled,
             ]
         };
         for (sent, want) in errors().into_iter().zip(errors()) {

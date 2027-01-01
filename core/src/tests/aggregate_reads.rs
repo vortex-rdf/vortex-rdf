@@ -1018,8 +1018,8 @@ async fn test_statistics_are_asked_only_for_a_runs_boundaries() {
 }
 
 /// Both reads on file yield to the runtime between the blocks of their work
-/// (forced here to 100 rows), so a cancel raced with one lands mid-read and
-/// its worker is not held throughout, once a block past the first: 2,000
+/// (forced here to 100 rows), so one that is dropped stops mid-read and its
+/// worker is not held throughout, once a block past the first: 2,000
 /// rows of a located run passed over, ascending or hashed, 19 times, and by
 /// reference 19 more, in the one read of their row ids; the 2,300 the
 /// general match reads, 22; and 100 codes searched at the boundaries, 3 rows

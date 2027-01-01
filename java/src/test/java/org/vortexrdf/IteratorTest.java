@@ -61,12 +61,15 @@ class IteratorTest {
 		return want;
 	}
 
-	/** The rows of a code-chunk stream, spelled through {@code decode}. */
-	private static List<String> drainedCodes(CodeChunks chunks, TermDictionary dict, int maxRows) {
+	/**
+	 * The rows of a code-chunk stream that reads {@code batchRows} at a time, spelled through {@code decode}: no call
+	 * writes more.
+	 */
+	private static List<String> drainedCodes(CodeChunks chunks, TermDictionary dict, int batchRows, int maxRows) {
 		ByteBuffer out = ByteBuffer.allocateDirect(maxRows * VortexRdfStore.ROW_BYTES).order(ByteOrder.nativeOrder());
 		List<String> rows = new ArrayList<>();
 		for (int n; (n = chunks.next(out, maxRows)) > 0;) {
-			assertTrue(n <= maxRows);
+			assertTrue(n <= Math.min(batchRows, maxRows), n + " rows of " + batchRows);
 			for (int row = 0; row < n; row++) {
 				String[] q = new String[4];
 				for (int i = 0; i < 4; i++) {
@@ -113,7 +116,7 @@ class IteratorTest {
 				for (int maxRows : new int[] { 1, 5, 4_096 }) {
 					String tag = name + " " + Arrays.toString(p) + " maxRows " + maxRows;
 					try (CodeChunks chunks = store.matchCodeChunks(pattern[0], pattern[1], pattern[2], pattern[3], 7)) {
-						assertEquals(want, drainedCodes(chunks, dict, maxRows), tag);
+						assertEquals(want, drainedCodes(chunks, dict, 7, maxRows), tag);
 					}
 				}
 			}
@@ -221,6 +224,21 @@ class IteratorTest {
 		assertEquals(0, Native.openHandles());
 	}
 
+	/** A read that fails ends its iteration and frees the native stream there, not when the iterator closes. */
+	@Test
+	void aFailedReadEndsTheIteration() {
+		try (VortexRdfStore store = VortexRdfStoreTest.open("dictionary", false)) {
+			long free = VortexRdfStore.NONE;
+			// A stream of codes behind an iterator of terms: the native side refuses to read it as one.
+			long codes = store.call(h -> Native.codeStreamOpen(h, null, free, free, free, free, null, 1));
+			QuadIterator rows = new QuadIterator(new NativeStream(store, codes));
+			assertEquals(1, Native.openHandles());
+			assertThrows(VortexException.class, rows::hasNext);
+			assertEquals(0, Native.openHandles(), "the failed read freed its stream");
+			assertFalse(rows.hasNext(), "a failed iteration has ended");
+		}
+	}
+
 	@Test
 	void twoThreadsPullingOneIteratorDoNotCrash() throws Exception {
 		try (VortexRdfStore store = VortexRdfStoreTest.open("dictionary", false)) {
@@ -300,16 +318,43 @@ class IteratorTest {
 		assertEquals(1, Native.openHandles());
 	}
 
-	@Test
-	void streamsDefaultTo8192RowBatches() {
-		ByteBuffer out = ByteBuffer.allocateDirect(65_536 * VortexRdfStore.ROW_BYTES).order(ByteOrder.nativeOrder());
-		try (VortexRdfStore store = VortexRdfStoreTest.open("long", true);
-				CodeChunks chunks = store.matchCodeChunks(VortexRdfStore.NONE, VortexRdfStore.NONE, VortexRdfStore.NONE,
-						VortexRdfStore.NONE)) {
-			// One next() takes the rows of one native batch at most.
-			assertEquals(8_192, chunks.next(out, 65_536));
-			assertEquals(1_808, chunks.next(out, 65_536));
-			assertEquals(0, chunks.next(out, 65_536));
+	/**
+	 * The rows of each chunk an iterator read, over rows of one predicate: the rows of a chunk share its {@code String},
+	 * those of two chunks do not.
+	 */
+	private static List<Integer> chunkSizes(QuadIterator rows) {
+		List<Integer> sizes = new ArrayList<>();
+		String last = null;
+		while (rows.hasNext()) {
+			String predicate = rows.next()[1];
+			if (predicate != last) {
+				sizes.add(0);
+				last = predicate;
+			}
+			sizes.set(sizes.size() - 1, sizes.get(sizes.size() - 1) + 1);
 		}
+		return sizes;
+	}
+
+	/** The rows each {@code next} of a code-chunk stream writes, given room for all of them: a chunk's. */
+	private static List<Integer> chunkSizes(CodeChunks chunks) {
+		ByteBuffer out = ByteBuffer.allocateDirect(65_536 * VortexRdfStore.ROW_BYTES).order(ByteOrder.nativeOrder());
+		List<Integer> sizes = new ArrayList<>();
+		for (int n; (n = chunks.next(out, 65_536)) > 0;) {
+			sizes.add(n);
+		}
+		return sizes;
+	}
+
+	@Test
+	void streamsReadTheRowsAskedForAtATimeOr8192() {
+		Probe all = Probe.of(null, null, null, null);
+		try (VortexRdfStore store = VortexRdfStoreTest.open("long", true)) {
+			assertEquals(List.of(8_192, 1_808), chunkSizes(store.iterateQuads(all)));
+			assertEquals(List.of(8_192, 1_808), chunkSizes(store.matchCodeChunks(all)));
+			assertEquals(List.of(4_000, 4_000, 2_000), chunkSizes(store.iterateQuads(all, 4_000)));
+			assertEquals(List.of(4_000, 4_000, 2_000), chunkSizes(store.matchCodeChunks(all, 4_000)));
+		}
+		assertEquals(0, Native.openHandles());
 	}
 }

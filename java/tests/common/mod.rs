@@ -333,13 +333,13 @@ pub fn payload_rows(payload: &Payload) -> Vec<Quad> {
         .collect()
 }
 
-/// Every row a term stream opened with `limits` sends, each payload holding whole rows, at least one and at
-/// most `limits.rows`; checks that an ended stream stays ended.
-pub fn drain(mut stream: TermStream, limits: Limits) -> Vec<Quad> {
+/// Every row a term stream sends, each payload holding whole rows, at least one and at most `most`; checks that an
+/// ended stream stays ended.
+pub fn drain(mut stream: TermStream, most: usize) -> Vec<Quad> {
     let mut rows = Vec::new();
     while let Some(payload) = stream.next_payload().expect("read a payload") {
         let held = payload.positions() / 4;
-        assert!((1..=limits.rows).contains(&held), "{held} rows");
+        assert!((1..=most).contains(&held), "{held} rows, not 1 to {most}");
         rows.extend(payload_rows(&payload));
     }
     assert!(

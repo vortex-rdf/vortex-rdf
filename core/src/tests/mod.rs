@@ -1560,8 +1560,8 @@ async fn probe_rows(store: &VortexRdfStore, probe: &crate::Probe) -> Vec<[TermCo
 
 /// `read` polled to completion with a waker that does nothing, and how many
 /// of its polls returned `Pending`. A located read of a mapped file never
-/// waits for data, so each is a yield to the runtime: where a cancel raced
-/// with the read lands, and where its worker runs other tasks.
+/// waits for data, so each is a yield to the runtime: where a read that is
+/// dropped stops, and where its worker runs other tasks.
 fn polled<T>(read: impl Future<Output = T>) -> (T, usize) {
     let mut read = std::pin::pin!(read);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

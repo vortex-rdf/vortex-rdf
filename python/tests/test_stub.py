@@ -93,7 +93,6 @@ def _runtime_methods(cls):
         "CodeChunks",
         "ColumnChunks",
         "QuadIterator",
-        "CancelToken",
         "CountHint",
         "ViewStatistics",
     ],

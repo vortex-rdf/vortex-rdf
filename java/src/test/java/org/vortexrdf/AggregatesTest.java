@@ -11,7 +11,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.CancellationException;
 import java.util.stream.LongStream;
 
 import org.junit.jupiter.api.BeforeAll;
@@ -169,20 +168,6 @@ class AggregatesTest {
 				String message = assertThrows(VortexException.class, read).getMessage();
 				assertTrue(message.contains("needs the Dictionary layout"), message);
 			}
-		}
-	}
-
-	/** A read given a token answers as one given none, and throws once the token is cancelled. */
-	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void aCancelledReadThrows(boolean inMemory) {
-		try (VortexRdfStore store = open(inMemory)) {
-			CancelToken token = new CancelToken();
-			assertEquals(Optional.of(new CodeBounds(1, 53)), store.matchCodeBounds(OF_V, Position.OBJECT, token));
-			assertEquals(26, store.matchValueCounts(OF_V, Position.OBJECT, token).length());
-			token.cancel();
-			assertThrows(CancellationException.class, () -> store.matchCodeBounds(OF_V, Position.OBJECT, token));
-			assertThrows(CancellationException.class, () -> store.matchValueCounts(OF_V, Position.OBJECT, token));
 		}
 	}
 
@@ -435,10 +420,10 @@ class AggregatesTest {
 			long any = VortexRdfStore.NONE;
 			for (int position : new int[] { -1, 4 }) {
 				message = assertThrows(VortexException.class, () -> store.call(
-						h -> Native.matchCodeBounds(h, null, any, any, any, any, null, position, 0))).getMessage();
+						h -> Native.matchCodeBounds(h, null, any, any, any, any, null, position))).getMessage();
 				assertEquals("an unknown position", message);
 				message = assertThrows(VortexException.class, () -> store.call(
-						h -> Native.matchValueCounts(h, null, any, any, any, any, null, position, 0))).getMessage();
+						h -> Native.matchValueCounts(h, null, any, any, any, any, null, position))).getMessage();
 				assertEquals("an unknown position", message);
 			}
 		}

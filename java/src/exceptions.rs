@@ -22,9 +22,8 @@ use crate::Failure;
 /// Raises a failure or a panic as a Java exception typed by its cause and returns the default value: the caller's
 /// argument (an `InvalidInput`, a malformed term among them) as an `IllegalArgumentException`; a file that cannot
 /// be opened, read or written (`Io`) as an `UncheckedIOException` whose cause is an `IOException` of the same
-/// message; a call its cancel token stopped ([`VortexRdfError::Cancelled`]) as a
-/// `java.util.concurrent.CancellationException`; the JVM out of memory as an `OutOfMemoryError`; anything else, any
-/// other failure of a JNI call among them, as an `org.vortexrdf.VortexException`.
+/// message; the JVM out of memory as an `OutOfMemoryError`; anything else, any other failure of a JNI call among them,
+/// as an `org.vortexrdf.VortexException`.
 ///
 /// Most calls of the `jni` crate catch what the JVM throws, clear it and return an error of their own, a failed
 /// allocation as [`JniError::NoMemory`]. An exception still pending when the call returns is left as it is, whatever
@@ -37,7 +36,7 @@ const OUT_OF_MEMORY: &str = "the JVM could not allocate what the native call ans
 
 /// What a native call's failure is, as [`ThrowJavaException`] types it.
 enum Cause<'a> {
-    /// The store's own error, a cancel included.
+    /// The store's own error.
     Store(&'a VortexRdfError),
     /// The JVM out of memory, as a JNI call reports it.
     OutOfMemory,
@@ -64,9 +63,6 @@ impl<'a> Cause<'a> {
                 jni_str!("java/lang/IllegalArgumentException")
             }
             Cause::Store(VortexRdfError::Io(_)) => jni_str!("java/io/UncheckedIOException"),
-            Cause::Store(VortexRdfError::Cancelled) => {
-                jni_str!("java/util/concurrent/CancellationException")
-            }
             Cause::OutOfMemory => {
                 return (
                     jni_str!("java/lang/OutOfMemoryError"),
@@ -257,10 +253,6 @@ mod tests {
             (
                 VortexRdfError::InvalidInput("malformed".into()),
                 "java/lang/IllegalArgumentException",
-            ),
-            (
-                VortexRdfError::Cancelled,
-                "java/util/concurrent/CancellationException",
             ),
             (VortexRdfError::Io(io), "java/io/UncheckedIOException"),
             (

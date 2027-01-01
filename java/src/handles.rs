@@ -1,27 +1,12 @@
-//! What the Java side holds by handle, each the address of a boxed native object: a store ([`store`]), a
-//! read's stream ([`Stream`], counted in [`OPEN_HANDLES`]) and a cancel token ([`token_of`]).
+//! What the Java side holds by handle, each the address of a boxed native object: a store ([`store`]) and a
+//! read's stream ([`Stream`], counted in [`OPEN_HANDLES`]).
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use jni::sys::jlong;
-use vortex_rdf_core::blocking::Token;
 
-use crate::Failure;
 use crate::engine::Store;
 use crate::streams::{CodeStream, TermStream};
-
-/// The token a call races, cloned from the handle the Java side passes (`0` for none). A token cancelled already
-/// refuses the call before it starts ([`Token::check`]).
-pub(crate) fn token_of(h: jlong) -> Result<Option<Token>, Failure> {
-    if h == 0 {
-        return Ok(None);
-    }
-    // SAFETY: the Java side passes only handles `tokenOpen` returned, and keeps their `CancelToken` reachable, so
-    // the token unfreed, until the call returns.
-    let token = unsafe { cancel_token(h) }.clone();
-    token.check()?;
-    Ok(Some(token))
-}
 
 /// The store a handle addresses.
 pub(crate) fn store<'a>(h: jlong) -> &'a Store {
@@ -74,14 +59,4 @@ impl Drop for Stream {
     fn drop(&mut self) {
         OPEN_HANDLES.fetch_sub(1, Ordering::Relaxed);
     }
-}
-
-/// The token a handle addresses.
-///
-/// # Safety
-///
-/// `h` came from `tokenOpen` and is not freed yet.
-pub(crate) unsafe fn cancel_token<'a>(h: jlong) -> &'a Token {
-    // SAFETY: as the caller promises.
-    unsafe { &*(h as *const Token) }
 }

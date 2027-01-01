@@ -1,25 +1,17 @@
-"""The code chunk iterator, the quad iterator, the column chunk iterator and
-the per-query cancel token: a match's chunks concatenate to its one-shot
-`match_codes` columns on every backend, `iter_quads` yields `get_quads`' rows
-a chunk at a time, `match_column_chunks`' chunks concatenate to
-`match_columns`' columns, and a cancelled token stops chunk pulls, batch
-pulls and the one-shot calls."""
+"""The code chunk iterator, the quad iterator and the column chunk iterator: a
+match's chunks concatenate to its one-shot `match_codes` columns on every
+backend, `iter_quads` yields `get_quads`' rows a chunk at a time, and
+`match_column_chunks`' chunks concatenate to `match_columns`' columns."""
 
 import gc
 import threading
+from itertools import groupby
 
 import pytest
 
-from vortex_rdf import (
-    CancelToken,
-    Cancelled,
-    ColumnChunks,
-    QuadIterator,
-    VortexRdfError,
-    VortexRdfStore,
-)
+from vortex_rdf import ColumnChunks, QuadIterator, VortexRdfStore
 
-from conftest import PATTERNS, serialized, u64_rows, u64s
+from conftest import PATTERNS, serialized, u64s
 
 ROWS = 1_000
 #: A predicate on every seventh row: 143 rows spread over the store.
@@ -98,86 +90,6 @@ def test_chunks_are_none_without_codes_and_refuse_bad_arguments(files, store):
                 each.match_code_chunks(**bad)
 
 
-def test_cancel_before_the_first_pull(store):
-    token = CancelToken()
-    chunks = store.match_code_chunks(p=P3, batch_rows=7, cancel=token)
-    assert not token.cancelled
-    token.cancel()
-    assert token.cancelled
-    with pytest.raises(Cancelled):
-        next(chunks)
-
-
-def test_cancel_after_exhaustion_still_stops(store):
-    token = CancelToken()
-    chunks = store.match_code_chunks(p=P3, batch_rows=7, cancel=token)
-    assert sum(len(chunk[0]) for chunk in chunks) == store.count_quads(p=P3)
-    token.cancel()
-    with pytest.raises(StopIteration):
-        next(chunks)
-
-
-def test_next_after_an_error_stops(store):
-    """`Cancelled` is the error a chunk pull raises on a store the bindings
-    cannot change; once raised, the iterator is spent."""
-    token = CancelToken()
-    chunks = store.match_code_chunks(p=P3, batch_rows=7, cancel=token)
-    assert 0 < len(next(chunks)[0]) <= 7
-    token.cancel()
-    with pytest.raises(Cancelled):
-        next(chunks)
-    for _ in range(2):
-        with pytest.raises(StopIteration):
-            next(chunks)
-
-
-def test_a_shared_token_ends_chunks_and_batch(store):
-    token = CancelToken()
-    chunks = store.match_code_chunks(p=P3, batch_rows=7, cancel=token)
-    answers = store.match_codes_many([(None, P3, None, None)] * 4, cancel=token)
-    columns = store.match_column_chunks(p=P3, batch_rows=7, cancel=token)
-    next(chunks)
-    next(answers)
-    next(columns)
-    canceller = threading.Thread(target=token.cancel)
-    canceller.start()
-    canceller.join()
-    assert token.cancelled
-    for pulled in (chunks, answers, columns):
-        with pytest.raises(Cancelled):
-            next(pulled)
-        with pytest.raises(StopIteration):
-            next(pulled)
-
-
-def test_one_shot_calls_race_a_token(store):
-    assert issubclass(Cancelled, VortexRdfError)
-    live = CancelToken()
-    probes = [(None, P3, None, None), {"s": "<http://ex.org/s/5>"}]
-    assert u64_rows(store.match_codes(p=P3, cancel=live)) == u64_rows(store.match_codes(p=P3))
-    assert store.count_quads(p=P3, cancel=live) == store.count_quads(p=P3)
-    assert store.count_quads_many(probes, cancel=live) == store.count_quads_many(probes)
-    assert list(store.iter_quads(p=P3, cancel=live)) == store.get_quads(p=P3)
-    assert concatenated(store.match_column_chunks(p=P3, cancel=live), 4, 65536) == list(
-        store.match_columns(p=P3)
-    )
-
-    cancelled = CancelToken()
-    cancelled.cancel()
-    for call in (
-        lambda: store.match_codes(p=P3, cancel=cancelled),
-        lambda: store.count_quads(p=P3, cancel=cancelled),
-        lambda: store.count_quads_many(probes, cancel=cancelled),
-        lambda: store.match_code_chunks(p=P3, cancel=cancelled),
-        lambda: store.iter_quads(p=P3, cancel=cancelled),
-        lambda: store.match_column_chunks(p=P3, cancel=cancelled),
-    ):
-        with pytest.raises(Cancelled):
-            call()
-    # A call without the token ignores its state.
-    assert store.count_quads(p=P3) == len(store.match_codes(p=P3)[0])
-
-
 #: Every row, P3's (served on "served"), one subject's, and none.
 QUAD_PATTERNS = ({}, {"p": P3}, {"s": "<http://ex.org/s/5>"}, {"p": "<http://ex.org/p/none>"})
 
@@ -205,25 +117,23 @@ def test_iter_quads_yields_get_quads_on_every_layout(layout, vortex_files, quad_
                 assert list(store.iter_quads(**pattern, batch_rows=2)) == store.get_quads(**pattern), (path.name, pattern)
 
 
-def test_iter_quads_reads_a_chunk_at_a_time(backend):
-    """A cancel after a chunk was pulled leaves that chunk's rows; the pull
-    for the next raises, and the iterator is then spent."""
+def chunk_sizes(quads):
+    """The sizes of the chunks `quads` were read in: a chunk spells a term
+    once, so quads of one predicate share its string within a chunk and not
+    across two."""
+    return [len(list(chunk)) for _, chunk in groupby(quads, key=lambda quad: id(quad[1]))]
+
+
+def test_iter_quads_cuts_chunks_of_batch_rows(backend):
+    """The iterator spells the quads a chunk of at most `batch_rows` at a
+    time, every chunk but the last full in memory."""
     name, store = backend
-    token = CancelToken()
-    quads = store.iter_quads(p=P3, batch_rows=7, cancel=token)
-    rows = [next(quads)]
-    token.cancel()  # the rest of the chunk still comes; the next pull raises
-    with pytest.raises(Cancelled):
-        while True:
-            rows.append(next(quads))
-    assert rows == store.get_quads(p=P3)[: len(rows)]
+    sizes = chunk_sizes(list(store.iter_quads(p=P3, batch_rows=7)))
+    assert sum(sizes) == store.count_quads(p=P3) == 143
     if name in ("in-memory", "bytes"):
-        assert len(rows) == 7
+        assert sizes == [7] * 20 + [3]
     else:
-        assert 1 <= len(rows) <= 7, len(rows)
-    for _ in range(2):
-        with pytest.raises(StopIteration):
-            next(quads)
+        assert all(1 <= size <= 7 for size in sizes), sizes
 
 
 def test_iter_quads_pulled_from_two_threads(store):
@@ -247,18 +157,6 @@ def test_iter_quads_pulled_from_two_threads(store):
     assert not any(thread.is_alive() for thread in threads)
     assert raised == []
     assert sorted(pulled[0] + pulled[1]) == sorted(store.get_quads())
-
-
-def test_iter_quads_cancelled_before_its_first_pull(store):
-    """A token cancelled after the call and before the first pull raises
-    `Cancelled` there, and the iterator is then spent."""
-    token = CancelToken()
-    quads = store.iter_quads(p=P3, batch_rows=7, cancel=token)
-    token.cancel()
-    with pytest.raises(Cancelled):
-        next(quads)
-    with pytest.raises(StopIteration):
-        next(quads)
 
 
 def test_iter_quads_refuses_a_zero_batch(files, store):
@@ -406,47 +304,16 @@ def test_column_chunks_pulled_from_two_threads(store):
     assert sorted(pulled[0] + pulled[1]) == sorted(store.match_columns()[2])
 
 
-def test_column_chunks_cancelled_before_the_first_pull(store):
-    """A token cancelled after the call and before the first pull raises
-    `Cancelled` there, and the iterator is then spent."""
-    token = CancelToken()
-    chunks = store.match_column_chunks(p=P3, batch_rows=7, cancel=token)
-    token.cancel()
-    with pytest.raises(Cancelled):
-        next(chunks)
-    with pytest.raises(StopIteration):
-        next(chunks)
-
-
-def test_column_chunks_read_a_chunk_at_a_time(backend):
-    """A cancel after a chunk was pulled leaves that chunk whole; the next
-    pull raises, and the iterator is then spent."""
+def test_column_chunks_hold_at_most_batch_rows(backend):
+    """A chunk holds at most `batch_rows` rows, every chunk but the last
+    full in memory."""
     name, store = backend
-    token = CancelToken()
-    chunks = store.match_column_chunks(p=P3, batch_rows=7, cancel=token)
-    first = next(chunks)
-    token.cancel()
-    with pytest.raises(Cancelled):
-        next(chunks)
-    rows = len(first[0])
-    assert list(first) == [column[:rows] for column in store.match_columns(p=P3)]
+    sizes = [len(objects) for (objects,) in store.match_column_chunks(p=P3, columns=("o",), batch_rows=7)]
+    assert sum(sizes) == store.count_quads(p=P3) == 143
     if name in ("in-memory", "bytes"):
-        assert rows == 7
+        assert sizes == [7] * 20 + [3]
     else:
-        assert 1 <= rows <= 7, rows
-    for _ in range(2):
-        with pytest.raises(StopIteration):
-            next(chunks)
-
-
-def test_column_chunks_stop_after_exhaustion_whatever_the_token(store):
-    """A spent iterator stays stopped when its token is cancelled after."""
-    token = CancelToken()
-    chunks = store.match_column_chunks(p=P3, batch_rows=7, cancel=token)
-    assert sum(len(chunk[0]) for chunk in chunks) == store.count_quads(p=P3)
-    token.cancel()
-    with pytest.raises(StopIteration):
-        next(chunks)
+        assert all(1 <= size <= 7 for size in sizes), sizes
 
 
 def test_column_chunks_refuse_bad_arguments(files, store):
@@ -470,11 +337,4 @@ def test_streams_default_to_8192_row_chunks(tmp_path):
     store = VortexRdfStore(serialized(tmp_path, "long", rows, layout="dictionary"), in_memory=True)
     assert [len(chunk[0]) for chunk in store.match_code_chunks()] == [8192, 1808]
     assert [len(chunk[0]) for chunk in store.match_column_chunks()] == [8192, 1808]
-    token = CancelToken()
-    quads = store.iter_quads(cancel=token)
-    rows_read = [next(quads)]
-    token.cancel()  # the rest of the first chunk still comes; the next pull raises
-    with pytest.raises(Cancelled):
-        while True:
-            rows_read.append(next(quads))
-    assert len(rows_read) == 8192
+    assert chunk_sizes(list(store.iter_quads())) == [8192, 1808]
