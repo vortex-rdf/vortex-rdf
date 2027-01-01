@@ -12,33 +12,34 @@
 //! [`probe_codes`](VortexRdfStore::probe_codes),
 //! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks),
 //! [`probe_code_bounds`](VortexRdfStore::probe_code_bounds),
-//! [`probe_value_counts`](VortexRdfStore::probe_value_counts)) and applies its
-//! keeps: by a bound slot's code, by a search of the slot the run sorts, by
-//! the rows a set or range lists in its slot's own index, or by a test
-//! of the run's rows, at most [`GAP_ROWS`](statistics::GAP_ROWS) of them.
-//! Its terms are looked up as codes first, one
-//! dictionary search each, on a store whose rows are all in its term
-//! dictionary; any other probe is answered through the general match of its
-//! codes. A located run's rows that the other bound slots are checked at,
-//! and its keeps tested at, are checked as they are read, and nothing is
+//! [`probe_value_counts`](VortexRdfStore::probe_value_counts), and
+//! [`find_probe`](VortexRdfStore::find_probe), which reads its rows in a
+//! second call) and applies its keeps: by a bound slot's code, by a search of
+//! the slot the run sorts, by the rows a set or range lists in its slot's own
+//! index, or by a test of the run's rows, at most
+//! [`GAP_ROWS`](statistics::GAP_ROWS) of them. Its terms are looked up as
+//! codes first, one dictionary search each, on a store whose rows are all in
+//! its term dictionary; any other probe is answered through the general match
+//! of its codes. A located run's rows that the other bound slots are checked
+//! at, and its keeps tested at, are checked as they are read, and nothing is
 //! kept on the store between calls: a window checks its run again, where a
 //! stream holds its position in the run and reads each row once. A
-//! by-reference view's waiting keeps are read from the same run, that of
-//! the pattern its pending ids are the matches of
+//! by-reference view's waiting keeps are read from the same run, that of the
+//! pattern its pending ids are the matches of
 //! ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)).
 //!
-//! The run itself lives in nine modules: [`plan`] chooses the run that answers
-//! a pattern, [`keep`] applies a probe's keeps to it, [`listed`] reads a set or
-//! range keep of it from its slot's own index, [`run`] reads it, [`zoned`] by
-//! the zones its statistics class, [`column`] searches and reads its tables'
-//! columns, a file's or an in-memory base's alike, [`statistics`] asks the
-//! base's whole-column bounds and zone maps which of its rows its checks and
-//! keeps leave, [`view`] reads a view's rows as one, where they are one run of
-//! base rows that no filter waits on, and [`aggregate`] reads one column of a
-//! run for an aggregate over it, at the run's two ends or its boundaries where
-//! its table sorts the column. Only their file variants need the `file-io`
-//! feature: without it (wasm) an in-memory store locates runs as a native one
-//! does.
+//! The run itself lives in ten modules: [`plan`] chooses the run that answers
+//! a pattern, [`found`] holds it until its caller reads it, [`keep`] applies a
+//! probe's keeps to it, [`listed`] reads a set or range keep of it from its
+//! slot's own index, [`run`] reads it, [`zoned`] by the zones its statistics
+//! class, [`column`] searches and reads its tables' columns, a file's or an
+//! in-memory base's alike, [`statistics`] asks the base's whole-column bounds
+//! and zone maps which of its rows its checks and keeps leave, [`view`] reads
+//! a view's rows as one, where they are one run of base rows that no filter
+//! waits on, and [`aggregate`] reads one column of a run for an aggregate over
+//! it, at the run's two ends or its boundaries where its table sorts the
+//! column. Only their file variants need the `file-io` feature: without it
+//! (wasm) an in-memory store locates runs as a native one does.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -52,6 +53,7 @@ use crate::store::VortexRdfStore;
 use crate::store::indexes::StoreTable;
 use crate::store::schema::TermCode;
 use crate::{CodeChunkStream, Keep, Probe, QuadColumn};
+pub use found::FoundProbe;
 use keep::{EveryRow, RunKept};
 use run::{LocatedRun, RunTable};
 
@@ -580,6 +582,7 @@ impl VortexRdfStore {
 
 mod aggregate;
 mod column;
+mod found;
 mod keep;
 mod listed;
 mod plan;

@@ -29,6 +29,7 @@ mod dictionary_handle;
 pub(crate) mod escaping;
 mod file_backed;
 mod file_sorted_runs;
+mod found_probes;
 pub(crate) mod heap;
 mod index_order;
 mod indexes;
