@@ -584,6 +584,13 @@ class U64Column:
         whose rows of one triple are adjacent. Unequal lengths raise
         ``ValueError``."""
         ...
+    def equal_rows(self, other: _U64s) -> "U64Column":
+        """The rows where this column and `other` (as long as it) hold the
+        same value, ascending. Taken with `take`, they keep the matches of a
+        pattern that repeats a variable (``?x :knows ?x``, its subjects
+        against its objects), or the pairs of `join_indices` that agree on a
+        second key. Unequal lengths raise ``ValueError``."""
+        ...
     def group_ids(self, *others: _U64s) -> Tuple["U64Column", "U64Column"]:
         """``(ids, first_rows)``: the group of each row, two rows sharing one
         where this column and each of `others` (each as long as it) hold the

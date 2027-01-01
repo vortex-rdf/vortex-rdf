@@ -441,6 +441,7 @@ terms.decode_many(names.take(right))            # ['"Bob"']
 | `a.join_count(b)` | the number of those pairs |
 | `b.groups()` | `b` prepared for several joins |
 | `a.run_starts(b, c)` | the first row of each run of equal rows |
+| `a.equal_rows(b)` | the rows where `a` and `b` hold the same code |
 
 A join can be much larger than its inputs. Set `max_pairs` to get a `JoinTooLarge` error instead of running out of memory.
 

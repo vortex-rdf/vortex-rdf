@@ -886,6 +886,15 @@ def test_run_starts_marks_where_runs_of_equal_rows_start():
         s.run_starts([1, 2])
 
 
+def test_equal_rows_are_those_where_both_columns_agree():
+    s = U64Column([1, 2, 3, 2**32 + 7, 5])
+    assert u64s(s.equal_rows([1, 3, 3, 7, 5])) == [0, 2, 4]
+    assert u64s(s.take(s.equal_rows(U64Column([1, 3, 3, 7, 5])))) == [1, 3, 5]
+    assert u64s(U64Column([]).equal_rows([])) == []
+    with pytest.raises(ValueError, match="equal_rows columns differ in length"):
+        s.equal_rows([1, 2])
+
+
 @pytest.mark.parametrize("index", [None, *INDEXES])
 @pytest.mark.parametrize("in_memory", [False, True])
 def test_a_union_match_holds_each_triples_graphs_together(tmp_path, index, in_memory):
