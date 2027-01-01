@@ -592,6 +592,48 @@ fn for_underflow_guard() {
     assert_eq!(n.value_at(2), 102);
 }
 
+/// Bulk reads add a frame's reference as a point read does, a dictionary's of
+/// its values under one too: a sum past the widest value, which only a corrupt
+/// file holds, stops at it. Beside values whose sums stay below it, alone,
+/// twice, and where only the bits of all the values together would pass it.
+#[test]
+fn bulk_reads_of_a_frame_stop_at_the_widest_value() {
+    let cases: [(u64, &[u64]); 6] = [
+        (100, &[0, 3, 1, 2, 70_000]),
+        (u64::MAX - 5, &[0, 1, 6, 5, u64::MAX, 2, 4]),
+        (u64::MAX - 5, &[1, 2, 4]),
+        (u64::MAX - 5, &[5, 5, 5, 5, 5]),
+        (u64::MAX - 5, &[6, 6]),
+        (u64::MAX, &[0, 1]),
+    ];
+    for (reference, values) in cases {
+        let frame = Node::FoR {
+            reference,
+            child: Box::new(Node::Primitive(Words::U64(values))),
+        };
+        let want: Vec<u64> = values
+            .iter()
+            .map(|&value| reference.saturating_add(value))
+            .collect();
+        let points: Vec<u64> = (0..values.len()).map(|i| frame.value_at(i)).collect();
+        assert_eq!(points, want, "points over {reference}");
+        let mut read = vec![0; values.len()];
+        frame.read_into(0, &mut read);
+        assert_eq!(read, want, "read_into over {reference}");
+        let mut appended = vec![u64::MAX, 8];
+        frame.extend_into(0, values.len(), &mut appended);
+        assert_eq!(appended[..2], [u64::MAX, 8], "what the buffer held");
+        assert_eq!(appended[2..], want, "extend_into over {reference}");
+        let indices: Vec<usize> = (0..values.len()).collect();
+        frame.read_indices_into(&indices, 0, &mut read);
+        assert_eq!(read, want, "read_indices_into over {reference}");
+        let codes: Vec<u64> = (0..values.len() as u64).collect();
+        let dict = DictNode::new(Node::Primitive(Words::U64(&codes)), frame);
+        dict.read_into(0, &mut read);
+        assert_eq!(read, want, "a dictionary's read over {reference}");
+    }
+}
+
 #[test]
 fn slice_clamp_rebase() {
     // child [1, 3, 3, 5, 7], window [1, 4) -> [3, 3, 5]
