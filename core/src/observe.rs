@@ -128,6 +128,9 @@ pub(crate) enum Event {
     /// with no row compared: `none` when no row holds a code, else every
     /// equality held on every row.
     ResidualSettled { none: bool },
+    /// An index child adopted from bytes scanned whole, for its rows to be
+    /// held (`IndexComponent::rows`).
+    ComponentScanned,
     /// An in-memory index run bound to a graph read its component's graph
     /// column at this many rows, to check them.
     ComponentChecked(u64),
