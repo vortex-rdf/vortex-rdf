@@ -5,6 +5,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -13,6 +14,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.LongFunction;
 import java.util.function.LongToIntFunction;
@@ -63,14 +65,25 @@ public final class VortexRdfStore implements AutoCloseable {
 	/** The most rows {@link #iterateQuads} and {@link #matchCodeChunks} read at a time, unless told otherwise. */
 	public static final int DEFAULT_BATCH_ROWS = 8_192;
 
-	private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
-	/** The native store; 0 once {@link #close()} released it. Calls read it under {@link #lock}. */
+	/** How many {@link #locks} a store has, a power of two: enough for threads that call at once to seldom share one. */
+	private static final int LOCKS = 64;
+
+	/**
+	 * What holds the store open for its calls: each holds the read lock its thread's id picks, and {@link #close()}
+	 * takes every write lock once, to wait for them. Taking a read lock counts its holder, and a count that every thread
+	 * writes to goes from core to core at each call, which takes longer than a lookup.
+	 */
+	private final ReentrantReadWriteLock[] locks = new ReentrantReadWriteLock[LOCKS];
+	/** Set as {@link #close()} begins, which refuses every later call. */
+	private volatile boolean closing;
+	/** The native store; 0 once {@link #close()} released it, after the last call that reads it. */
 	private volatile long handle;
 	private final TermDictionary dictionary;
 	/** The native streams of this store's open iterators, not the iterators, so a forgotten one can be collected. */
 	private final Set<NativeStream> streams = ConcurrentHashMap.newKeySet();
 
 	private VortexRdfStore(long handle) {
+		Arrays.setAll(locks, i -> new ReentrantReadWriteLock());
 		this.handle = handle;
 		this.dictionary = Native.hasDictionary(handle) ? new TermDictionary(this) : null;
 	}
@@ -222,42 +235,43 @@ public final class VortexRdfStore implements AutoCloseable {
 
 	/** {@code call}'s answer for the open store's handle, the store held open until it returns. */
 	<T> T call(LongFunction<T> call) {
-		long h = enter();
+		Lock open = holdOpen();
 		try {
-			return call.apply(h);
+			return call.apply(handle);
 		} finally {
-			lock.readLock().unlock();
+			open.unlock();
 		}
 	}
 
 	/** {@link #call} of a {@code long} answer. */
 	long callLong(LongUnaryOperator call) {
-		long h = enter();
+		Lock open = holdOpen();
 		try {
-			return call.applyAsLong(h);
+			return call.applyAsLong(handle);
 		} finally {
-			lock.readLock().unlock();
+			open.unlock();
 		}
 	}
 
 	/** {@link #call} of an {@code int} answer. */
 	int callInt(LongToIntFunction call) {
-		long h = enter();
+		Lock open = holdOpen();
 		try {
-			return call.applyAsInt(h);
+			return call.applyAsInt(handle);
 		} finally {
-			lock.readLock().unlock();
+			open.unlock();
 		}
 	}
 
-	/** The handle, read-locked: the caller unlocks. */
-	private long enter() {
-		lock.readLock().lock();
-		if (handle == 0) {
-			lock.readLock().unlock();
+	/** Holds the store open until the calling thread unlocks the answer. */
+	private Lock holdOpen() {
+		Lock lock = locks[(int) Thread.currentThread().getId() & (LOCKS - 1)].readLock();
+		lock.lock();
+		if (closing) {
+			lock.unlock();
 			throw new IllegalStateException("the store is closed");
 		}
-		return handle;
+		return lock;
 	}
 
 	/**
@@ -265,24 +279,25 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * harmless.
 	 */
 	@Override
-	public void close() {
-		lock.writeLock().lock();
-		try {
-			if (handle != 0) {
-				try {
-					// Freeing a stream removes it from the set, which the iteration tolerates.
-					for (NativeStream stream : streams) {
-						stream.free();
-					}
-				} finally {
-					// Cleared first, so a native close that fails is never retried on a store already released.
-					long freed = handle;
-					handle = 0;
-					Native.close(freed);
-				}
-			}
-		} finally {
+	public synchronized void close() {
+		closing = true;
+		// A call that found the store open holds its lock until it returns.
+		for (ReentrantReadWriteLock lock : locks) {
+			lock.writeLock().lock();
 			lock.writeLock().unlock();
+		}
+		if (handle != 0) {
+			try {
+				// Freeing a stream removes it from the set, which the iteration tolerates.
+				for (NativeStream stream : streams) {
+					stream.free();
+				}
+			} finally {
+				// Cleared first, so a native close that fails is never retried on a store already released.
+				long freed = handle;
+				handle = 0;
+				Native.close(freed);
+			}
 		}
 	}
 
