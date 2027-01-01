@@ -3,9 +3,11 @@ package org.vortexrdf;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -16,6 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -25,9 +28,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.BeforeAll;
@@ -326,6 +333,44 @@ class VortexRdfStoreTest {
 		assertThrows(IllegalStateException.class, store::size);
 		assertThrows(IllegalStateException.class, () -> store.count(null, null, null, null));
 		assertThrows(IllegalStateException.class, () -> dict.decode(0));
+	}
+
+	/**
+	 * Closing a store waits for the call in progress and serves none that begins later, whichever threads make them:
+	 * every round makes its calls on new ones.
+	 */
+	@Test
+	void closingWaitsForTheCallInProgressAndServesNoLaterOne() {
+		assertTimeoutPreemptively(Duration.ofSeconds(60), () -> {
+			for (int i = 0; i < 200; i++) {
+				VortexRdfStore store = open("dictionary", false);
+				CompletableFuture<Long> end = new CompletableFuture<>();
+				FutureTask<Long> call = begun(() -> store.callLong(h -> end.join()));
+				FutureTask<Long> closing = begun(() -> {
+					store.close();
+					return 0L;
+				});
+				FutureTask<Long> later = begun(store::size);
+				assertFalse(store.isClosed(), "the store closed during a call");
+				end.complete(1L);
+				assertEquals(1, call.get());
+				closing.get();
+				assertTrue(store.isClosed());
+				Exception refused = assertThrows(ExecutionException.class, later::get, "a call was served after closing began");
+				assertInstanceOf(IllegalStateException.class, refused.getCause());
+			}
+		});
+	}
+
+	/** {@code task} on a new thread, run until it ends or waits. */
+	private static FutureTask<Long> begun(Callable<Long> task) {
+		FutureTask<Long> begun = new FutureTask<>(task);
+		Thread thread = new Thread(begun);
+		thread.start();
+		while (!begun.isDone() && thread.getState() != Thread.State.WAITING) {
+			Thread.yield();
+		}
+		return begun;
 	}
 
 	@Test
