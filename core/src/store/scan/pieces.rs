@@ -7,9 +7,10 @@
 //! its selection in them (`view::pending`), or in runs of its zones that grow
 //! alike in the rows they read ([`growing_runs`]), and a window of an
 //! unlocated served file run's first rows reads the run in them
-//! (`serve::file`). A stream that may stop at its first windows reads an
-//! in-memory served run in pieces that grow alike, each a whole number of its
-//! windows and at most a chunk's rows ([`window_pieces`]).
+//! (`serve::file`). A stream that may stop at its first windows reads a
+//! served run, in memory or its codes on file, in pieces that grow alike,
+//! each a whole number of its windows and at most a chunk's rows
+//! ([`window_pieces`]).
 
 use std::ops::Range;
 

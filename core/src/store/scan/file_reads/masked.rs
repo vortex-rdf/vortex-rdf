@@ -18,11 +18,11 @@ use vortex_functions::expr::select;
 use vortex_mask::{AllOr, Mask};
 
 use crate::error::Result;
+use crate::io::read::collect_scan;
 use crate::observe::observe;
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::scan::file_exprs::{CodeEqs, PushedFilter, QUAD_SCOPE};
 use crate::store::scan::file_filter::{self, SplitMasks};
-use crate::store::scan::file_scans::{collect_row_splits, split_window};
 use crate::store::scan::read_plan::MaskedRead;
 use crate::store::schema::TermCode;
 use crate::store::view::selection::RowSelection;
@@ -280,7 +280,8 @@ impl<'a> MaskedRows<'a> {
     /// The read columns of every kept row in one array, in file order, the
     /// pinned ones not filled in: one take of all the kept ids, or, denser
     /// than a take (or a take declined), each split projected at its mask,
-    /// the splits driven as a row scan's ([`collect_row_splits`]).
+    /// on the calling task as a scan without a filter
+    /// ([`RowScan`](crate::store::scan::file_scans::RowScan)).
     pub(crate) async fn collected(&self) -> Result<ArrayRef> {
         let read_columns = self.read_columns();
         if self.read != MaskedRead::Project {
@@ -290,8 +291,7 @@ impl<'a> MaskedRows<'a> {
             }
         }
         let (dtype, tasks) = masked_split_tasks(self.file, &read_columns, &self.masks, false)?;
-        let window = split_window();
-        collect_row_splits(dtype, tasks, window).await
+        collect_scan(dtype, tasks).await
     }
 
     /// Every kept row in one array, in file order, every column of `columns`

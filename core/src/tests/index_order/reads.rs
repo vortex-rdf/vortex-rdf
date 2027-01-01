@@ -372,15 +372,6 @@ fn component_chunks(rec: &Recorder) -> Vec<usize> {
     })
 }
 
-/// The copy's columns each read of a served view's codes took off it, in
-/// order: those asked that the view's terms leave free.
-fn served_codes_read(rec: &Recorder) -> Vec<Vec<&'static str>> {
-    rec.picked(|e| match e {
-        Event::ServedCodesRead(columns) => Some(columns.clone()),
-        _ => None,
-    })
-}
-
 /// The columns each chunk a served read took off its copy handed its
 /// decode, by the chunk's field names, in order.
 fn served_columns_read(rec: &Recorder) -> Vec<Vec<String>> {

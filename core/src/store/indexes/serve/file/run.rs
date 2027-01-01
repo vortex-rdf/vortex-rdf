@@ -27,7 +27,7 @@ use crate::store::indexes::serve::{ServedRows, ServedSpan};
 use crate::store::indexes::{COL_RID, base_row};
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::read::chunks::extract_codes;
-use crate::store::scan::file_scans::read_all_rows;
+use crate::store::scan::file_scans::RowScan;
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
 use crate::store::scan::residual::mask_for;
 
@@ -113,18 +113,14 @@ impl FileServePlan {
         if self.bound.is_some() {
             return self.residual_rows_in(self.tested(), rows).await;
         }
-        let filter = self.filter()?;
         let projection = self.child.bind(&pack(
             [("position", row_idx()), ("rid", col(COL_RID))],
             Nullability::NonNullable,
         ))?;
-        let rows = read_all_rows(
-            self.child_scan()
-                .with_projection(projection)
-                .with_filter(filter)
-                .with_row_range(rows),
-        )
-        .await?;
+        let scan = (self.child_scan())
+            .with_projection(projection)
+            .with_row_range(rows);
+        let rows = self.under_filter(scan)?.read_all().await?;
         let mut columns = extract_codes(rows, &["position", "rid"])?;
         let rids = columns.remove(1);
         Ok((columns.remove(0), rids))
@@ -166,7 +162,8 @@ impl FileServePlan {
             .map(|&(column, _)| column)
             .chain(also.iter().copied())
             .collect();
-        let read = read_all_rows(self.child.scan(&columns)?.with_row_range(rows)).await?;
+        let scan = self.child.scan(&columns)?.with_row_range(rows);
+        let read = RowScan::plain(scan).read_all().await?;
         let holds = bool_array_to_mask(mask_for(&read, residual)?)?;
         Ok((read, holds))
     }

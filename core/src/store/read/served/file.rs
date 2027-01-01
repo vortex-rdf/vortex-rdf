@@ -1,52 +1,59 @@
-//! A served file view's chunks in its index's order, as its plan reads its
-//! rows ([`FileServePlan::read`]): point by point a batch at a time, or the
-//! plan's scan split by split, its chunks cut to the cap; a TypedObject
-//! view's rows taken from the base a window of ids at a time
-//! ([`typed_rows`]).
+//! A served file view's chunks in its index's order: its codes through the
+//! index's probes a batch at a time, or an unlocated run's off the plan's
+//! scan; its rows as the plan reads them ([`FileServePlan::read`]), point by
+//! point a batch at a time, or the plan's scan split by split, its chunks
+//! cut to the cap; a TypedObject view's rows taken from the base a window of
+//! ids at a time ([`typed_rows`]).
 
 use std::sync::Arc;
 
-use futures::stream::{self, BoxStream, StreamExt};
+use futures::stream::{self, StreamExt};
 use vortex_buffer::Buffer;
 
 use crate::error::{Result, VortexRdfError};
 use crate::store::array::rechunk;
-use crate::store::indexes::serve::PointRead;
 use crate::store::indexes::{FileServePlan, PlanRead};
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::read::chunks::{
     CodeChunkStream, RowChunkStream, code_batches, cut_each, id_windows,
 };
-use crate::store::scan::{file_reads::take_file_rows, file_scans::stream_rows};
+use crate::store::read::quads::in_memory_chunk_rows;
+use crate::store::scan::column_reads::paced_codes;
+use crate::store::scan::file_reads::take_file_rows;
 use crate::store::schema::{QuadColumn, RowId};
 use crate::store::{LayoutStrategy, VortexRdfStore};
 
 /// The served file view's code chunks of `columns`, `batch_rows` rows each,
 /// in its index's order
-/// ([`ServedRead::code_chunks`](super::ServedRead::code_chunks)): each batch
-/// of points read straight into code buffers, only the columns asked that
-/// the view's terms do not pin read ([`FileServePlan::codes_at`]), or each
-/// scanned chunk's codes.
+/// ([`ServedRead::code_chunks`](super::ServedRead::code_chunks)). Rows known
+/// without reading ([`FileServePlan::span`]) are read straight into code
+/// buffers as the stream reaches them, only the columns asked that the
+/// view's terms do not pin ([`FileServePlan::codes_at`]): a wide range up to
+/// an in-memory chunk's rows ahead ([`in_memory_chunk_rows`]), each read cut
+/// into the chunks it holds, any others a chunk at a time
+/// ([`ServedSpan::point_batches`]). An unlocated run's are the codes of the
+/// chunks the plan's scan under its filter yields.
+///
+/// [`ServedSpan::point_batches`]: crate::store::indexes::serve::ServedSpan::point_batches
 pub(super) fn code_chunks(
     file: &Arc<NativeStoreFile>,
     plan: &FileServePlan,
     columns: Arc<[QuadColumn]>,
     batch_rows: usize,
 ) -> Result<CodeChunkStream> {
-    let read = plan.read()?;
     let (plan, file) = (plan.clone(), Arc::clone(file));
-    let codes = match read {
-        // Kept rows, or runs: each batch's codes point by point,
-        // straight into code buffers.
-        PlanRead::Points(rows) => point_batches(rows, batch_rows, move |batch| {
-            let (plan, file, columns) = (plan.clone(), Arc::clone(&file), Arc::clone(&columns));
-            async move { plan.codes_at(&file, &batch, &columns).await }
-        }),
-        PlanRead::Scan(scan) => stream_rows(scan)?
+    let codes = match plan.span() {
+        Some(span) => stream::iter(span.point_batches(batch_rows, in_memory_chunk_rows()))
+            .then(move |rows| {
+                let (plan, file, columns) = (plan.clone(), Arc::clone(&file), Arc::clone(&columns));
+                async move { plan.codes_at(&file, &rows, &columns).await }
+            })
+            .boxed(),
+        None => (plan.filtered_scan()?.stream()?)
             .map(move |chunk| chunk.and_then(|chunk| plan.decoder().chunk_codes(&chunk, &columns)))
             .boxed(),
     };
-    Ok(cut_each(codes, move |codes| {
+    Ok(cut_each(paced_codes(codes), move |codes| {
         code_batches(codes, batch_rows)
     }))
 }
@@ -75,12 +82,14 @@ pub(super) async fn row_chunks(
     let chunks = match read {
         PlanRead::Points(rows) => {
             let plan = plan.clone();
-            point_batches(rows, batch_rows, move |batch| {
-                let (plan, file) = (plan.clone(), Arc::clone(&file));
-                async move { plan.rows_at(&file, &batch).await }
-            })
+            stream::iter(rows.batches(batch_rows))
+                .then(move |batch| {
+                    let (plan, file) = (plan.clone(), Arc::clone(&file));
+                    async move { plan.rows_at(&file, &batch).await }
+                })
+                .boxed()
         }
-        PlanRead::Scan(scan) => stream_rows(scan)?,
+        PlanRead::Scan(scan) => scan.stream()?,
     };
     let rows = chunks.map(move |chunk| chunk.and_then(|chunk| plan.decoder().chunk_rows(&chunk)));
     Ok(cut_each(rows, move |rows| rechunk(rows, batch_rows)))
@@ -104,21 +113,6 @@ async fn typed_rows(
             async move { file_rows_in_order(&file, &columns, &window).await }
         })
         .boxed())
-}
-
-/// The plan's rows `rows`, `batch_rows` of them a batch
-/// ([`PointRead::batches`]), each batch read by `read` when it is pulled: a
-/// served file stream's point reads.
-fn point_batches<T, Fut>(
-    rows: PointRead,
-    batch_rows: usize,
-    read: impl Fn(PointRead) -> Fut + Send + 'static,
-) -> BoxStream<'static, Result<T>>
-where
-    T: Send + 'static,
-    Fut: Future<Output = Result<T>> + Send + 'static,
-{
-    stream::iter(rows.batches(batch_rows)).then(read).boxed()
 }
 
 /// The base's `columns` at the base row ids `ids` (any order, each once, not

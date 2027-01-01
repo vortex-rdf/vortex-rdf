@@ -14,7 +14,7 @@ use crate::store::read::file_plan::{CollectedPlan, masked_codes};
 use crate::store::read::served::{MemoryRead, ReadShape};
 use crate::store::resident::CodeAccess;
 #[cfg(feature = "file-io")]
-use crate::store::scan::file_scans;
+use crate::store::scan::file_scans::RowScan;
 use crate::store::scan::gather::{self, gather_selection};
 #[cfg(feature = "file-io")]
 use crate::store::scan::read_plan::ExactRead;
@@ -28,9 +28,6 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_buffer::Buffer;
 
-#[cfg(feature = "file-io")]
-use vortex_layout::scan::scan_builder::ScanBuilder;
-
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 
@@ -41,7 +38,7 @@ pub(in crate::store) enum BaseRead {
     Rows(ArrayRef),
     /// The restricted scan of the file, to run split by split.
     #[cfg(feature = "file-io")]
-    Scan(Box<ScanBuilder<ArrayRef>>),
+    Scan(Box<RowScan>),
 }
 
 impl BaseRead {
@@ -50,7 +47,7 @@ impl BaseRead {
         match self {
             BaseRead::Rows(rows) => Ok(rows),
             #[cfg(feature = "file-io")]
-            BaseRead::Scan(scan) => file_scans::read_all_rows(*scan).await,
+            BaseRead::Scan(scan) => scan.read_all().await,
         }
     }
 
@@ -62,7 +59,7 @@ impl BaseRead {
         match self {
             BaseRead::Rows(rows) => Ok(stream::iter(rechunk(rows, batch_rows)).boxed()),
             #[cfg(feature = "file-io")]
-            BaseRead::Scan(scan) => Ok(cut_each(file_scans::stream_rows(*scan)?, move |chunk| {
+            BaseRead::Scan(scan) => Ok(cut_each(scan.stream()?, move |chunk| {
                 rechunk(chunk, batch_rows)
             })),
         }

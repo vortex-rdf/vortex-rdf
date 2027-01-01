@@ -6,14 +6,14 @@
 //! compare's: a mask scan's masks ([`spread_mask`]), the typed loop's ids
 //! ([`spread_ids`]).
 //!
-//! A file-backed scan spreads its splits over the runtime's workers; an
-//! in-memory base has no splits, and its compares run synchronously under
-//! their readers (a pending residual's count, window or rows), so the
-//! helpers are scoped threads of the call rather than runtime tasks: a
-//! compare borrows the base, its selection and its equalities, and is over
-//! before it returns. A helper has none of its caller's thread-locals: what
-//! a morsel's compare records there (`observe!`) or reads (a test hook) is
-//! the helper's own.
+//! A file's filter spreads its splits over the runtime's workers where they
+//! pay (`file_scans`); an in-memory base has no splits, and its compares run
+//! synchronously under their readers (a pending residual's count, window or
+//! rows), so the helpers are scoped threads of the call rather than runtime
+//! tasks: a compare borrows the base, its selection and its equalities, and
+//! is over before it returns. A helper has none of its caller's
+//! thread-locals: what a morsel's compare records there (`observe!`) or
+//! reads (a test hook) is the helper's own.
 //!
 //! A morsel is a slice of the base, so a mask scan of every row, spread,
 //! gives up the compare of the whole base on its encodings that it runs

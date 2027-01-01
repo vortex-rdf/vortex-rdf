@@ -20,10 +20,12 @@ use vortex_rdf_encoded_search::WHOLE_RUN_MIN_ROWS;
 /// searches found are read point by point whatever their count, and so is a
 /// range within the point-read cap ([`point_sized`]) ([`PointRead`]); a
 /// wider range is read by one Vortex read, a slice of the component in
-/// memory and a scan of the child's range on file. A window of a range is
-/// read as the whole range is, so every window of a stream of it reads
-/// alike, and an in-memory stream reads a wider range ahead, a piece of
-/// whole windows at a time ([`ServedSpan::pieces`]).
+/// memory and a scan of the child's range on file. A file view's codes are
+/// the exception, read through the probes whatever the range
+/// (`ServedSpan::points`). A window of a range is read as the whole range
+/// is, so every window of a stream of it reads alike, and a stream reads a
+/// wider range ahead, a piece of whole windows at a time
+/// ([`ServedSpan::pieces`]).
 ///
 /// [`ServedSpan::read`]: super::ServedSpan::read
 /// [`ServedSpan::pieces`]: super::ServedSpan::pieces
@@ -59,8 +61,8 @@ impl RowsRead {
 pub(crate) enum PointRead {
     /// Kept rows: these positions of the index (ascending).
     At(Buffer<u64>),
-    /// One run of the index: a range within the point-read cap, or a window
-    /// of one.
+    /// One run of the index: a range within the point-read cap, or of any
+    /// width for a file view's codes, or a window of one.
     Run(Range<u64>),
     /// Runs of the index (ascending, disjoint, none empty): those a keep's
     /// searches found, or a window of them.

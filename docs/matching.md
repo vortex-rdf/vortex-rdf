@@ -456,7 +456,7 @@ The typed loop needs at least four blocks. A mask scan needs at least
 quarter block first. If no other scan is running, it can use up to seven
 helpers from a process-wide budget. Helpers yield between blocks when
 other scans need the threads. Set `VORTEX_RDF_SPREAD=0` to disable helpers.
-File scans use the runtime's workers instead.
+A file's filters [use the runtime's workers](file-format.md#scans) instead.
 
 **When does the comparison run?** The store [compares up to 8,192 rows
 immediately](../core/src/store/view/pending.rs#L41 "residual_selection").
@@ -576,9 +576,9 @@ Each stage in the code, and where the details are below:
 | Prelude | [`file.rs:39-41`](../core/src/store/query/matching/file.rs#L39-L41 "existing_filter") | [§7](#7-the-file-path) |
 | 1 · subject chunk probe and prefix | [`file.rs:42-49`](../core/src/store/query/matching/file.rs#L42-L49 "A bound subject on a sorted file"), [`locate_subject`](../core/src/store/query/matching/file.rs#L224), [`locate_subject_run`](../core/src/store/scan/subject_runs.rs#L23), [`narrow_subject_run`](../core/src/store/scan/subject_runs.rs#L46) | [§7.1](#71-subject-chunk-probe) |
 | 2 · secondary-index routing | [`file.rs:50-63`](../core/src/store/query/matching/file.rs#L50-L63 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L553) | [§8](#8-the-index-resolvers) |
-| 3 · pushed-down filter | [`file.rs:20-89`](../core/src/store/query/matching/file.rs#L20-L89 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L29) | [§7.3](#73-what-ends-up-on-the-view) |
-| 4 · selection and serve plan | [`file.rs:68-69`](../core/src/store/query/matching/file.rs#L68-L69 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L278) and [`file.rs:153-167`](../core/src/store/query/matching/file.rs#L153-L167 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L255), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L454) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
-| 5 · filter at sparse ids | [`file.rs:169-184`](../core/src/store/query/matching/file.rs#L169-L184 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L238) | [§7.3](#73-what-ends-up-on-the-view) |
+| 3 · pushed-down filter | [`file.rs:20-89`](../core/src/store/query/matching/file.rs#L20-L89 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L30) | [§7.3](#73-what-ends-up-on-the-view) |
+| 4 · selection and serve plan | [`file.rs:68-69`](../core/src/store/query/matching/file.rs#L68-L69 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L278) and [`file.rs:153-167`](../core/src/store/query/matching/file.rs#L153-L167 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L255), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L457) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
+| 5 · filter at sparse ids | [`file.rs:169-184`](../core/src/store/query/matching/file.rs#L169-L184 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L240) | [§7.3](#73-what-ends-up-on-the-view) |
 
 Why check sparse ids early? If only a few candidate rows fall in each
 file split, a point read can test just those rows. A scan would evaluate
@@ -622,7 +622,7 @@ bisects; the column's handle keeps them for later probes
 ### 7.2 Zone-map pruning
 
 When neither an index nor a subject search finds a range,
-[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L454)
+[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L457)
 checks the filter conditions against statistics, without reading rows.
 It returns the smallest range enclosing all candidate zones. A scan
 skips any gaps inside that range using the same zone masks.
@@ -666,7 +666,7 @@ the predicate column and keeps rows 0 and 2.
 - **Filter.** Combine the remaining bindings with any earlier filter
   using `AND`. Do not retest bindings the index resolved. For sparse
   ids (at most one per 256 rows in the affected splits), the reader can
-  [check code equalities immediately](../core/src/store/scan/file_reads.rs#L238 "point_filter_ids")
+  [check code equalities immediately](../core/src/store/scan/file_reads.rs#L240 "point_filter_ids")
   and drop the filter.
 - **Selection.** Intersect the incoming selection with any subject
   range and index ids. Without either, use the range from zone pruning
@@ -851,7 +851,7 @@ the two.
 
 | | `InMemoryServePlan` | `FileServePlan` |
 |---|---|---|
-| Acquisition | slice the component's `[start, end)` run, or point-read it through cached probes when ≤ 1,024 rows; a stream slices a wider run ahead, in pieces of whole chunks growing fourfold from the first chunk to 65,536 rows | a located run: [`component_point_rows`](../core/src/store/scan/file_reads.rs#L490) point reads when ≤ 1,024 rows, else a projected scan of exactly its row range, split by row count across the workers ([`FileServePlan::read`](../core/src/store/indexes/serve/file/scan.rs#L98)); unlocated: the pushed-down projected+filtered scan of the index child, or of the keys' located run filtered on the residual terms alone |
+| Acquisition | slice the component's `[start, end)` run, or point-read it through cached probes when ≤ 1,024 rows; a stream slices a wider run ahead, in pieces of whole chunks growing fourfold from the first chunk to 65,536 rows | a located run's codes: [read whole](../core/src/store/scan/file_reads.rs#L487 "component_run_codes") through the cached probes at any width, a stream's wider run ahead in the same pieces; its quads and rows: [`component_point_rows`](../core/src/store/scan/file_reads.rs#L526) point reads when ≤ 1,024 rows, else a projected scan of exactly its row range, split by row count so that the workers share the decode of its quads ([`FileServePlan::read`](../core/src/store/indexes/serve/file/scan.rs#L118)); unlocated: the pushed-down projected+filtered scan of the index child, or of the keys' located run filtered on the residual terms alone |
 | Constraints | implicit in the run's bounds (lead ± second key) | explicit `p`/`o`/`g` term equalities, bound lazily on first read |
 | Dropped at match time when | anything else narrowed the view (including a bound graph a residual scan compares; one checked inside the run keeps it, over the run's rows of the graph) | an earlier filter/selection exists, or a subject range applies |
 | Kept by | a window, keep, partition or chained match of the served view, narrowed, but a set of subjects located in the base, which drops it ([§6.4](#64-keeping-or-dropping-the-serve-plan)) | the same, its residual filter resolved |
@@ -864,7 +864,7 @@ copy decodes as `Default` because its object is a single string.
   pattern and fill in their known codes. In-memory code and row streams
   can do the same when slicing or gathering a copy.
 - **File scans** can read all four columns but decode only requested
-  code columns. A [file row read](../core/src/store/indexes/serve/file.rs#L268 "rows_at")
+  code columns. A [file row read](../core/src/store/indexes/serve/file.rs#L277 "rows_at")
   still needs all four.
 - **Base row ids** are separate. A chained match, partition or base
   gather can need the `rid` column. Counting known ranges does not.
@@ -995,9 +995,11 @@ needs it. All clones can reuse it.
 ### Reading a copy or an encoded base
 
 - A located copy run of up to 1,024 rows supports point reads. A larger
-  run can be sliced in memory or read by range on disk. If the file
-  reader could not locate the run, it can scan the index child with a
-  filter. A file-backed `TypedObject` row stream gathers from the base.
+  run is sliced in memory. On disk its codes are read whole through the
+  chunk probes, only the columns the pattern leaves free, and its quads
+  and rows by range. If the file reader could not locate the run, it can
+  scan the index child with a filter. A file-backed `TypedObject` row
+  stream gathers from the base.
 - For runs found by a keep, read each run of at least 64 rows as a
   block. Batch the shorter runs between them as point reads. On file,
   split the work by leaf so a batch unpacks each leaf once.
@@ -1028,7 +1030,7 @@ makes that choice per split. Stopping the stream early can avoid later
 splits.
 
 For example, every row that passes `p = 4` already has a known predicate.
-The reader can [fill in the constant](../core/src/store/scan/file_exprs.rs#L131 "CodeEqs")
+The reader can [fill in the constant](../core/src/store/scan/file_exprs.rs#L140 "CodeEqs")
 instead of reading `p` again. Point reads below 64 rows read all columns
 to avoid setting up constants. A [window](#152-window-size_capped-exists)
 can retain the [known codes](../core/src/store/view/file.rs#L70 "FileFilter")
@@ -1037,9 +1039,10 @@ even after resolving the filter.
 **One contiguous base run.** A code read of an unfiltered run, such as
 the rows for one subject, can [read the requested columns directly](../core/src/store/query/located/view.rs).
 It needs neither a row struct nor a split scan. On file these reads run
-on the polling task and [yield periodically](../core/src/store/scan/column_reads.rs)
-so the runtime can handle cancellation. In memory a resident primitive
-buffer can be sliced without copying.
+on the polling task. A one-shot read of a long run
+[yields periodically](../core/src/store/scan/column_reads.rs) so the
+runtime can handle cancellation. In memory a resident primitive buffer
+can be sliced without copying.
 
 ---
 
@@ -1080,7 +1083,7 @@ buffer can be sliced without copying.
 | `MASK_SCAN_MIN_MORSELS` | 16 | [`spread.rs`](../core/src/store/scan/spread.rs#L60) | the morsels from which a mask scan of one equality spreads; one of more equalities spreads from this many divided by them, rounded up, and from 2 at least |
 | `MAX_HELPERS` | 7 | [`spread.rs`](../core/src/store/scan/spread.rs#L141) | the most helper threads one spread compare leases, eight threads with its caller's |
 | `FIRST_PIECE_PART` | 4 | [`spread.rs`](../core/src/store/scan/spread.rs#L145) | the part of a morsel a spreading compare's caller answers alone before leasing helpers |
-| `FIRST_PIECE_ROWS` | 8192 | [`pieces.rs`](../core/src/store/scan/pieces.rs#L19) | the first piece of a residual compare left pending, of a file filter's early-exit loop, and of a window of an unlocated served file run's first rows, each piece after four times the one before; a compare over this many rows or fewer runs at once, at the match or at the keep that narrows it |
+| `FIRST_PIECE_ROWS` | 8192 | [`pieces.rs`](../core/src/store/scan/pieces.rs#L20) | the first piece of a residual compare left pending, of a file filter's early-exit loop, and of a window of an unlocated served file run's first rows, each piece after four times the one before; a compare over this many rows or fewer runs at once, at the match or at the keep that narrows it |
 | `CHAIN_MIN_ROWS` | 1024 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L297) | the narrowest pending run whose match, built for its rows or a probe's keeps, names its pattern, so that a match chained on its view is one match of both patterns, and a subject set kept on a by-reference run is located in the base ([§10](#10-chained-matches)) |
 | `ROWS_PER_SEARCHED_CODE` | 750 | [`located/aggregate.rs`](../core/src/store/query/located/aggregate.rs#L198) | the rows a code from which a sorted run's value counts are taken from its boundaries: a search a code, about 0.65 µs, costs less than a pass over its rows, about 0.9 ns each ([§15.6](#156-a-columns-bounds-and-value-counts)) |
 
@@ -1315,7 +1318,7 @@ can reuse the resolved selection.
 | Reference run with other keeps | Use fixed codes or [sorted ids](../core/src/store/query/keep/reference.rs#L127 "ids_read") where possible. A read can otherwise use the pattern's [located run](../core/src/store/query/keep/reference.rs#L146 "pattern_kept") or resolve its ids first. |
 | Sorted base range | Search the target column if every earlier key is constant. For example, search `p` inside one subject, or `o` inside one `(s, p)` pair. |
 | Subject keep on scattered ids | Search the sorted subject column and intersect the resulting runs with those ids. |
-| Sparse file selection | [Point reads](../core/src/store/scan/file_reads.rs#L286 "kept_point_ids") can check a pending filter and then test up to 4,096 candidates at a density of at most one per 256 rows in the affected splits. |
+| Sparse file selection | [Point reads](../core/src/store/scan/file_reads.rs#L288 "kept_point_ids") can check a pending filter and then test up to 4,096 candidates at a density of at most one per 256 rows in the affected splits. |
 | Predicate or object with its own index | [List the rows](../core/src/store/query/keep/listed.rs#L28 "listed_keep") if cheaper than testing the selection. |
 | Other cases | Test the selected rows in one pass, preserving base order. |
 
@@ -1434,19 +1437,20 @@ the entire run once if at least a quarter of it is requested. Later
 pages reuse that decode.
 
 If a file run's width is unknown, for example because of a remaining
-graph check, the [first page](../core/src/store/indexes/serve/file/run.rs#L181 "first_rows")
+graph check, the [first page](../core/src/store/indexes/serve/file/run.rs#L178 "first_rows")
 starts with 8,192 rows and grows the pieces fourfold. A page with an
 offset resolves the whole run once. The plan retains either one
 continuous range or the matching positions. A
-[count](../core/src/store/indexes/serve/file/run.rs#L264 "count")
+[count](../core/src/store/indexes/serve/file/run.rs#L262 "count")
 can check the residual columns without reading ids. A
-[capped count](../core/src/store/indexes/serve/file/run.rs#L285 "count_capped")
+[capped count](../core/src/store/indexes/serve/file/run.rs#L282 "count_capped")
 can stop after the first piece that reaches its cap.
 
 **Filtered base rows.** In memory, the reader can skip zones by
 [counting their matches](#63-residual-column-filtering). On file,
-it consumes splits in file order even when workers evaluate several
-at once. Small limits use [growing pieces](../core/src/store/scan/pieces.rs#L29 "growing_pieces")
+it consumes splits in file order, even where more than 42 of them make
+[workers evaluate several](file-format.md#scans) at once.
+Small limits use [growing pieces](../core/src/store/scan/pieces.rs#L30 "growing_pieces")
 within each split, so a successful `exists()` need not scan the split
 to the end. Full counts have no ordering requirement and can add split
 counts as they finish.
@@ -1842,7 +1846,7 @@ follows the distinct codes, not the rows.
 On a file-backed store both reads yield to the runtime as they go, for a
 mapped file's segments never keep one waiting: a pass between chunks, once it
 has passed 65,536 rows since its last yield
-([`paced`](../core/src/store/scan/column_reads.rs#L132)), whether the chunks are
+([`paced`](../core/src/store/scan/column_reads.rs#L136)), whether the chunks are
 a located run's or the general match's, and the boundaries between codes, each
 code counted as `ROWS_PER_SEARCHED_CODE` rows. A cancel raced with the read
 lands there, and its worker runs other tasks. The rows a pass counts are the
