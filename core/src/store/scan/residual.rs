@@ -10,8 +10,11 @@
 //! - by zones where the zones are classed: "none" zones skipped, "all"
 //!   zones taken and mixed ones compared, a count's mixed zones counted
 //!   unread from a record or the column's encoding where they can be, as
-//!   are the zones a window skips; a window or a walk reads the zones in
-//!   runs that grow in the rows they read ([`growing_runs`]);
+//!   are the zones a window skips; a window, a capped count or a walk reads
+//!   one zone at a time, its matches found on the columns' encodings
+//!   ([`ZoneSearch`]), or where they can't be (string columns, rows listed
+//!   by id), a window and a walk read runs of zones that grow in the rows
+//!   they read ([`growing_runs`]);
 //! - in growing pieces where they are not (zones off, or no zone map), each
 //!   piece compared, skipping the zones whose bounds rule a value out.
 //!
@@ -43,9 +46,11 @@ use crate::store::schema::RowId;
 use crate::store::view::selection::{RowSelection, SelectedRows};
 use crate::zone_stats::zone_set::{ZoneClass, ZonePart, ZoneSet};
 use compare::{compared, component_compared};
+use search::ZoneSearch;
 
 mod compare;
 mod count;
+mod search;
 mod statistics;
 
 pub(crate) use compare::mask_for;
@@ -158,11 +163,13 @@ impl ResidualCompare<'_> {
         self.selection.len(self.len())
     }
 
-    /// The parts of the selection's `span` a count takes, in table order:
-    /// its zones' rows with their classes, or growing pieces of it, a zone's
-    /// rows first and four times as many each after, or every row when no
-    /// more than `want` are selected, as no count or window of `want` rows
-    /// could stop short of them.
+    /// The parts of the selection's `span` that a count takes, or a read that
+    /// finds its zones' matches by a search
+    /// ([`part_matches`](Self::part_matches)), in table order: its zones'
+    /// rows with their classes, or growing pieces of it, a zone's rows first
+    /// and four times as many each after, or every row when no more than
+    /// `want` are selected, as no count or window of `want` rows could stop
+    /// short of them.
     fn parts(&self, span: Range<u64>, want: usize) -> Box<dyn Iterator<Item = Part<'_>> + '_> {
         let rows = self.selected_rows();
         let len = self.len();
@@ -195,12 +202,40 @@ impl ResidualCompare<'_> {
         }
     }
 
-    /// The parts a read of the selection's `span` takes, in table order,
-    /// each read whole: its zones in runs, each reading a zone's rows first
-    /// and four times as many each after ([`growing_runs`]), where a zone no
-    /// row of which can match reads none and starts or ends no run; or the
-    /// pieces a count takes ([`parts`](Self::parts)), cut from the
-    /// selection's first row.
+    /// The matches of the selection's `span` part by part, in table order,
+    /// each part read when it is asked for, for a read of `want` rows that
+    /// stops where it has them: a zone at a time where a zone's matches are
+    /// found on the columns' encodings ([`zone_search`](Self::zone_search)),
+    /// else as [`reads`](Self::reads) cuts the span.
+    fn part_matches(
+        &self,
+        span: Range<u64>,
+        want: usize,
+    ) -> impl Iterator<Item = Result<RowSelection>> + '_ {
+        let mut search = self.zone_search();
+        let parts = match &search {
+            Some(_) => self.parts(span, want),
+            None => self.reads(span, want),
+        };
+        parts.map(move |part| self.matched(&part, search.as_mut()))
+    }
+
+    /// The search for a zone's matches on the columns' encodings, where the
+    /// zones are classed, the selection is a run and every equality can be
+    /// searched for ([`ZoneSearch::of`]).
+    fn zone_search(&self) -> Option<ZoneSearch<'_>> {
+        match (self.classes, self.selected_rows()) {
+            (Classes::Zoned(_), SelectedRows::Run(_)) => ZoneSearch::of(self.table, self.eqs),
+            _ => None,
+        }
+    }
+
+    /// The parts a read of the selection's `span` takes where its zones are
+    /// compared, in table order, each read whole: its zones in runs, each
+    /// reading a zone's rows first and four times as many each after
+    /// ([`growing_runs`]), where a zone no row of which can match reads none
+    /// and starts or ends no run; or the pieces a count takes
+    /// ([`parts`](Self::parts)), cut from the selection's first row.
     fn reads(&self, span: Range<u64>, want: usize) -> Box<dyn Iterator<Item = Part<'_>> + '_> {
         let Classes::Zoned(set) = self.classes else {
             return self.parts(span, want);
@@ -264,10 +299,11 @@ impl ResidualCompare<'_> {
     /// The matches `offset..offset + limit`, in table order: the zones
     /// whose matches all lie before the window skipped by their counts
     /// ([`skipped`](Self::skipped)), then the matches read from the zone
-    /// holding its first on, a part at a time ([`reads`](Self::reads)),
-    /// until the window is full. A part read is counted by its compare
-    /// alone, which finds its matches, or none, for about a count's cost. A
-    /// window of no rows reads nothing.
+    /// holding its first on, a part at a time
+    /// ([`part_matches`](Self::part_matches)), until the window is full. No
+    /// later part is counted before it is read, as finding its matches, or
+    /// none, costs about what a count does. A window of no rows reads
+    /// nothing.
     pub(crate) fn window(&self, offset: usize, limit: usize) -> Result<Buffer<RowId>> {
         let Some(span) = span(&self.selected_rows()) else {
             return Ok(Buffer::empty());
@@ -275,11 +311,11 @@ impl ResidualCompare<'_> {
         let want = offset.saturating_add(limit);
         let mut cursor = WindowCursor::new(offset, Some(limit));
         let from = self.skipped(span.clone(), want, &mut cursor);
-        for part in self.reads(from..span.end, want) {
-            if cursor.is_full() {
-                break;
-            }
-            cursor.take(&selected_ids(&self.matched(&part)?, self.len()));
+        let mut parts = self.part_matches(from..span.end, want);
+        while !cursor.is_full()
+            && let Some(matches) = parts.next()
+        {
+            cursor.take(&selected_ids(&matches?, self.len()));
         }
         Ok(Buffer::from(cursor.into_rows()))
     }
@@ -308,9 +344,9 @@ impl ResidualCompare<'_> {
     }
 
     /// The matches part by part, in table order, each handed to `take`
-    /// until it answers `false`: the parts a read of `want` rows takes
-    /// ([`reads`](Self::reads)), each read whole. A part with no match is
-    /// handed on all the same, for `take` to decide.
+    /// until it answers `false`, as a read of `want` rows takes them
+    /// ([`part_matches`](Self::part_matches)). A part with no match is handed
+    /// on all the same, for `take` to decide.
     pub(crate) fn walk(
         &self,
         want: usize,
@@ -319,8 +355,8 @@ impl ResidualCompare<'_> {
         let Some(span) = span(&self.selected_rows()) else {
             return Ok(());
         };
-        for part in self.reads(span, want) {
-            if !take(self.matched(&part)?)? {
+        for matches in self.part_matches(span, want) {
+            if !take(matches?)? {
                 break;
             }
         }
@@ -337,8 +373,13 @@ impl ResidualCompare<'_> {
         }
     }
 
-    /// A part's matches, read: none, every row, or those the compare keeps.
-    fn matched(&self, part: &Part<'_>) -> Result<RowSelection> {
+    /// A part's matches, read: none, every row, or those a compare keeps, a
+    /// mixed zone's found by `search` where the walk has one.
+    fn matched(
+        &self,
+        part: &Part<'_>,
+        search: Option<&mut ZoneSearch<'_>>,
+    ) -> Result<RowSelection> {
         match part {
             Part::Zone {
                 class: ZoneClass::None,
@@ -353,7 +394,13 @@ impl ResidualCompare<'_> {
                 class: ZoneClass::Mixed { unsettled },
                 selected,
                 ..
-            } => self.compare(selected.clone(), *unsettled),
+            } => match (search, selected.as_rows(self.len())) {
+                (Some(search), SelectedRows::Run(run)) => {
+                    self.observe_searched(run.len());
+                    Ok(search.find(run, *unsettled))
+                }
+                _ => self.compare(selected.clone(), *unsettled),
+            },
             Part::Zones { set, selected } => self.rows_by(set, selected.clone()),
             Part::Piece { bounds, selected } => {
                 observe!(ResidualPiece(selected.len(self.len())));
@@ -434,6 +481,17 @@ impl ResidualCompare<'_> {
         compared(self.table, selection, &eqs, self.work(), self.t)
     }
 
+    /// The test events of `_rows` rows of a zone compared by a search of
+    /// their columns' encodings.
+    fn observe_searched(&self, _rows: usize) {
+        observe!(ZoneSearched(_rows as u64));
+        if self.table.component {
+            observe!(ComponentChecked(_rows as u64));
+        } else {
+            observe!(ResidualCompared(_rows as u64));
+        }
+    }
+
     /// The test event of a part taken uncompared, of the base's rows.
     fn observe_taken(&self, _part: &RowSelection) {
         if !self.table.component {
@@ -467,15 +525,18 @@ impl ResidualCompare<'_> {
     }
 }
 
-/// The equalities of `eqs` whose bits `bits` sets, in order; an equality
-/// past the 32 bits, which no zone settles, is always picked.
+/// Whether `bits` picks the equality at `place`; one past the 32 bits, which
+/// no zone settles, is always picked.
+fn picks(bits: u32, place: usize) -> bool {
+    1u32.checked_shl(place as u32)
+        .is_none_or(|bit| bits & bit != 0)
+}
+
+/// The equalities of `eqs` that `bits` picks ([`picks`]), in order.
 fn picked(eqs: &[(&'static str, Scalar)], bits: u32) -> Vec<(&'static str, Scalar)> {
     eqs.iter()
         .enumerate()
-        .filter(|(i, _)| {
-            1u32.checked_shl(*i as u32)
-                .is_none_or(|bit| bits & bit != 0)
-        })
+        .filter(|&(place, _)| picks(bits, place))
         .map(|(_, eq)| eq.clone())
         .collect()
 }

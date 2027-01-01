@@ -1,13 +1,13 @@
 //! The zone tests, and the one fixture layer they share. Zone maps and
 //! their statistics, written into store files and kept in memory, and the
 //! reads they decide: located runs (`located`), the in-memory residual
-//! (`residual`, `pending_residual`, `bounds`), index runs checked inside
-//! their component (`component_runs`, `component_zones`), reference
-//! indexes' graph column (`reference_graphs`), file counts (`file_counts`),
-//! lookup keeps of a served run bound to a graph (`graph_lookups`),
-//! the recorded graphs (`value_counts`), the keep passes, of a view in
-//! base order (`keeps`) and of a served one (`served_keeps`), and the
-//! string layouts' zone maps (`string_zones`).
+//! (`residual`, `pending_residual`, `zone_walks`, `bounds`), index runs
+//! checked inside their component (`component_runs`, `component_zones`),
+//! reference indexes' graph column (`reference_graphs`), file counts
+//! (`file_counts`), lookup keeps of a served run bound to a graph
+//! (`graph_lookups`), the recorded graphs (`value_counts`), the keep
+//! passes, of a view in base order (`keeps`) and of a served one
+//! (`served_keeps`), and the string layouts' zone maps (`string_zones`).
 //!
 //! The layer: the zone-quads stores ([`Graphs`], [`zone_quads`],
 //! [`zone_stores`]) and their files, each [`ZoneFile`] written once per
@@ -78,6 +78,7 @@ mod served_checks;
 mod served_keeps;
 mod string_zones;
 mod value_counts;
+mod zone_walks;
 
 /// Rows of each run of a [`zone_quads`] store.
 const RUN: usize = 40_000;

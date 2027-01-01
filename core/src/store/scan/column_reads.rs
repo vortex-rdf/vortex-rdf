@@ -4,19 +4,19 @@
 //! positions ([`take_codes`]), the leaves those span ([`leaves_holding`]),
 //! and which of a set of ids a sorted run of the column lists
 //! ([`listed_in`]); and the pacing of a read made of many, over a stream of
-//! chunks ([`paced`]) or a loop of searches ([`Yields`]). They know nothing
-//! of patterns: a located run reads its tables' columns through them, and a
-//! served view its index's. A mapped file's segments never keep a read
-//! waiting, so the read of a long run yields to the runtime every
-//! [`YIELD_ROWS`] rows it decodes.
+//! chunks ([`paced`]), a loop of searches or the pieces of a keep's pass
+//! ([`Yields`]). They know nothing of patterns: a located run reads its
+//! tables' columns through them, and a served view its index's. A mapped
+//! file's segments never keep a read waiting, so the read of a long run
+//! yields to the runtime every [`YIELD_ROWS`] rows it decodes.
 
 use std::ops::Range;
 use std::sync::Arc;
 
 use futures::stream::BoxStream;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
-use vortex_array::VortexSessionExecute as _;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::{ArrayRef, VortexSessionExecute as _};
 use vortex_buffer::Buffer;
 use vortex_layout::segments::SegmentSource;
 use vortex_rdf_encoded_search::ColumnChunks;
@@ -160,9 +160,10 @@ pub(crate) fn paced_codes(chunks: CodeChunkStream) -> CodeChunkStream {
 /// read in place through that leaf's probe, found once, at most
 /// [`YIELD_ROWS`] rows between yields, appended to one list as the probes
 /// read them ([`LeafRows::extend_into`]), the list never allocated zeroed;
-/// a leaf whose encoding declines its probe taken on its own. A take of a
-/// run's positions costs more at every length: Vortex's decodes each chunk
-/// it touches into scratch, then gathers from there.
+/// the rows of a leaf whose encoding declines its probe sliced out of it and
+/// decoded ([`ColumnChunks::leaf_slice`]). A take of a run's positions costs
+/// more at every length: Vortex's decodes each chunk it touches into
+/// scratch, then gathers from there.
 ///
 /// [`LeafRows::extend_into`]: vortex_rdf_encoded_search::LeafRows::extend_into
 pub(crate) async fn read_codes(
@@ -190,9 +191,8 @@ pub(crate) async fn read_codes(
             None => {
                 yields.pace().await;
                 observe!(LocatedVortexRead(leaf_end - from));
-                let ids: Vec<u64> = (from..leaf_end).collect();
-                let taken = taken_codes(column, &ids, source, session).await?;
-                codes.extend_from_slice(&taken);
+                let slice = column.leaf_slice(from..leaf_end, source, session).await?;
+                codes.extend_from_slice(&decoded_codes(slice)?);
                 yields.count(leaf_end - from);
                 from = leaf_end;
             }
@@ -209,10 +209,10 @@ const CODE_PIECE_ROWS: u64 = 8192;
 /// The codes of `column` at `rows`, a run of any length, handed to `piece`
 /// in order, each piece beside its first row: read as [`read_codes`] reads
 /// them, yields included, but at most [`CODE_PIECE_ROWS`] at a time into one
-/// small buffer the pieces share, and a leaf whose encoding declines its
-/// probe handed on whole, as it is taken. For a reader that keeps a part of
-/// a long run's codes, or none: the whole run's buffer would be allocated
-/// and filled only to be dropped.
+/// small buffer the pieces share, and the rows of a leaf whose encoding
+/// declines its probe handed on at once, as they are decoded. For a reader
+/// that keeps a part of a long run's codes, or none: the whole run's buffer
+/// would be allocated and filled only to be dropped.
 pub(crate) async fn read_code_pieces(
     column: &ColumnChunks,
     rows: Range<u64>,
@@ -240,8 +240,8 @@ pub(crate) async fn read_code_pieces(
             None => {
                 yields.pace().await;
                 observe!(LocatedVortexRead(leaf_end - from));
-                let ids: Vec<u64> = (from..leaf_end).collect();
-                piece(from, &taken_codes(column, &ids, source, session).await?);
+                let slice = column.leaf_slice(from..leaf_end, source, session).await?;
+                piece(from, &decoded_codes(slice)?);
                 yields.count(leaf_end - from);
                 from = leaf_end;
             }
@@ -309,9 +309,13 @@ async fn taken_codes(
     source: &Source,
     session: &VortexSession,
 ) -> Result<Buffer<TermCode>> {
-    let taken = column.take(rows, source, session).await?;
+    decoded_codes(column.take(rows, source, session).await?)
+}
+
+/// The codes `values` holds in any encoding, a take's or a slice's.
+fn decoded_codes(values: ArrayRef) -> Result<Buffer<TermCode>> {
     let mut ctx = VORTEX_SESSION.create_execution_ctx();
-    let prim = taken.execute::<PrimitiveArray>(&mut ctx)?;
+    let prim = values.execute::<PrimitiveArray>(&mut ctx)?;
     Ok(prim.into_buffer::<TermCode>())
 }
 

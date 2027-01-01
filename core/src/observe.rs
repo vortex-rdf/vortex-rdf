@@ -99,10 +99,10 @@ pub(crate) enum Event {
     // ── Matching ─────────────────────────────────────────────────────────
     /// An in-memory index component's `rid` column decoded, this many rows.
     RidsDecoded(usize),
-    /// An index's `rid` column read at this many rows a narrowing of a
-    /// served view keeps, rather than its run's whole column: in memory
-    /// through the component's probe, on file off the child's chunks at
-    /// those rows.
+    /// An index's `rid` column read at this many rows of a served view for a
+    /// narrowing of it, rather than whole: in memory at the rows it keeps,
+    /// through the component's probe; on file at the rows it reads to test
+    /// or to take, those of each piece beside its codes.
     RidsRead(usize),
     /// A pending selection's ids sorted into base order, this many: a
     /// `LazyRowIds` filling its sorted cache.
@@ -147,7 +147,8 @@ pub(crate) enum Event {
     /// A served view's codes read off its copy straight into code buffers,
     /// point by point on file or in memory, or decoded off a slice or take of
     /// an in-memory view's index component: the copy's columns read, those
-    /// asked that its terms do not pin.
+    /// asked that its terms do not pin, or those a file view's keep pass
+    /// reads a piece of its rows in, its row ids among them.
     ServedCodesRead(Vec<&'static str>),
     /// The columns of a chunk a served read hands its decode, by the chunk's
     /// own field names: what the read took off the copy (a file plan's scan
@@ -397,9 +398,9 @@ pub(crate) enum Event {
     /// stream's chunk: this many rows of the run, before its checks.
     LocatedBlock(u64),
     /// A located run's codes read by Vortex instead of through probes, this
-    /// many rows of one column: in memory those of a run past the point-read
-    /// cap, sliced and decoded; on file those of a leaf whose encoding
-    /// declines its probe, taken.
+    /// many rows of one column sliced and decoded: in memory those of a run
+    /// past the point-read cap, on file those of a leaf whose encoding
+    /// declines its probe.
     LocatedVortexRead(u64),
     /// A located run's codes on file at more ids than a point read takes,
     /// read by one Vortex take of the leaves holding them: this many ids
@@ -409,6 +410,10 @@ pub(crate) enum Event {
     /// run's rows of a mixed zone counted on the checked column's encoding,
     /// this many rows.
     ZoneCounted(u64),
+    /// An in-memory residual's or a checked in-memory index run's rows of a
+    /// mixed zone searched for its matches on the checked columns' encodings,
+    /// this many rows.
+    ZoneSearched(u64),
     /// A located run's, an in-memory residual's, a checked in-memory index
     /// run's or a file filter's count's mixed zone of this many rows counted
     /// from the checked column's recorded values, unread.

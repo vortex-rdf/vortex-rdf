@@ -274,8 +274,8 @@ async fn write_chunked_reference_store_file(
 /// written in `chunk_rows`-row flat leaves too; with `flat_dictionary` its
 /// dictionary child is one flat struct leaf, a shape the file-backed
 /// dictionary declines, so a mapped open holds the dictionary resident. With
-/// `unprobed`, a primary column is written in a shape the chunk probes
-/// decline ([`Unprobed`]).
+/// `unprobed`, one column is written in a shape the chunk probes decline
+/// ([`Unprobed`]).
 async fn write_chunked_store(
     quads: &[Quad],
     chunk_rows: usize,
@@ -322,13 +322,22 @@ async fn write_chunked_store(
         // columns.
         for component in index.components(IndexInput::Codes(&codes)).unwrap() {
             let rows = component.rows().unwrap().clone().into_array();
-            let cut: Vec<vortex_array::ArrayRef> = (0..rows.len())
+            let mut cut: Vec<vortex_array::ArrayRef> = (0..rows.len())
                 .step_by(chunk_rows)
                 .map(|start| {
                     rows.slice(start..(start + chunk_rows).min(rows.len()))
                         .unwrap()
                 })
                 .collect();
+            if let Some(Unprobed::IndexLeaf {
+                component: name,
+                column,
+                leaf,
+            }) = unprobed
+                && component.identity.name == name
+            {
+                cut[leaf] = with_pco_column(cut[leaf].clone(), column);
+            }
             let mut write = component.to_write().unwrap();
             write.source = std::sync::Arc::new(BufferedComponentSource::try_new(cut).unwrap());
             write.strategy = std::sync::Arc::new(StructStrategy::new(
@@ -339,10 +348,12 @@ async fn write_chunked_store(
         }
     }
     let primary: std::sync::Arc<dyn vortex_layout::LayoutStrategy> = match unprobed {
-        None | Some(Unprobed::LastChunk(_)) => std::sync::Arc::new(StructStrategy::new(
-            std::sync::Arc::new(FlatLayoutStrategy::default()),
-            std::sync::Arc::new(leaves),
-        )),
+        None | Some(Unprobed::LastChunk(_) | Unprobed::IndexLeaf { .. }) => {
+            std::sync::Arc::new(StructStrategy::new(
+                std::sync::Arc::new(FlatLayoutStrategy::default()),
+                std::sync::Arc::new(leaves),
+            ))
+        }
         Some(Unprobed::Column(column)) => {
             use vortex_layout::layouts::dict::writer::DictStrategy;
             use vortex_layout::layouts::table::TableStrategy;
@@ -400,8 +411,8 @@ async fn write_chunked_store(
     temp_store_file(&bytes)
 }
 
-/// A primary column [`write_chunked_store`] writes in a shape the chunk
-/// probes decline.
+/// A column [`write_chunked_store`] writes in a shape the chunk probes
+/// decline: a primary one, or an index child's.
 #[derive(Clone, Copy)]
 enum Unprobed<'a> {
     /// The column, as a dictionary whose codes are a dictionary again: it
@@ -411,6 +422,14 @@ enum Unprobed<'a> {
     /// ([`with_pco_column`]): the column has chunk probes, and a search finds
     /// that the last chunk has none only when it reaches it.
     LastChunk(&'a str),
+    /// Leaf `leaf` of the `column` of the index child `component` alone,
+    /// pcodec-compressed too: a read finds that it has no probe only when its
+    /// rows reach it.
+    IndexLeaf {
+        component: &'a str,
+        column: &'a str,
+        leaf: usize,
+    },
 }
 
 /// `bytes` written to `store.vortex` in a fresh temp dir, handing back the dir
@@ -618,6 +637,15 @@ fn probe_binds(rec: &Recorder) -> (usize, usize) {
 fn rids_decoded(rec: &Recorder) -> usize {
     rec.rows(|e| match e {
         Event::RidsDecoded(rows) => Some(*rows),
+        _ => None,
+    })
+}
+
+/// The copy's columns each read of a served view's codes, or of a file
+/// view's keep pass, took off it, in order.
+fn served_codes_read(rec: &Recorder) -> Vec<Vec<&'static str>> {
+    rec.picked(|e| match e {
+        Event::ServedCodesRead(columns) => Some(columns.clone()),
         _ => None,
     })
 }

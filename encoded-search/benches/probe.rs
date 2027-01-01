@@ -308,6 +308,28 @@ fn count_eq_probe(bencher: Bencher, shape: &str) {
         });
 }
 
+/// The same needles' matches as bits, each needle's in every window by one
+/// search (`SortedProbe::eq_search`).
+#[divan::bench(args = COUNT_SHAPES)]
+fn eq_search_probe(bencher: Bencher, shape: &str) {
+    let fixture = count_fixture(shape);
+    let probe = SortedProbe::resolve(&fixture.encoded).unwrap();
+    let needles: Vec<u32> = needles(&fixture.data).into_iter().take(20).collect();
+    let windows = fixture.data.len() / COUNT_WINDOW;
+    bencher
+        .counter(ItemsCount::new(needles.len() * windows))
+        .bench(|| {
+            let mut bits = [0; COUNT_WINDOW / 64];
+            for &needle in &needles {
+                let mut search = probe.eq_search(u64::from(needle));
+                for w in 0..windows {
+                    search.set_bits(w * COUNT_WINDOW, COUNT_WINDOW, &mut bits);
+                }
+            }
+            bits
+        });
+}
+
 /// The same counts through Vortex's own kernels: each window sliced, compared
 /// to the needle (`eq(root(), lit(needle))`) and its true values counted.
 #[divan::bench(args = COUNT_SHAPES)]
