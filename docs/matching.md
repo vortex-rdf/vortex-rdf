@@ -1099,7 +1099,7 @@ resident primitive buffer can be sliced without copying.
 | `FIRST_PIECE_PART` | 4 | [`spread.rs`](../core/src/store/scan/spread.rs#L145) | the part of a morsel a spreading compare's caller answers alone before leasing helpers |
 | `FIRST_PIECE_ROWS` | 8192 | [`pieces.rs`](../core/src/store/scan/pieces.rs#L21) | the first piece of a residual compare left pending, of a file filter's early-exit loop, of a window of an unlocated served file run's first rows, and of the pass a window or capped count of a kept served view runs, each piece after four times the one before (a pass up to the most rows it reads at once); a compare over this many rows or fewer runs at once, at the match or at the keep that narrows it |
 | `CHAIN_MIN_ROWS` | 1024 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L297) | the narrowest pending run whose match, built for its rows or a probe's keeps, names its pattern, so that a match chained on its view is one match of both patterns, and a subject set kept on a by-reference run is located in the base ([§10](#10-chained-matches)) |
-| `ROWS_PER_SEARCHED_CODE` | 750 | [`located/aggregate.rs`](../core/src/store/query/located/aggregate.rs#L198) | the rows a code from which a sorted run's value counts are taken from its boundaries: a search a code, about 0.65 µs, costs less than a pass over its rows, about 0.9 ns each ([§15.6](#156-a-columns-bounds-and-value-counts)) |
+| `ROWS_PER_SEARCHED_CODE` | 750 | [`located/aggregate.rs`](../core/src/store/query/located/aggregate.rs#L193) | the rows a code from which a sorted run's value counts are taken from its boundaries: a search a code, about 0.65 µs, costs less than a pass over its rows, about 0.9 ns each ([§15.6](#156-a-columns-bounds-and-value-counts)) |
 
 The point-read thresholds (`LOCATED_POINT_READ_MAX_ROWS`,
 `SCATTERED_POINT_READ_MAX_ROWS`, `EAGER_RID_READ_MAX_ROWS`, `POINT_READ_ROWS`,
@@ -1792,9 +1792,9 @@ Otherwise the first of these that applies answers:
 | The probe and the column | Read | Cost |
 |---|---|---|
 | the pattern binds the column, to a term or a code, or a keep of one code bound to it does ([§15.1](#combining-keeps)) | `count_probe` of the window cut to one row: the bound code twice where that row is there | the count's, as far as the window's first row, beside the lookup of a term |
-| a sorted table's run with nothing left to check, the column the one it sorts, the key after its bound prefix (`o` of `?p??` in `index:posg`, `p` of `s???` and `o` of `sp??` in the quad table) | the codes at the two ends of the window ([`RunEnds`](../core/src/store/query/located/aggregate.rs#L229)) | the searches that locate the run, and two rows of one column, whatever the run's length |
+| a sorted table's run with nothing left to check, the column the one it sorts, the key after its bound prefix (`o` of `?p??` in `index:posg`, `p` of `s???` and `o` of `sp??` in the quad table) | the codes at the two ends of the window ([`end_codes`](../core/src/store/query/located/aggregate.rs#L215)) | the searches that locate the run, and two rows of one column, whatever the run's length |
 | a reference run with nothing left to check over a base sorted by subject, the column `s` | the row ids at the two ends of the window, then the subjects at those two rows | the same, and two row ids |
-| anything else | a pass over that column alone ([`bounds`](../core/src/store/query/batch/column_pass.rs#L16)), in chunks of 65,536 rows ([`PASS_ROWS`](../core/src/store/query/located/aggregate.rs#L26)): a located run's, as `probe_code_chunks` streams it, or the general match's view's | every row of the window, one column of it, beside the checks and keeps that find the rows |
+| anything else | a pass over that column alone ([`bounds`](../core/src/store/query/batch/column_pass.rs#L16)), in chunks of 65,536 rows ([`PASS_ROWS`](../core/src/store/query/located/aggregate.rs#L25)): a located run's, as `probe_code_chunks` streams it, or the general match's view's | every row of the window, one column of it, beside the checks and keeps that find the rows |
 
 A probe's terms are looked up as codes only on a view a located run can read,
 one that selects every row. On a view narrowed to some rows, or with locating
@@ -1817,7 +1817,7 @@ first window its first rows fill asks nothing. A keep left to test, a check
 its rows decide, or a list of rows merged from another index takes the pass.
 
 A reference index has ends for subjects alone
-([`ends_in`](../core/src/store/query/located/aggregate.rs#L208)).
+([`ascends_in`](../core/src/store/query/located/aggregate.rs#L202)).
 `index:ref-p` lists a predicate's rows by row id, which is the quad table's
 order: over a base sorted by subject the run's first row holds the least
 subject and its last the greatest, but its objects start again with each
@@ -1838,11 +1838,11 @@ probe's rows are passed over:
 
 | The run and the column | Read | Cost |
 |---|---|---|
-| a sorted table's run with nothing left to check, the column the one it sorts, of `ROWS_PER_SEARCHED_CODE` (750) rows or more for each code it may hold | from the window's first position, the end of the code's rows by a search of the rest of the window, then the code there, to the window's end ([`counts`](../core/src/store/query/located/aggregate.rs#L264)) | a search and a row a code, whatever the rows |
+| a sorted table's run with nothing left to check, the column the one it sorts, of `ROWS_PER_SEARCHED_CODE` (750) rows or more for each code it may hold | from the window's first position, the end of the code's rows by a search of the rest of the window, then the code there, to the window's end ([`searched_counts`](../core/src/store/query/located/aggregate.rs#L246)) | a search and a row a code, whatever the rows |
 | anything else, a reference run's subjects too | a pass over that column alone ([`value_counts`](../core/src/store/query/batch/column_pass.rs#L34)), in chunks of 65,536 rows | every row of the window, one column of it, beside the checks and keeps that find the rows |
 
 The codes a run may hold are not counted first, but bounded
-([`counts_at_boundaries`](../core/src/store/query/located/aggregate.rs#L137)):
+([`counts_at_boundaries`](../core/src/store/query/located/aggregate.rs#L133)):
 by the window's rows, by the codes from the one at its first position to the
 one at its last, and, for `s` or `o` under a bound predicate, by the subjects
 or objects the store counts for that predicate, where it holds the counts. A

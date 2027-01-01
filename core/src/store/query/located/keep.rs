@@ -153,7 +153,7 @@ impl RowTest<'_> {
     }
 }
 
-impl LocatedRun {
+impl<'a> LocatedRun<'a> {
     /// The run narrowed by `probe`'s keeps, planned together as
     /// [`keep_many`](VortexRdfStore::keep_many) plans a list: settled first
     /// by `store`'s bounds ([`settled_keeps`](VortexRdfStore::settled_keeps)),
@@ -192,7 +192,7 @@ impl LocatedRun {
     /// rows alone.
     pub(super) async fn keep(
         &mut self,
-        store: &VortexRdfStore,
+        store: &'a VortexRdfStore,
         probe: &Probe,
         every_row: EveryRow,
     ) -> Result<RunKept> {
@@ -219,7 +219,7 @@ impl LocatedRun {
         // in that table's order, answers none of its reads.
         if every_row == EveryRow::Passed
             && rows > 0
-            && matches!(self.table, RunTable::Sorted { table, .. } if table != StoreTable::Quads)
+            && matches!(self.table, RunTable::Sorted { table } if table != StoreTable::Quads)
         {
             return Ok(RunKept::Declined);
         }
@@ -333,7 +333,7 @@ impl LocatedRun {
     /// Decided by the store and the keeps alone, never by a window.
     async fn moved_to_base(
         &mut self,
-        store: &VortexRdfStore,
+        store: &'a VortexRdfStore,
         tested: &[(usize, &Keep)],
     ) -> Result<bool> {
         let subject = QuadColumn::S.index();
@@ -364,10 +364,10 @@ impl LocatedRun {
     /// subject, long enough to move to some rows of the quad table
     /// ([`moves_to_some_base`]), over a base sorted by subject.
     pub(super) fn may_move_to_base(&self, store: &VortexRdfStore) -> bool {
-        let RunTable::Sorted { table, .. } = &self.table else {
+        let RunTable::Sorted { table } = self.table else {
             return false;
         };
-        sorted_slot(*table, &self.codes) != Some(QuadColumn::S.index())
+        sorted_slot(table, &self.codes) != Some(QuadColumn::S.index())
             && moves_to_some_base(self.len())
             && store.quads.subject_sorted()
     }
@@ -383,7 +383,7 @@ impl LocatedRun {
     pub(super) async fn kept(&self, rows: Rows, zoned: u32) -> Result<Rows> {
         let checks = self.checks.iter().filter_map(|check| match &check.kind {
             CheckKind::ById { other } => Some(RowTest::ById(check, other.as_ref())),
-            CheckKind::Positional { .. } => None,
+            CheckKind::Positional => None,
         });
         let keeps = self.keeps.iter().filter(|keep| keep.mask() & zoned == 0);
         // Collected: an iterator of them held across the reads would leave
@@ -414,7 +414,7 @@ impl LocatedRun {
                     // not through `column`: every read of a run calls that,
                     // and a third caller would have it called out of line on
                     // all of them.
-                    let column = &self.table.columns()[keep.slot];
+                    let column = &self.row_columns()[keep.slot];
                     observe!(LocatedKeepRead(rows.len()));
                     let codes = match &rows {
                         Rows::Run(run) => column.read(run.clone()).await?,
