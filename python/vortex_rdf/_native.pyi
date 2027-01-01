@@ -983,7 +983,15 @@ class VortexRdfStore:
         `limit` that a filtered file match's rows turn out to fall short of
         returns the match as it is too, read from the window's evaluation of
         the filter, which a match whose reads evaluate the filter before
-        reading a row makes even when its bound fits the limit."""
+        reading a row makes even when its bound fits the limit.
+
+        A lookup of a few rows keeps the GIL, which takes longer to change
+        hands than the lookup does: up to 4,096 rows that lie side by side (a
+        subject's, or a `secondary-by-copy` index's) and up to 256 that a
+        `secondary-by-reference` index lists. A longer read releases it, and
+        so does one with several codes to `keep` at a position. On file the
+        first lookups release it too, and so do those after one that took
+        long: they may have to wait for the file."""
         ...
     def match_code_chunks(
         self,
@@ -1100,7 +1108,9 @@ class VortexRdfStore:
         `match_codes` (Dictionary layout only). `offset` and `limit` window
         the rows as `match_codes` does: `offset` skips that many matched
         rows, and `limit` caps the count and stops the read once that many
-        rows are known to exist."""
+        rows are known to exist. It keeps or releases the GIL by the rule of
+        `match_codes`; a count without a `limit` that the subject order or an
+        index answers alone reads no row, and keeps it however many match."""
         ...
     def match_code_bounds(
         self,

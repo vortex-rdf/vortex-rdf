@@ -3,7 +3,9 @@ use super::*;
 /// The batch future (`count_many`) and the one-probe futures the
 /// bindings spawn (`count_probe`, `probe_codes`, `probe_code_bounds`,
 /// `probe_value_counts`) are `Send`, so a binding layer can spawn probes
-/// onto its runtime's workers.
+/// onto its runtime's workers; so are a found probe and its reads
+/// (`find_probe`), so it can find a probe in one place and read it in
+/// another.
 #[test]
 fn batch_and_probe_futures_are_send() {
     fn assert_send<T: Send>(_: &T) {}
@@ -14,12 +16,20 @@ fn batch_and_probe_futures_are_send() {
         assert_send(&fut);
         let fut = store.probe_codes(&probes[0]);
         assert_send(&fut);
+        let fut = store.find_probe(&probes[0]);
+        assert_send(&fut);
         let fut = store.probe_code_bounds(&probes[0], QuadColumn::O);
         assert_send(&fut);
         let fut = store.probe_value_counts(&probes[0], QuadColumn::O);
         assert_send(&fut);
     }
-    let _ = check;
+    async fn check_found(store: &VortexRdfStore, probe: &Probe) {
+        let mut found = store.find_probe(probe).await.expect("found");
+        assert_send(&found);
+        assert_send(&found.count());
+        assert_send(&found.codes());
+    }
+    let _ = (check, check_found);
 }
 
 /// A probe's count and codes fall back to its general match where its

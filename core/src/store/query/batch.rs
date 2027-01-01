@@ -503,7 +503,10 @@ impl VortexRdfStore {
     /// reads, whose match looks its terms up itself. On a pending view, so,
     /// a probe that binds the view's role to the same term is one match of
     /// both patterns, as the pending pattern spells it.
-    async fn coded<'p>(&self, probe: &'p Probe) -> Result<Option<Coded<'p>>> {
+    pub(in crate::store::query) async fn coded<'p>(
+        &self,
+        probe: &'p Probe,
+    ) -> Result<Option<Coded<'p>>> {
         if let Some(given) = self.coded_as_given(probe) {
             return Ok(Some(given));
         }
@@ -559,7 +562,10 @@ impl VortexRdfStore {
     /// Skip the dictionary lookup future for code-only probes and views
     /// without a located read. Bind eligible single-code keeps directly.
     #[inline]
-    fn coded_as_given<'p>(&self, probe: &'p Probe) -> Option<Coded<'p>> {
+    pub(in crate::store::query) fn coded_as_given<'p>(
+        &self,
+        probe: &'p Probe,
+    ) -> Option<Coded<'p>> {
         if probe.code_pattern().is_none() {
             return (!self.can_locate()).then_some(Coded::Given(probe));
         }
@@ -687,7 +693,7 @@ impl VortexRdfStore {
 /// one given, or a new one of codes. The new one is boxed because a read's
 /// future holds this across its awaits: a whole probe there would enlarge
 /// every read's future, a probe of codes' too, which never builds one.
-enum Coded<'p> {
+pub(in crate::store::query) enum Coded<'p> {
     Given(&'p Probe),
     Codes(Box<Probe>),
 }

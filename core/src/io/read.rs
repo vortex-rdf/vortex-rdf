@@ -228,6 +228,8 @@ pub(crate) async fn scan_all_reader(reader: vortex_layout::LayoutReaderRef) -> R
 /// [`scan_all_reader`] completed on its first poll, for a reader that must sit
 /// over a buffer-backed segment source: its segment reads resolve
 /// synchronously, the invariant every handle-free `from_bytes` open relies on.
+/// No other thread may read through it meanwhile: a read the two share is
+/// pending for one of them while the other polls it.
 pub(crate) fn scan_all_reader_sync(reader: vortex_layout::LayoutReaderRef) -> Result<ArrayRef> {
     use futures::FutureExt as _;
     scan_all_reader(reader).now_or_never().unwrap_or_else(|| {

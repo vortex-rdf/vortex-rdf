@@ -105,6 +105,39 @@ async fn test_dictionary_fixture_adopts() {
     }
 }
 
+/// Threads whose matches are the first to use an adopted index child: one of
+/// them scans it, the others wait for the rows it holds, and each match
+/// answers as it does alone.
+#[tokio::test]
+async fn threads_that_use_an_adopted_index_first_scan_it_once() {
+    const THREADS: usize = 4;
+    let quads = graph_modular_quads(3_000, 4, 3, 7, &[GraphName::DefaultGraph]);
+    let p1 = iri("p1");
+    for index in ALL_INDEX_TYPES {
+        let store = built_store(quads.clone(), LayoutStrategy::Dictionary, vec![index]).await;
+        let bytes = store.to_bytes().await.unwrap();
+        for _ in 0..10 {
+            let store = VortexRdfStore::from_bytes(&bytes).await.unwrap();
+            let start = std::sync::Barrier::new(THREADS);
+            let scans = std::thread::scope(|scope| {
+                let first_use = || {
+                    let rec = Recorder::start();
+                    start.wait();
+                    let rows = futures::executor::block_on(async {
+                        let matched = matched_view(&store, None, Some(&p1), None, None).await;
+                        matched.size().await.unwrap()
+                    });
+                    assert_eq!(rows, 1_000);
+                    rec.count(&Event::ComponentScanned)
+                };
+                let threads = [(); THREADS].map(|()| scope.spawn(first_use));
+                threads.map(|thread| thread.join().expect("a match of its own"))
+            });
+            assert_eq!(scans.iter().sum::<usize>(), 1, "{index:?}: {scans:?}");
+        }
+    }
+}
+
 /// The fixture without counts opens under the Dictionary layout with its
 /// quads, and a predicate's view of it has no distinct count.
 #[tokio::test]

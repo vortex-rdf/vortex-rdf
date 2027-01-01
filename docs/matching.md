@@ -1411,7 +1411,7 @@ report `pending_filter` and the previous upper bound.
 - A full read, export, chained match or split into multiple partitions
   resolves waiting keeps once for the view and its clones.
 - A [probe](#153-batches) can turn a single allowed code on a free
-  subject, predicate or object into a [pattern binding](../core/src/store/query/batch.rs#L600 "keep_bindings")
+  subject, predicate or object into a [pattern binding](../core/src/store/query/batch.rs#L606 "keep_bindings")
   only when that preserves both rows and order. It can apply lookups
   before testing the remaining keeps together. An early stop is valid
   only after all conditions on the rows have been checked.

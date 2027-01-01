@@ -111,11 +111,14 @@ distinct term once per chunk.
 | All terms (`probe_rows`) | `get_quads`, `match_columns` | `quads` | `getQuads` |
 
 A Python or Java call waits until its read is done, and nothing stops it from
-another thread. An engine that cancels a query checks between calls. It stops
-a long read by taking it in chunks and letting go of the stream: a dropped
-Python iterator or a closed Java one ends its read. In Rust, dropping a read's
-future ends it where it waits. A long read on file yields to the runtime about
-every 65,536 matching rows, so that it can be dropped in between
+another thread. A Python call releases the GIL while it reads, but for the
+shortest: a lookup of a few rows ([`lookups.rs`](../python/src/lookups.rs)), or
+of a few terms in a dictionary in memory, takes less time than the GIL takes to
+change hands. An engine that cancels a query checks between calls. It stops a
+long read by taking it in chunks and letting go of the stream: a dropped Python
+iterator or a closed Java one ends its read. In Rust, dropping a read's future
+ends it where it waits. A long read on file yields to the runtime about every
+65,536 matching rows, so that it can be dropped in between
 ([matching.md §15.6](./matching.md#156-a-columns-bounds-and-value-counts)).
 
 ### Converting to Arrow
@@ -268,6 +271,7 @@ past a join or an unresolved filter if doing so could change the answer.
 | Test `ASK` or stop counting at a threshold | `exists` or `size_capped` |
 | Count one probe or a batch in input order | `count_probe` or `count_many` |
 | Read a join's matching ids without building RDF terms | `probe_codes` or `probe_code_chunks` |
+| Learn whether a count or a read of ids is short before making it | `find_probe` |
 | Take the least and the greatest code of a column | `probe_code_bounds` ([aggregates](#aggregates)) |
 | Count the rows of each code of a column | `probe_value_counts` ([aggregates](#aggregates)) |
 
@@ -491,6 +495,7 @@ cover opening and scanning the file, not the DataFusion integration.
 |---|---|
 | `Probe`, `count_probe`, `probe_statistics`, `probe_codes`, `probe_code_chunks`, `probe_code_bounds`, `probe_value_counts`, `probe_rows`, `probe_row_chunks`, `QuadRows` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs), [`batch/probe.rs`](../core/src/store/query/batch/probe.rs), [`batch/column_pass.rs`](../core/src/store/query/batch/column_pass.rs), [`located/aggregate.rs`](../core/src/store/query/located/aggregate.rs) |
 | `locate_codes`, `CodePattern`, `LocatedCodes` | [`core/src/store/query/located/mod.rs`](../core/src/store/query/located/mod.rs) |
+| `find_probe`, `FoundProbe` | [`core/src/store/query/located/found.rs`](../core/src/store/query/located/found.rs) |
 | `row_chunks`, `code_chunks`, `decode_row_chunk` | [`core/src/store/read/chunks.rs`](../core/src/store/read/chunks.rs) |
 | `view_statistics`, `index_components`, `generation` | [`core/src/store/read/metadata.rs`](../core/src/store/read/metadata.rs) |
 | `partitions` | [`core/src/store/query/partitions.rs`](../core/src/store/query/partitions.rs) |

@@ -17,7 +17,7 @@
 //! and the loops here are parameterized by its rows.
 
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -99,7 +99,7 @@ pub(crate) fn adopt_component(
         identity,
         rows: Arc::new(ComponentRows {
             cell: OnceLock::new(),
-            pending: Some(reader),
+            pending: Some(Mutex::new(reader)),
             quads: OnceLock::new(),
         }),
         probes: StructProbes::new(),
@@ -152,12 +152,21 @@ pub(crate) struct IndexComponent {
 /// An [`IndexComponent`]'s rows: `cell` holds them as one struct in child
 /// schema once canonical (from construction, for a builder's emission),
 /// `pending` is the reader a deferred adoption scans to fill it (`None` for
-/// rows built in memory), and `quads` a copy component's quad columns once
-/// projected off them ([`IndexComponent::quads`]).
+/// rows built in memory), locked by the thread that scans it, and `quads` a
+/// copy component's quad columns once projected off them
+/// ([`IndexComponent::quads`]).
 struct ComponentRows {
     cell: OnceLock<StructArray>,
-    pending: Option<vortex_layout::LayoutReaderRef>,
+    pending: Option<Mutex<vortex_layout::LayoutReaderRef>>,
     quads: OnceLock<ArrayRef>,
+}
+
+/// The reader of a deferred adoption. A scan that panicked left it as it was,
+/// its rows not held, so its lock is taken over and the next scan starts anew.
+fn lock(
+    pending: &Mutex<vortex_layout::LayoutReaderRef>,
+) -> MutexGuard<'_, vortex_layout::LayoutReaderRef> {
+    pending.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl IndexComponent {
@@ -177,17 +186,24 @@ impl IndexComponent {
     }
 
     /// The component's rows as one canonical struct in child schema, a
-    /// deferred adoption materialized on the first call. Two consumers racing
-    /// on first touch may both run the scan; the source is immutable, so they
-    /// canonicalize the same rows, whichever stores first wins and both read
-    /// the stored struct. No lock is held across the run.
+    /// deferred adoption materialized on the first call. Of the threads that
+    /// call first at once, one scans the reader and the others wait for the
+    /// rows it stores: the scans of one reader share its reads of a
+    /// dictionary's values, and a scan that met such a read while another
+    /// thread polls it would have to wait for that thread, which
+    /// [`scan_all_reader_sync`](crate::io::read::scan_all_reader_sync) can't.
     pub(crate) fn rows(&self) -> Result<&StructArray> {
         if let Some(array) = self.rows.cell.get() {
             return Ok(array);
         }
-        let Some(reader) = &self.rows.pending else {
+        let Some(pending) = &self.rows.pending else {
             unreachable!("a component without a pending adoption holds its built rows")
         };
+        let reader = lock(pending);
+        if let Some(array) = self.rows.cell.get() {
+            return Ok(array);
+        }
+        observe!(ComponentScanned);
         let executed = into_struct_array(crate::io::read::scan_all_reader_sync(reader.clone())?)?;
         Ok(self.rows.cell.get_or_init(|| executed))
     }
@@ -336,7 +352,7 @@ impl IndexComponent {
     fn row_count(&self) -> u64 {
         match (self.rows.cell.get(), &self.rows.pending) {
             (Some(rows), _) => rows.len() as u64,
-            (None, Some(reader)) => reader.row_count(),
+            (None, Some(pending)) => lock(pending).row_count(),
             (None, None) => {
                 unreachable!("a component without a pending adoption holds its built rows")
             }
