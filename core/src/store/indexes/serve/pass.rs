@@ -1,7 +1,6 @@
 //! What a keep's pass over a served view's rows keeps, on either backend:
-//! the rows it has kept so far and how many it tested ([`PassRows`]), and
-//! the growing pieces it reads a span's rows in ([`span_pieces`]). The file
-//! pass tests codes read off its index child's columns
+//! the rows it has kept so far and how many it tested ([`PassRows`]). The
+//! file pass tests codes read off its index child's columns
 //! ([`FileServePlan::kept_rows_reaching`]), the in-memory pass codes read
 //! through its component's probes
 //! ([`InMemoryServePlan::rows_admitted_reaching`]); both keep their rows
@@ -10,10 +9,7 @@
 //! [`FileServePlan::kept_rows_reaching`]: super::FileServePlan::kept_rows_reaching
 //! [`InMemoryServePlan::rows_admitted_reaching`]: super::InMemoryServePlan::rows_admitted_reaching
 
-use std::ops::Range;
-
 use super::{ServedRows, kept_buffer};
-use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
 use crate::store::schema::RowId;
 
 /// The rows a keep's pass over a view's rows has kept, in the index's
@@ -71,15 +67,6 @@ impl PassRows {
         };
         (rows, self.tested)
     }
-}
-
-/// Rows `0..len` of a span in pieces that grow from a zone's rows
-/// ([`growing_pieces`]): a pass that stops at a read's reach reads about as
-/// many of them as it keeps.
-pub(super) fn span_pieces(len: usize) -> impl Iterator<Item = Range<usize>> {
-    let whole = std::iter::once(0..len as u64);
-    growing_pieces(whole, FIRST_PIECE_ROWS as u64)
-        .map(|(_, piece)| piece.start as usize..piece.end as usize)
 }
 
 #[cfg(test)]
@@ -147,19 +134,5 @@ mod tests {
         let (rows, _) = pass.into_rows();
         assert!(capacity(rows.positions) < 10_000 / 4, "positions");
         assert!(capacity(rows.rids) < 10_000 / 4, "row ids");
-    }
-
-    /// A span's rows come in pieces that grow from a zone's rows, the last
-    /// cut at the span's end.
-    #[test]
-    #[allow(
-        clippy::single_range_in_vec_init,
-        reason = "a span's pieces are a list of ranges, and a short span's holds just one"
-    )]
-    fn a_span_reads_in_growing_pieces() {
-        let pieces = |len| span_pieces(len).collect::<Vec<_>>();
-        assert_eq!(pieces(100_000), [0..8_192, 8_192..40_960, 40_960..100_000]);
-        assert_eq!(pieces(5), [0..5]);
-        assert!(pieces(0).is_empty());
     }
 }

@@ -176,6 +176,12 @@ override_hook! {
     /// runs whose reads yield.
     YIELD_ROWS: u64, forced_yield_rows, ForcedYieldRows, cfg(feature = "file-io");
 
+    /// While alive, a keep's pass over a served file view reads at most `rows`
+    /// of the view's rows at once on this thread, in place of `PASS_READ_ROWS`
+    /// (`serve/file/keep.rs`): a fixture of a few thousand rows still has runs
+    /// a pass reads in several pieces.
+    PASS_READ_ROWS: usize, forced_pass_read_rows, ForcedPassReadRows, cfg(feature = "file-io");
+
     /// While alive, a served view's lookup (a search or a location) of a set
     /// of at least `codes` codes waits for the view's read on this thread, in
     /// place of `WAITING_LOOKUP_MIN_CODES` (`query/served/keep.rs`): a

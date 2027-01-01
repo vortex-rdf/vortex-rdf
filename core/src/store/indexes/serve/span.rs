@@ -168,7 +168,7 @@ impl ServedSpan {
     pub(crate) fn len(&self) -> usize {
         match self {
             ServedSpan::Range(range) => (range.end - range.start) as usize,
-            ServedSpan::Runs(runs) => runs.len,
+            ServedSpan::Runs(runs) => runs.len(),
             ServedSpan::Kept(rows) => rows.len(),
         }
     }
@@ -295,7 +295,7 @@ impl ServedSpan {
             ServedSpan::Range(range) => {
                 ServedSpan::Range(range.start + piece.start as u64..range.start + piece.end as u64)
             }
-            ServedSpan::Runs(runs) => ServedSpan::of_runs(runs.cut(piece)),
+            ServedSpan::Runs(runs) => ServedSpan::of_runs(runs.cut(piece).map(|(_, run)| run)),
             ServedSpan::Kept(rows) => ServedSpan::Kept(Arc::new(rows.slice(piece))),
         }
     }
@@ -318,42 +318,57 @@ impl ServedSpan {
 }
 
 /// The runs of a [`ServedSpan::Runs`] (ascending, disjoint, none empty)
-/// beside how many rows they hold.
+/// beside where each ends among the span's rows.
 pub(crate) struct SpanRuns {
     runs: Box<[Range<u64>]>,
-    len: usize,
+    /// How many rows each run and those before it hold.
+    ends: Box<[usize]>,
 }
 
 impl SpanRuns {
     fn new(runs: Vec<Range<u64>>) -> Self {
-        let len = runs.iter().map(|run| (run.end - run.start) as usize).sum();
+        let mut end = 0;
+        let ends = (runs.iter())
+            .map(|run| {
+                end += (run.end - run.start) as usize;
+                end
+            })
+            .collect();
         Self {
             runs: runs.into_boxed_slice(),
-            len,
+            ends,
         }
+    }
+
+    /// How many rows the runs hold.
+    fn len(&self) -> usize {
+        self.ends.last().copied().unwrap_or(0)
     }
 
     /// How a read takes rows `window` (positions in these rows): the runs
     /// it touches, cut to it.
     fn read(&self, window: Range<usize>) -> PointRead {
-        PointRead::Runs(self.cut(window))
+        PointRead::Runs(self.cut(window).map(|(_, run)| run).collect())
     }
 
-    /// Rows `window` (positions in these rows) as runs of the index.
-    fn cut(&self, window: Range<usize>) -> Vec<Range<u64>> {
-        let (mut cut, mut at) = (Vec::new(), 0);
-        for run in &self.runs {
-            let rows = (run.end - run.start) as usize;
-            let (from, to) = (window.start.max(at), window.end.min(at + rows));
-            if from < to {
-                cut.push(run.start + (from - at) as u64..run.start + (to - at) as u64);
-            }
-            at += rows;
-            if at >= window.end {
-                break;
-            }
-        }
-        cut
+    /// Rows `window` (positions in these rows) as runs of the index, in
+    /// order, each after the position of its first row: the runs the window
+    /// touches, cut to it. The first is searched for, so a read of many runs
+    /// a window at a time walks none of them twice.
+    pub(super) fn cut(
+        &self,
+        window: Range<usize>,
+    ) -> impl Iterator<Item = (usize, Range<u64>)> + '_ {
+        let first = self.ends.partition_point(|&end| end <= window.start);
+        let runs = self.runs[first..].iter().zip(&self.ends[first..]);
+        runs.map_while(move |(run, &end)| {
+            let start = end - (run.end - run.start) as usize;
+            let (from, to) = (window.start.max(start), window.end.min(end));
+            (from < to).then(|| {
+                let at = |position: usize| run.start + (position - start) as u64;
+                (from, at(from)..at(to))
+            })
+        })
     }
 }
 
@@ -431,6 +446,30 @@ mod tests {
         match span.read(window) {
             RowsRead::Points(read) => read,
             RowsRead::VortexRange(range) => panic!("{range:?} read by Vortex"),
+        }
+    }
+
+    /// Every window of several runs holds the rows a walk over all of them
+    /// counts to it, each run cut beside the position of its first row; a
+    /// window of no rows holds no run.
+    #[test]
+    fn a_window_of_runs_is_cut_wherever_it_lies() {
+        let runs = [3..5, 9..10, 20..27, 41..42, 60..64u64];
+        let rows: Vec<u64> = runs.iter().flat_map(Clone::clone).collect();
+        let span = SpanRuns::new(runs.to_vec());
+        assert_eq!(span.len(), rows.len());
+        for start in 0..=rows.len() {
+            for end in start..=rows.len() {
+                let cut: Vec<_> = span.cut(start..end).collect();
+                let mut held = start;
+                for (from, run) in &cut {
+                    assert_eq!(*from, held, "{start}..{end}: {cut:?}");
+                    assert!(!run.is_empty(), "{start}..{end}: {cut:?}");
+                    held += (run.end - run.start) as usize;
+                }
+                let of_runs: Vec<u64> = cut.into_iter().flat_map(|(_, run)| run).collect();
+                assert_eq!(of_runs, rows[start..end], "{start}..{end}");
+            }
         }
     }
 

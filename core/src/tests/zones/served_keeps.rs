@@ -15,8 +15,10 @@
 //! is passed run by run, each run cut by the zones it lies in.
 
 use super::*;
+use crate::store::indexes::COL_RID;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
-use crate::store::test_hooks::ForcedZones;
+use crate::store::schema::COL_S;
+use crate::store::test_hooks::{ForcedPassReadRows, ForcedZones};
 use crate::{Keep, QuadColumn};
 
 /// [`zone_quads`] of `graphs` by copy, read from one file into memory and
@@ -75,20 +77,32 @@ async fn kept(view: &VortexRdfStore, keeps: &[(QuadColumn, &Keep)]) -> VortexRdf
     kept
 }
 
-/// `view`'s rows in its order beside its rows read at its base row ids,
-/// sorted: what its rows are, and whether the ids they carry are theirs.
+/// How many of a view's rows [`rows_and_ids`] reads at their ids at a time.
+const ID_ROWS: usize = 997;
+
+/// `view`'s rows in its order beside its rows read at its base row ids, each
+/// [`ID_ROWS`] of them sorted: what its rows are, and whether the ids they
+/// carry are theirs.
 async fn rows_and_ids(view: &VortexRdfStore) -> (Vec<[TermCode; 4]>, Vec<[TermCode; 4]>) {
-    let mut by_id = base_ordered_codes(view).await;
-    by_id.sort_unstable();
-    (row_list(view).await, by_id)
+    let rows = row_list(view).await;
+    let mut by_id = Vec::with_capacity(rows.len());
+    for start in (0..rows.len()).step_by(ID_ROWS) {
+        let window = view.window(start, ID_ROWS).await.unwrap();
+        let mut read = base_ordered_codes(&window).await;
+        read.sort_unstable();
+        by_id.extend(read);
+    }
+    (rows, by_id)
 }
 
-/// `rows` beside themselves sorted: what [`rows_and_ids`] reads of a view
-/// whose rows they are.
+/// `rows` beside themselves, each [`ID_ROWS`] of them sorted: what
+/// [`rows_and_ids`] reads of a view whose rows they are.
 fn with_ids(rows: &[[TermCode; 4]]) -> (Vec<[TermCode; 4]>, Vec<[TermCode; 4]>) {
-    let mut sorted = rows.to_vec();
-    sorted.sort_unstable();
-    (rows.to_vec(), sorted)
+    let mut by_id = rows.to_vec();
+    by_id
+        .chunks_mut(ID_ROWS)
+        .for_each(|rows| rows.sort_unstable());
+    (rows.to_vec(), by_id)
 }
 
 /// [`RUN`] quads `(s{i}, kind, "k{i / 5,000}", g)`, graph 1 for the first
@@ -230,6 +244,56 @@ async fn a_window_classes_the_zones_past_its_first_rows() {
     }
 }
 
+/// A pass on file reads at most 32,768 rows of its view at once, whether it
+/// tests them or takes them by their zones: subjects `s00100..s39900` leave
+/// zones 5 to 8 taken and the run's ends tested, and the run's 40,000 rows
+/// are read in two pieces, a window's in the zone's rows it starts with and
+/// the rest.
+#[tokio::test]
+async fn a_file_pass_reads_a_wide_run_in_bounded_pieces() {
+    let (_dir, [_, (_, store)]) = copy_stores(Graphs::One).await;
+    let view = type_view(&store).await;
+    let keep = subjects(&store, 100, 39_900).await;
+    let keeps = [(QuadColumn::S, &keep)];
+    let want = admitted_rows(&view, &keeps).await;
+    let ids_read = |rec: &Recorder| -> Vec<usize> {
+        rec.picked(|e| match e {
+            Event::RidsRead(rows) => Some(*rows),
+            _ => None,
+        })
+    };
+    for zones in [false, true] {
+        let _zones = ForcedZones::set(zones);
+        let rec = Recorder::start();
+        let whole = kept(&view, &keeps).await;
+        assert_eq!(whole.size().await.unwrap(), want.len(), "zones {zones}");
+        assert_eq!(ids_read(&rec), [32_768, 7_232], "zones {zones}");
+        assert_eq!(row_list(&whole).await, want, "zones {zones}");
+
+        let rec = Recorder::start();
+        let window = kept(&view, &keeps).await.window(20_000, 10).await.unwrap();
+        assert_eq!(row_list(&window).await, want[20_000..20_010]);
+        assert_eq!(ids_read(&rec), [8_192, 31_808], "zones {zones}: a window");
+    }
+}
+
+/// A pass on file reads the kept column only where it tests rows: zones 5
+/// and 6, which subjects `s00960..s17344` fill, give their row ids alone,
+/// and with zones off, when they are tested, their subjects too.
+#[tokio::test]
+async fn a_file_pass_reads_no_codes_of_the_zones_it_takes() {
+    let (_dir, [_, (_, store)]) = copy_stores(Graphs::One).await;
+    let view = type_view(&store).await;
+    let keep = subjects(&store, 960, 17_344).await;
+    for (zones, columns) in [(true, vec![COL_RID]), (false, vec![COL_S, COL_RID])] {
+        let _zones = ForcedZones::set(zones);
+        let rec = Recorder::start();
+        let whole = kept(&view, &[(QuadColumn::S, &keep)]).await;
+        assert_eq!(whole.size().await.unwrap(), 16_384, "zones {zones}");
+        assert_eq!(served_codes_read(&rec), [columns], "zones {zones}");
+    }
+}
+
 /// A window its first rows fill classes no zone: on file it reads no zone
 /// map of the child.
 #[tokio::test]
@@ -254,10 +318,12 @@ async fn a_first_page_reads_no_zone_map() {
 /// four, are tested whole by a count, then kept by a window of them all
 /// (no keep waiting on it, which the subject keep would plan again,
 /// first); of those, subjects `s00960..s17344` are taken from zones 5 and
-/// 6, which hold them alone, and the rest skipped.
+/// 6, which hold them alone, and the rest skipped. On file a pass reads
+/// them 3,000 at a time here, the zones cutting each piece.
 #[tokio::test]
 async fn kept_rows_pass_by_the_zones_they_lie_in() {
     let (_dir, stores) = copy_stores(Graphs::Alternating).await;
+    let _piece = ForcedPassReadRows::set(3_000);
     for (residency, store) in &stores {
         let view = type_view(store).await;
         let (g1, keep) = (graph(store, 1).await, subjects(store, 960, 17_344).await);
@@ -268,10 +334,10 @@ async fn kept_rows_pass_by_the_zones_they_lie_in() {
             let by_graph = view.keep(QuadColumn::G, &g1).await.unwrap();
             let rows = by_graph.size().await.unwrap();
             let by_graph = by_graph.window(0, rows).await.unwrap();
-            row_list(&by_graph.keep(QuadColumn::S, &keep).await.unwrap()).await
+            rows_and_ids(&by_graph.keep(QuadColumn::S, &keep).await.unwrap()).await
         })
         .await;
-        assert_eq!(rows, want, "{residency}");
+        assert_eq!(rows, with_ids(&want), "{residency}");
         assert_eq!(
             keep_zones(&rec),
             [(0, 0, 40_000), (5_904, 4_096, 0)],
@@ -330,10 +396,13 @@ async fn two_keeps_class_their_zones_together() {
 /// A pass of every row of runs a keep searched cuts each run by the zones
 /// it lies in: graph 2 of objects `k1` and `k4` skips `k1`'s run, whose
 /// zones 0 and 1 hold graph 1 alone, tests the 4,576 rows of `k4`'s run in
-/// zone 2 and takes its 424 in zone 3, which holds graph 2 alone.
+/// zone 2 and takes its 424 in zone 3, which holds graph 2 alone. On file a
+/// pass reads the runs 3,000 rows at a time here, one piece of them across
+/// both, the zones cutting each.
 #[tokio::test]
 async fn a_pass_over_searched_runs_cuts_each_by_its_zones() {
     let (_dir, stores) = kind_stores().await;
+    let _piece = ForcedPassReadRows::set(3_000);
     for (residency, store) in &stores {
         let view = two_kinds(store).await;
         let g2 = graph(store, 2).await;

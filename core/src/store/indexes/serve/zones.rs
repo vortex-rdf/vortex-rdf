@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use super::{ServedSpan, SpanRows};
+use super::ServedSpan;
 use crate::observe::observe;
 use crate::zone_stats::zone_set::{ZoneClass, ZoneSet};
 
@@ -49,29 +49,17 @@ impl ServedSpan {
         match zones {
             _ if rows.is_empty() => {}
             None => parts.push((PartPass::Test, rows)),
-            Some(zones) => match self.rows() {
-                SpanRows::Runs(runs) => {
-                    // `at`: the index of the run's first row among the span's.
-                    let mut at = 0;
-                    for run in runs {
-                        let len = (run.end - run.start) as usize;
-                        let (from, to) = (rows.start.max(at), rows.end.min(at + len));
-                        if from < to {
-                            let first = run.start + (from - at) as u64;
-                            let last = first + (to - from) as u64;
-                            for (class, part) in zones.runs_in_order(first..last) {
-                                let start = from + (part.start - first) as usize;
-                                let end = start + (part.end - part.start) as usize;
-                                push_part(&mut parts, class.into(), start..end);
-                            }
-                        }
-                        at += len;
-                        if at >= rows.end {
-                            break;
-                        }
+            Some(zones) => match self {
+                ServedSpan::Range(range) => {
+                    let run = range.start + rows.start as u64..range.start + rows.end as u64;
+                    push_run(&mut parts, zones, rows.start, run);
+                }
+                ServedSpan::Runs(runs) => {
+                    for (from, run) in runs.cut(rows) {
+                        push_run(&mut parts, zones, from, run);
                     }
                 }
-                SpanRows::Listed(kept) => {
+                ServedSpan::Kept(kept) => {
                     let positions = &kept.positions[rows.clone()];
                     let zone_len = zones.zone_len();
                     let mut i = 0;
@@ -92,6 +80,16 @@ impl ServedSpan {
             "the zones cover the rows"
         );
         parts
+    }
+}
+
+/// Pushes the rows `run` of the index (the span's from `from` on) after
+/// `parts`, cut where the classes of their zones change.
+fn push_run(parts: &mut Parts, zones: &ZoneSet, from: usize, run: Range<u64>) {
+    for (class, part) in zones.runs_in_order(run.clone()) {
+        let start = from + (part.start - run.start) as usize;
+        let end = start + (part.end - part.start) as usize;
+        push_part(parts, class.into(), start..end);
     }
 }
 

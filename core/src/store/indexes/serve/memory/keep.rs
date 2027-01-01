@@ -17,9 +17,10 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::array::batch_ranges;
 use crate::store::indexes::COL_RID;
-use crate::store::indexes::serve::pass::{PassRows, span_pieces};
+use crate::store::indexes::serve::pass::PassRows;
 use crate::store::indexes::serve::zones::{PartPass, Parts, ZoneTally};
 use crate::store::indexes::serve::{ServedRows, ServedSpan, SpanRows, kept_buffer};
+use crate::store::scan::pieces::{FIRST_PIECE_ROWS, window_pieces};
 use crate::store::schema::{RowId, TermCode};
 use crate::store::view::selection::{RowSelection, SelectedRows};
 use crate::zone_stats::zone_set::ZoneSet;
@@ -91,12 +92,13 @@ impl InMemoryServePlan {
     /// `columns` is admitted (`admits` takes the column's index among them
     /// and the code), in the component's order, beside how many rows were
     /// tested: what a window or capped count of a view keeps wait on keeps.
-    /// The view's rows are tested in windows that grow from a zone's rows
-    /// ([`growing_windows`]), stopping at the one that brings `reach`, each
-    /// read through the component's probes ([`ReachingKeep`]). The first
-    /// window is tested whole, so a read whose rows it holds builds no zone
-    /// check; each later one is cut by the keeps' zone checks, `zones` called
-    /// for them then ([`ServedSpan::zone_parts`]). A run whose graph check has not run is
+    /// The view's rows are tested in windows that grow from a zone's rows to
+    /// [`PASS_PIECE_ROWS`] ([`window_pieces`]), stopping at the one that
+    /// brings `reach`, each read through the component's probes
+    /// ([`ReachingKeep`]). The first window is tested whole, so a read whose
+    /// rows it holds builds no zone check; each later one is cut by the
+    /// keeps' zone checks, `zones` called for them then
+    /// ([`ServedSpan::zone_parts`]). A run whose graph check has not run is
     /// checked only as far as the pass reaches: its matches walked part by
     /// part ([`CheckedRun::walk`]). The kept rows' base row ids are read at
     /// those rows alone ([`ComponentRun::ids_at_positions`]), kept rows
@@ -130,7 +132,8 @@ impl InMemoryServePlan {
                 };
                 let (zones, mut tally) = (LazyCell::new(zones), ZoneTally::default());
                 let rids = listed.map(|rids| &rids[..]);
-                for (n, window) in growing_windows(span.len()).enumerate() {
+                let windows = window_pieces(span.len(), FIRST_PIECE_ROWS, PASS_PIECE_ROWS);
+                for (n, window) in windows.enumerate() {
                     // The first window is tested whole: a read its rows
                     // hold builds no zone check and cuts no parts.
                     let zones = if n == 0 { None } else { zones.as_ref() };
@@ -220,18 +223,6 @@ fn codes_in_pieces(
             each(piece.start + k, position, code)
         });
     }
-}
-
-/// Rows `0..len` of a view in windows that grow from a zone's rows
-/// ([`span_pieces`]), each at most [`PASS_PIECE_ROWS`]: a pass that stops
-/// at a read's reach reads about as many rows as it keeps, and a long one
-/// reads its codes in bounded buffers.
-fn growing_windows(len: usize) -> impl Iterator<Item = Range<usize>> {
-    span_pieces(len).flat_map(|piece| {
-        let start = piece.start;
-        batch_ranges(piece.len(), PASS_PIECE_ROWS)
-            .map(move |window| start + window.start..start + window.end)
-    })
 }
 
 /// A keep's pass over a view's rows that stops once `reach` rows are kept

@@ -26,11 +26,6 @@ fn probe_reads(rec: &Recorder) -> Vec<usize> {
     })
 }
 
-/// How many scans `rec` saw, and how many splits spawned.
-fn scans_and_spawns(rec: &Recorder) -> (usize, usize) {
-    (rec.count(&Event::RowScan), rec.count(&Event::SplitSpawned))
-}
-
 /// A wide range's one-shot code read, and a wide window's of it, take it in
 /// one read of the columns the view's terms leave free, with no scan and
 /// nothing spawned.

@@ -83,7 +83,8 @@ reading the data. Queries fetch and cache the leaves they touch, sharing
 dictionary values across their code leaves. Use `leaf_rows` for repeated
 queries within one leaf, `values_at` for arbitrary rows, or `values_in`
 for a `RunReads` plan. `take` accepts ascending rows and returns a Vortex
-array. `lower_bound_now` searches cached leaves without I/O.
+array, and `leaf_slice` slices one leaf's array without decoding it.
+`lower_bound_now` searches cached leaves without I/O.
 
 For columns of any dtype, `flat_leaves` lists the leaves in row order and
 `fetch_flat` reconstructs one leaf in its stored encoding.

@@ -864,7 +864,7 @@ copy decodes as `Default` because its object is a single string.
   pattern and fill in their known codes. In-memory code and row streams
   can do the same when slicing or gathering a copy.
 - **File scans** can read all four columns but decode only requested
-  code columns. A [file row read](../core/src/store/indexes/serve/file.rs#L277 "rows_at")
+  code columns. A [file row read](../core/src/store/indexes/serve/file.rs#L287 "rows_at")
   still needs all four.
 - **Base row ids** are separate. A chained match, partition or base
   gather can need the `rid` column. Counting known ranges does not.
@@ -1083,7 +1083,7 @@ can be sliced without copying.
 | `MASK_SCAN_MIN_MORSELS` | 16 | [`spread.rs`](../core/src/store/scan/spread.rs#L60) | the morsels from which a mask scan of one equality spreads; one of more equalities spreads from this many divided by them, rounded up, and from 2 at least |
 | `MAX_HELPERS` | 7 | [`spread.rs`](../core/src/store/scan/spread.rs#L141) | the most helper threads one spread compare leases, eight threads with its caller's |
 | `FIRST_PIECE_PART` | 4 | [`spread.rs`](../core/src/store/scan/spread.rs#L145) | the part of a morsel a spreading compare's caller answers alone before leasing helpers |
-| `FIRST_PIECE_ROWS` | 8192 | [`pieces.rs`](../core/src/store/scan/pieces.rs#L20) | the first piece of a residual compare left pending, of a file filter's early-exit loop, and of a window of an unlocated served file run's first rows, each piece after four times the one before; a compare over this many rows or fewer runs at once, at the match or at the keep that narrows it |
+| `FIRST_PIECE_ROWS` | 8192 | [`pieces.rs`](../core/src/store/scan/pieces.rs#L21) | the first piece of a residual compare left pending, of a file filter's early-exit loop, of a window of an unlocated served file run's first rows, and of the pass a window or capped count of a kept served view runs, each piece after four times the one before (a pass up to the most rows it reads at once); a compare over this many rows or fewer runs at once, at the match or at the keep that narrows it |
 | `CHAIN_MIN_ROWS` | 1024 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L297) | the narrowest pending run whose match, built for its rows or a probe's keeps, names its pattern, so that a match chained on its view is one match of both patterns, and a subject set kept on a by-reference run is located in the base ([§10](#10-chained-matches)) |
 | `ROWS_PER_SEARCHED_CODE` | 750 | [`located/aggregate.rs`](../core/src/store/query/located/aggregate.rs#L198) | the rows a code from which a sorted run's value counts are taken from its boundaries: a search a code, about 0.65 µs, costs less than a pass over its rows, about 0.9 ns each ([§15.6](#156-a-columns-bounds-and-value-counts)) |
 
@@ -1344,9 +1344,14 @@ ones. A keep can also [exclude zones from a pending comparison](../core/src/stor
   ranges test decoded codes. Code lists are not installed as Vortex
   filter expressions.
 - **On a copy:** use the [index's zones](../core/src/store/indexes/serve/zones.rs#L46 "zone_parts")
-  and columns. In memory, read [ids for matching positions](../core/src/store/indexes/serve/memory/keep.rs#L48 "rows_admitted")
+  and columns. In memory, read [ids for matching positions](../core/src/store/indexes/serve/memory/keep.rs#L49 "rows_admitted")
   rather than gathering every candidate from the base. On file, read the
-  [relevant parts of the child](../core/src/store/indexes/serve/file/keep.rs#L116 "pass_parts").
+  [relevant parts of the child](../core/src/store/indexes/serve/file/keep.rs#L124 "pass_pieces")
+  through its chunk probes, at most
+  [32,768 rows at a time](../core/src/store/indexes/serve/file/keep.rs#L38 "PASS_READ_ROWS").
+  Where a residual term filters the run, [find its rows first](../core/src/store/indexes/serve/file/run.rs#L112 "run_rows_in"):
+  one read of the run for all of them, or growing pieces of it for a
+  window or capped count.
 
 #### Several ranges
 
@@ -1450,7 +1455,7 @@ can stop after the first piece that reaches its cap.
 [counting their matches](#63-residual-column-filtering). On file,
 it consumes splits in file order, even where more than 42 of them make
 [workers evaluate several](file-format.md#scans) at once.
-Small limits use [growing pieces](../core/src/store/scan/pieces.rs#L30 "growing_pieces")
+Small limits use [growing pieces](../core/src/store/scan/pieces.rs#L31 "growing_pieces")
 within each split, so a successful `exists()` need not scan the split
 to the end. Full counts have no ordering requirement and can add split
 counts as they finish.
