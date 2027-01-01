@@ -127,7 +127,7 @@ impl LazyRowIds {
                 }
             }
             // A checked run skips the zones before the window by their
-            // counts and reads the rest in growing runs until it fills.
+            // counts and reads the rest only until it fills.
             LazyRowIds::Checked(run) if run.ascending => run.window(offset, limit)?,
             #[cfg(feature = "file-io")]
             LazyRowIds::File(ids) => return ids.window(offset, limit).await,

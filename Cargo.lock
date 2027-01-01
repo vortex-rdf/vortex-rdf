@@ -3126,6 +3126,7 @@ dependencies = [
  "tokio",
  "vortex-array",
  "vortex-btrblocks",
+ "vortex-buffer",
  "vortex-edition",
  "vortex-error",
  "vortex-expr",

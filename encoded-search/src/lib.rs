@@ -16,6 +16,7 @@ mod words;
 pub use owned::OwnedSortedProbe;
 use runs::RunRead;
 pub use runs::{RunReads, WHOLE_RUN_MIN_ROWS};
+pub use search::EqSearch;
 
 #[cfg(feature = "layout")]
 mod layout;
@@ -225,6 +226,12 @@ impl<'a> SortedProbe<'a> {
         );
         self.root
             .eq_into(start, len, needle, 0, &mut search::Offsets(out));
+    }
+
+    /// A search for the values equal to `needle` in one window after another
+    /// of the column ([`EqSearch`]). Needs no sortedness.
+    pub fn eq_search(&self, needle: u64) -> EqSearch<'_> {
+        EqSearch::new(&self.root, needle)
     }
 
     /// The exact values at `indices`, in their order, into `out`: ascending

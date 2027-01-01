@@ -84,8 +84,10 @@ fn compared_unobserved(
 /// equality of `eqs`, ascending: found on its column's encoding through the
 /// component's probe (`eq_offsets`, a dictionary's codes against the code),
 /// or decoded and compared, a string graph column's compared as the base's
-/// are. A run bound to a graph checks its rows this way, contiguous inside
-/// the component; any other shape takes the base's compare.
+/// are. A run bound to a graph, contiguous inside the component, finds all of
+/// its rows this way, where a window or a pass over them searches it zone by
+/// zone ([`ZoneSearch`](super::ZoneSearch)); any other shape takes the base's
+/// compare.
 pub(super) fn component_compared(
     table: ResidualTable<'_>,
     selection: RowSelection,

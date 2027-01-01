@@ -21,7 +21,8 @@ impl ResidualCompare<'_> {
     /// every one, [`full_count`](Self::full_count)): the count, or at least
     /// `cap` and never more than the count. A capped count goes part by
     /// part, each counted unread where it can be ([`unread`](Self::unread))
-    /// and compared otherwise, as it may stop at its first.
+    /// and by its matches otherwise ([`matched`](Self::matched)), as it may
+    /// stop at its first.
     pub(crate) fn count(&self, cap: Option<usize>) -> Result<usize> {
         let Some(cap) = cap else {
             return Ok(self.full_count()?.0);
@@ -29,14 +30,18 @@ impl ResidualCompare<'_> {
         let Some(span) = span(&self.selected_rows()) else {
             return Ok(0);
         };
-        let mut count = 0;
+        // The search for the zones not counted unread, made for the first.
+        let (mut count, mut search) = (0, None);
         for part in self.parts(span, cap) {
             if count >= cap {
                 break;
             }
             count += match self.unread(&part) {
                 Some(matches) => matches,
-                None => self.matched(&part)?.len(self.len()),
+                None => {
+                    let search = search.get_or_insert_with(|| self.zone_search());
+                    self.matched(&part, search.as_mut())?.len(self.len())
+                }
             };
         }
         Ok(count)

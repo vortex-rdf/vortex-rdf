@@ -234,7 +234,7 @@ Each stage in the code, and where the details are below:
 | Prelude | [`memory.rs:53-79`](../core/src/store/query/matching/memory.rs#L53-L79 "MemoryBase") | [§6](#6-the-in-memory-path) |
 | 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L210), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
 | 2 · secondary-index routing | [`memory.rs:82-162`](../core/src/store/query/matching/memory.rs#L82-L162 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L527), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L278) | [§6.2](#62-secondary-index-routing) |
-| 3 · residual column filtering | [`memory.rs:164-179`](../core/src/store/query/matching/memory.rs#L164-L179 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L291), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual/compare.rs#L139) | [§6.3](#63-residual-column-filtering) |
+| 3 · residual column filtering | [`memory.rs:164-179`](../core/src/store/query/matching/memory.rs#L164-L179 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L291), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual/compare.rs#L141) | [§6.3](#63-residual-column-filtering) |
 | 4 · finalize | [`memory.rs:181-188`](../core/src/store/query/matching/memory.rs#L181-L188 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
 ### 6.1 Prefix probe
@@ -331,16 +331,16 @@ column ([`keeps`](../core/src/zone_stats/quad_zones.rs#L77): the Dictionary
 layout's components and a string layout's copy children, built or loaded).
 The run's rows are contiguous in the component, so the component's own `g`
 column decides them a zone at a time
-([`GraphCheck`](../core/src/store/indexes/graph_check.rs#L44)) instead of
+([`GraphCheck`](../core/src/store/indexes/graph_check.rs#L45)) instead of
 stage 3 comparing the graph at the base rows the run lists:
 
 - a zone whose bounds or recorded graphs rule the graph out is skipped, and
   a zone of the graph alone is taken whole;
 - a mixed zone is counted from its recorded graphs when the run holds the
   whole zone, else on the graph column's encoding (`count_eq`), else by
-  comparing its graphs; its matching rows are found on the encoding
-  (`eq_offsets`). A string graph column's map records each zone's bounds
-  alone, so its mixed zones are compared.
+  comparing its graphs; its matching rows are found on the encoding too. A
+  string graph column's map records each zone's bounds alone, so its mixed
+  zones are compared.
 
 Once the index handles a graph, the residual filter need not check it
 again. What happens next depends on the result the caller needs:
@@ -415,7 +415,7 @@ groups adjacent zones that need the same comparisons. When several
 mixed groups cover more than half the selection, comparing the selection
 once can avoid decoding many slices. The same applies to a comparison
 over the entire base. A single mixed group in a narrower range can be
-[compared on its own](../core/src/store/scan/residual.rs#L333 "rows").
+[compared on its own](../core/src/store/scan/residual.rs#L367 "rows").
 
 Without zone maps, compare the candidates directly. With
 `VORTEX_RDF_ZONES=0`, [bounds can still exclude rows](../core/src/store/scan/residual/statistics.rs#L83 "unasked_classes"),
@@ -459,9 +459,9 @@ other scans need the threads. Set `VORTEX_RDF_SPREAD=0` to disable helpers.
 A file's filters [use the runtime's workers](file-format.md#scans) instead.
 
 **When does the comparison run?** The store [compares up to 8,192 rows
-immediately](../core/src/store/view/pending.rs#L41 "residual_selection").
+immediately](../core/src/store/view/pending.rs#L45 "residual_selection").
 Larger selections keep a
-[`PendingResidual`](../core/src/store/view/pending.rs#L72). Until the rows
+[`PendingResidual`](../core/src/store/view/pending.rs#L76). Until the rows
 are known, [view statistics](interfaces.md#3-what-a-view-promises-before-it-is-read)
 report a pending filter and an upper bound, unless predicate counts
 already give the exact answer.
@@ -470,15 +470,29 @@ already give the exact answer.
 |---|---|
 | [Keep](#151-keep--a-code-set-or-range-per-column) | A search can narrow the candidates before the comparison. Otherwise the keep can still rule out entire zones. |
 | Read rows, chain another match or split into several partitions | Compute the full selection once. Clones share the matching ids. |
-| [Window](../core/src/store/scan/residual.rs#L271 "window") | Skip zones by count until the offset, then find rows until the window fills. A zero limit reads nothing. |
-| [Count](../core/src/store/scan/residual/count.rs#L25 "count") | Skip impossible zones and add the selected rows in guaranteed zones. A capped count can stop early. |
+| [Window](../core/src/store/scan/residual.rs#L305 "window") | Skip zones by count until the offset, then find rows one zone at a time until the window fills. A zero limit reads nothing. |
+| [Count](../core/src/store/scan/residual/count.rs#L26 "count") | Skip impossible zones and add the selected rows in guaranteed zones. A capped count can stop early. |
 
 In a mixed zone with one equality left, a count can use the recorded
 graph counts for a whole zone or `count_eq` on contiguous encoded values.
 Otherwise it compares the remaining columns. A full comparison can cache
-the matching ids for later reads. Without zone classes, a limited read
+the matching ids for later reads.
+
+A window and a keep's pass search a mixed zone on the columns' encodings
+([`ZoneSearch`](../core/src/store/scan/residual/search.rs#L23 "ZoneSearch")),
+as does a capped count with more than one equality left. An `eq_search` marks
+the zone's rows that hold one column's code. Each further column is then
+searched only in the blocks of 1,024 rows where one is still marked. A column
+whose code is missing from a block goes first in the next zone. Finding a
+zone's matches costs about as much as counting them, so these reads take one
+zone at a time and stop at the zone that holds their last row. They use no
+helpers, even when they search the whole selection.
+
+String columns and rows listed by id are compared instead: a capped count
+still goes zone by zone, and the other two compare runs of zones, 8,192 rows
+first and four times as many each time. Without zone classes, a limited read
 works in [growing pieces](../core/src/store/scan/residual/statistics.rs#L135 "Pieces")
-starting at 8,192 rows and increasing fourfold.
+of the same sizes.
 
 **Shortcut for a single predicate.** If the view covers the whole base
 and only the predicate restricts the result, the store can use

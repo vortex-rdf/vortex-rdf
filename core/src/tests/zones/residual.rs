@@ -245,15 +245,14 @@ async fn residual_windows_jump_by_zone_counts() {
 
 /// `(? ? ? g5)` on `Graphs::Seventeen` in memory: every zone holds seventeen
 /// graphs row by row, more than the zones record, so every zone is mixed and
-/// a seventeenth of its rows match. A window reads the zones in growing
-/// runs, compared one at a time, a zone's rows first and four times as many
-/// each after, and counts none of them first: a window its matches never
-/// fill takes three compares, and one the first zone fills compares that
-/// zone alone. A window with an offset counts the zones before it on their
-/// encoding, the zone holding its first match too, then reads from that
-/// zone in growing runs again. Each answers as with zones off.
+/// a seventeenth of its rows match. A window searches the zones one at a
+/// time and counts none of them first: one its matches never fill searches
+/// all ten, and one the first zone fills that zone alone. A window with an
+/// offset counts the zones before it on their encoding, the zone holding its
+/// first match too, then searches from that zone on. Each answers as with
+/// zones off.
 #[tokio::test]
-async fn residual_windows_compare_growing_runs() {
+async fn residual_windows_search_one_zone_at_a_time() {
     let store = built_store(
         zone_quads(Graphs::Seventeen),
         LayoutStrategy::Dictionary,
@@ -262,14 +261,14 @@ async fn residual_windows_compare_growing_runs() {
     .await;
     let g5 = code_of(&store, "<http://example.org/g5>").await;
     let pattern = crate::CodePattern::new(None, None, None, Some(g5));
-    let (rows, zone) = (2 * RUN as u64, ZONE_ROWS as u64);
+    let zone_rows = |zone: usize| ZONE_ROWS.min(2 * RUN - zone * ZONE_ROWS) as u64;
     // Each run's 40,000 rows hold graph 5 on every seventeenth row from
     // its fifth: 482 rows in its first zone, 1,446 in three and 1,928 in
     // four. Both runs hold 4,706 of them, too few to fill 5,000 rows.
-    for (offset, limit, counted, compared) in [
-        (0, 5_000, 0, vec![zone, 4 * zone, rows - 5 * zone]),
-        (0, 10, 0, vec![zone]),
-        (1_500, 5_000, 4, vec![zone, 4 * zone, rows - 8 * zone]),
+    for (offset, limit, counted, searched) in [
+        (0, 5_000, 0, 0..10),
+        (0, 10, 0, 0..1),
+        (1_500, 5_000, 4, 3..10),
     ] {
         let tag = format!("the window {offset}..+{limit}");
         let window = || async {
@@ -286,7 +285,8 @@ async fn residual_windows_compare_growing_runs() {
             counted,
             "{tag}: the zones counted"
         );
-        assert_eq!(compared_rows(&rec), compared, "{tag}: the runs compared");
+        let searched: Vec<u64> = searched.map(zone_rows).collect();
+        assert_eq!(compared_rows(&rec), searched, "{tag}: the zones searched");
     }
 }
 
