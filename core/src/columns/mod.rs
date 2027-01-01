@@ -1,20 +1,20 @@
 //! Kernels over plain slices. Most take [`TermCode`] columns: distinct values
-//! and value counts, the starts of runs of equal rows, the group ids of one or
-//! more key columns ([`group_ids`]), an index gather, and an equi-join (its
-//! pair count, its row pairs, refused past a cap before either output is
-//! allocated, and its build side [`CodeGroups`], which joins a left column
-//! slice by slice and can gather the joined columns). They preserve order:
-//! distinct values and groups come out in first-seen order, join pairs in
-//! nested-loop order (left rows in order, each with its right matches in their
-//! order). Row indices and counts are `u64`, the codes' width, so one column
-//! type carries all three. Each of them that looks codes up uses a
-//! direct-mapped table when the code range is dense relative to the column
-//! (`dense_table_fits`), else a hash map under the fast hasher of the
-//! code-keyed maps (the join's too). The fold ([`fold_by_group`]) takes a
-//! column of values in its native type and the group id of each row, and
-//! answers each group's counts, least and greatest rows and sum;
-//! [`sum_selections`] answers the counts and the sum of each of several row
-//! selections, which may overlap.
+//! and value counts, the starts of runs of equal rows, the rows where two
+//! columns agree, the group ids of one or more key columns ([`group_ids`]), an
+//! index gather, and an equi-join (its pair count, its row pairs, refused past
+//! a cap before either output is allocated, and its build side [`CodeGroups`],
+//! which joins a left column slice by slice and can gather the joined
+//! columns). They preserve order: distinct values and groups come out in
+//! first-seen order, join pairs in nested-loop order (left rows in order, each
+//! with its right matches in their order). Row indices and counts are `u64`,
+//! the codes' width, so one column type carries all three. Each of them that
+//! looks codes up uses a direct-mapped table when the code range is dense
+//! relative to the column (`dense_table_fits`), else a hash map under the fast
+//! hasher of the code-keyed maps (the join's too). The fold
+//! ([`fold_by_group`]) takes a column of values in its native type and the
+//! group id of each row, and answers each group's counts, least and greatest
+//! rows and sum; [`sum_selections`] answers the counts and the sum of each of
+//! several row selections, which may overlap.
 //!
 //! The kernels over one column, and the table rule they share with the others,
 //! are here; the group ids are in `group.rs`, the fold in `fold.rs`, the
@@ -32,7 +32,7 @@ pub use group::{GroupIds, group_ids};
 pub use join::{CodeGroups, equi_join_indices, join_count};
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use vortex_buffer::Buffer;
+use vortex_buffer::{BitBuffer, Buffer};
 
 use crate::store::schema::TermCode;
 
@@ -155,6 +155,18 @@ pub fn run_starts(columns: &[&[TermCode]]) -> Option<Buffer<u64>> {
     })))
 }
 
+/// The rows where two equally long columns hold the same code, ascending: the
+/// matches of a pattern that repeats a variable (`?x :knows ?x`, its subjects
+/// against its objects), or the pairs of [`equi_join_indices`] that agree on a
+/// second key. `None` when the columns differ in length.
+pub fn equal_rows(a: &[TermCode], b: &[TermCode]) -> Option<Buffer<u64>> {
+    (a.len() == b.len()).then(|| {
+        // Into one bit a row first, which takes no branch to mispredict.
+        let equal = BitBuffer::collect_bool(a.len(), |i| a[i] == b[i]);
+        Buffer::from_iter(equal.set_indices().map(|i| i as u64))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +185,21 @@ mod tests {
         assert!(run_starts(&[&s, &p[..2]]).is_none());
         assert!(run_starts(&[]).unwrap().is_empty());
         assert!(run_starts(&[&[]]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn equal_rows_are_those_where_both_columns_agree() {
+        // Row 3 would agree too if the codes were compared as 32 bits.
+        let s = [1, 2, 3, WIDE, 5];
+        let o = [1, 3, 3, 7, 5];
+        assert_eq!(equal_rows(&s, &o).unwrap().as_slice(), &[0, 2, 4]);
+        assert!(equal_rows(&s, &o[..2]).is_none());
+        assert!(equal_rows(&[], &[]).unwrap().is_empty());
+        // Past the 64 rows one word of the comparison's bits holds.
+        let row: Vec<TermCode> = (0..200).collect();
+        let third: Vec<TermCode> = (0..200).map(|i| i + TermCode::from(i % 3 != 0)).collect();
+        let rows = equal_rows(&row, &third).unwrap();
+        assert!(rows.iter().copied().eq((0..200).step_by(3)));
     }
 
     #[test]
