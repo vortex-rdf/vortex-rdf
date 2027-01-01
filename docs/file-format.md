@@ -1052,7 +1052,7 @@ open rather than being read around.
 | `DICT_BOUNDS_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L62) |
 | `INDEX_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L66) |
 | `PREDICATE_COUNTS_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L78) |
-| `LOCATED_POINT_READ_MAX_ROWS` | 1,024 rows. Use probes for short located runs. File reads of consecutive positions can use probes at any length. | [`selection.rs`](../core/src/store/view/selection.rs#L251) |
+| `LOCATED_POINT_READ_MAX_ROWS` | 1,024 rows. Use probes for short located runs. File reads of consecutive positions, and a `Probe`'s in memory, can use probes at any length. | [`selection.rs`](../core/src/store/view/selection.rs#L251) |
 | `EAGER_RID_READ_MAX_ROWS` | 256 rows. A [file-backed copy](matching.md#82-secondarybycopy--two-sorted-quad-copies) reads ids immediately up to this width and defers them above it. | [`indexes/file.rs`](../core/src/store/indexes/file.rs#L34) |
 | `SCATTERED_POINT_READ_MAX_ROWS` | 256 rows. Use point reads for small scattered selections. [File reads](matching.md#11-what-the-derived-view-costs-at-read-time) can also use them for sparse ids per split. | [`selection.rs`](../core/src/store/view/selection.rs#L262) |
 | `POINT_READ_ROWS` | 256 rows — exact row ids at most one per this many rows of the splits holding them check a pending filter by point reads, which cost about what a filtered scan spends on that many rows ([matching.md §7](matching.md#7-the-file-path)) | [`read_plan.rs`](../core/src/store/scan/read_plan.rs#L23) |

@@ -397,10 +397,9 @@ pub(crate) enum Event {
     /// A block of a located run's rows read, for a lookup's window or a
     /// stream's chunk: this many rows of the run, before its checks.
     LocatedBlock(u64),
-    /// A located run's codes read by Vortex instead of through probes, this
-    /// many rows of one column sliced and decoded: in memory those of a run
-    /// past the point-read cap, on file those of a leaf whose encoding
-    /// declines its probe.
+    /// A located run's codes on file read by Vortex instead of through
+    /// probes, this many rows of one column sliced and decoded: those of a
+    /// leaf whose encoding declines its probe.
     LocatedVortexRead(u64),
     /// A located run's codes on file at more ids than a point read takes,
     /// read by one Vortex take of the leaves holding them: this many ids
