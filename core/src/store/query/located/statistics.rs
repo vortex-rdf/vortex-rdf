@@ -147,7 +147,10 @@ impl StatisticsSource {
 /// (`None`), as without zones.
 ///
 /// [`arm`]: LocatedRun::arm
-pub(super) async fn admit(mut run: LocatedRun, tables: &Tables<'_>) -> Result<Option<LocatedRun>> {
+pub(super) async fn admit<'a>(
+    mut run: LocatedRun<'a>,
+    tables: &Tables<'_>,
+) -> Result<Option<LocatedRun<'a>>> {
     run.arm(tables);
     if run.len() > gap_rows() && run.checks.iter().all(Check::is_positional) {
         run.ask_statistics().await?;
@@ -156,7 +159,7 @@ pub(super) async fn admit(mut run: LocatedRun, tables: &Tables<'_>) -> Result<Op
     Ok(answers.then_some(run))
 }
 
-impl LocatedRun {
+impl LocatedRun<'_> {
     /// Asks the base's statistics for the run's checks
     /// ([`decide_by_statistics`]) if they are still to ask; once asked, or
     /// with none to ask, it does nothing.
@@ -221,7 +224,7 @@ impl LocatedRun {
 /// columns, which hold its values.
 pub(super) async fn decide_by_statistics(
     source: &StatisticsSource,
-    run: &mut LocatedRun,
+    run: &mut LocatedRun<'_>,
 ) -> Result<()> {
     observe!(StatisticsAsked);
     let rows = run.len();
@@ -309,7 +312,7 @@ pub(super) fn left_rows(zones: &ZoneSet, positions: Range<u64>) -> u64 {
 /// or neither a check nor a keep has one, for the run to check every row.
 pub(super) async fn run_zones(
     source: &StatisticsSource,
-    run: &LocatedRun,
+    run: &LocatedRun<'_>,
     codes: &[ZoneCodes],
 ) -> Result<Option<ZoneSet>> {
     let Some(table) = run.table.store_table() else {
@@ -340,7 +343,7 @@ pub(super) async fn run_zones(
 /// `None` with no such check or keep, or none with a zone map.
 pub(super) async fn row_zones(
     source: &StatisticsSource,
-    run: &LocatedRun,
+    run: &LocatedRun<'_>,
     codes: &[ZoneCodes],
     covered: u32,
 ) -> Result<Option<ZoneSet>> {
@@ -357,10 +360,7 @@ pub(super) async fn row_zones(
     if graph.is_none() && keeps.is_empty() {
         return Ok(None);
     }
-    let table = match run.table {
-        RunTable::Sorted { table, .. } => table,
-        RunTable::Reference { .. } | RunTable::Listed { .. } => StoreTable::Quads,
-    };
+    let table = run.table.rows_table();
     let (mut checks, unzoned) = keep_checks(source, table, &keeps).await?;
     if let Some(check) = graph
         && let Some(zones) = source.zones(table, GRAPH_SLOT).await?

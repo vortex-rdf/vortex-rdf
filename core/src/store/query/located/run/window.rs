@@ -66,7 +66,7 @@ impl Rows {
     }
 }
 
-impl LocatedRun {
+impl LocatedRun<'_> {
     /// The window `offset..offset + limit` (`None`: to the last) of the
     /// run's matches, beside their number: with no slot checked the run's
     /// length, and only the window's rows read; otherwise the whole run is
@@ -341,7 +341,7 @@ impl LocatedRun {
     /// the end of the run holding that row, each run's rows ascending;
     /// otherwise the run's.
     fn walk_end(&self, at: u64) -> u64 {
-        let RunTable::Listed { rows, .. } = &self.table else {
+        let RunTable::Listed { rows } = &self.table else {
             return self.len();
         };
         let Some(ends) = rows.ends() else {
@@ -381,7 +381,7 @@ impl LocatedRun {
     /// other read merges it. Merging file runs avoids reading the same
     /// column leaves once per run.
     async fn runs_worth_walking(&mut self) -> Result<bool> {
-        let RunTable::Listed { rows, .. } = &mut self.table else {
+        let RunTable::Listed { rows } = &mut self.table else {
             return Ok(false);
         };
         let len = rows.len();
@@ -423,7 +423,7 @@ impl LocatedRun {
     /// short to walk ([`runs_worth_walking`](Self::runs_worth_walking)).
     async fn merge_listed(&mut self) -> Result<()> {
         match &mut self.table {
-            RunTable::Listed { rows, .. } => rows.merge().await,
+            RunTable::Listed { rows } => rows.merge().await,
             _ => Ok(()),
         }
     }
@@ -477,7 +477,7 @@ impl LocatedRun {
         let short_after = batch.max(FIRST_GAP_BLOCK);
         let walk = Walk::new(offset, limit, false, true);
         futures::stream::try_unfold(
-            (self, walk, Held::new(), wanted),
+            (self.into_owned(), walk, Held::new(), wanted),
             move |(mut run, mut walk, mut held, wanted)| async move {
                 let from = walk.read;
                 while held.len() < batch && (held.len() == 0 || walk.read - from < short_after) {

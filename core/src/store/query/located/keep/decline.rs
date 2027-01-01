@@ -14,7 +14,7 @@ use crate::store::query::keep::Keep;
 use crate::store::query::planner::{Question, RunLookup, decide, locates_over_any_view};
 use crate::store::schema::QuadColumn;
 
-impl LocatedRun {
+impl LocatedRun<'_> {
     /// The question of whether the general match finds the rows `keep` on
     /// `slot` admits for less than testing the run's rows costs
     /// ([`Question::RunDecline`]), asked of a keep it looks up: one it
@@ -55,7 +55,7 @@ impl LocatedRun {
         let rows = self.len();
         let subject = slot == QuadColumn::S.index();
         let (searched, copy) = match &self.table {
-            RunTable::Sorted { table, .. } => (
+            RunTable::Sorted { table } => (
                 sorted_slot(*table, &self.codes) == Some(slot),
                 *table != StoreTable::Quads,
             ),
@@ -163,7 +163,7 @@ impl LocatedRun {
     /// with checks, which the general match serves with its rows pending.
     fn checked_copy(&self) -> bool {
         !self.checks.is_empty()
-            && matches!(self.table, RunTable::Sorted { table, .. } if table != StoreTable::Quads)
+            && matches!(self.table, RunTable::Sorted { table } if table != StoreTable::Quads)
     }
 
     /// The rows the general match's searches of `codes` codes on the slot
@@ -176,7 +176,6 @@ impl LocatedRun {
         let predicate = match &self.table {
             RunTable::Sorted {
                 table: StoreTable::Posg,
-                ..
             } if sorted_slot(StoreTable::Posg, &self.codes) == Some(QuadColumn::O.index()) => {
                 self.codes[QuadColumn::P.index()]
             }

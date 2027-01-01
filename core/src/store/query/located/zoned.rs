@@ -12,7 +12,7 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::zone_stats::zone_set::{ZoneClass, ZonePart, ZoneSet};
 
-impl LocatedRun {
+impl LocatedRun<'_> {
     /// The zones that decide the run's every check and keep, where the
     /// statistics class them all: the run's matches are walked and counted
     /// zone by zone ([`walk_block`](Self::walk_block)). A run with a check
@@ -124,7 +124,7 @@ impl LocatedRun {
                 RowTest::ById(check, other) => self.by_id(check, other, read.to_vec()).await?,
                 RowTest::Keep(keep) => {
                     observe!(LocatedKeepRead(read.len() as u64));
-                    let codes = self.table.columns()[keep.slot].take(read).await?;
+                    let codes = self.row_columns()[keep.slot].take(read).await?;
                     let mut passed = read.to_vec();
                     // One code a row, in the rows' order.
                     passed.truncate(codes.len());

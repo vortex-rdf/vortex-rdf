@@ -9,7 +9,7 @@ use std::sync::Arc;
 use vortex_buffer::Buffer;
 
 use crate::error::Result;
-use crate::store::layouts::{PatternCodes, QuadPattern};
+use crate::store::layouts::{PatternCodes, QuadPattern, TermRef};
 use crate::store::schema::TermCode;
 
 use super::FileBackedDict;
@@ -74,7 +74,7 @@ impl DictAccess {
                     .bound_roles()
                     .filter(|term| term.code().is_none())
                     .collect();
-                let rendered: Vec<String> = terms.iter().map(ToString::to_string).collect();
+                let rendered: Vec<String> = terms.iter().map(TermRef::rendered).collect();
                 let resolved =
                     futures::future::join_all(rendered.iter().map(|t| fb.encode_exact(t))).await;
                 for (term, code) in terms.into_iter().zip(resolved) {
