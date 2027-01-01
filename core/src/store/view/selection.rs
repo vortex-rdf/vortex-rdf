@@ -240,14 +240,14 @@ pub(crate) fn window_rows(offset: usize, limit: usize, width: u64) -> Option<Ran
 
 /// Rows up to which rows already located are read point by point through
 /// encoded-search probes, on either backend, instead of a Vortex slice, take
-/// or scan, when a consumer asks for them: a served view's run, a located
-/// run's row ids and codes ([`point_sized`]). A Vortex read costs a fixed
-/// amount per column (optimizer pass, execution context, decoding whole
-/// chunks) whatever the row count, a probe read a little per row per column,
-/// and batched probe reads cost less on every encoding up to this many rows.
-/// A located run's consecutive rows on file read through probes at any
-/// length: there the Vortex read is a take of their positions, which decodes
-/// each chunk it touches into scratch first.
+/// or scan, when a consumer asks for them: a served view's run, the rows a
+/// list of ids names ([`point_sized`]). A Vortex read costs a fixed amount
+/// per column (optimizer pass, execution context, decoding whole chunks)
+/// whatever the row count, a probe read a little per row per column, and
+/// batched probe reads cost less on every encoding up to this many rows. A
+/// located run's consecutive rows read through probes at any length, on
+/// file and in memory: a probe decodes each chunk they span once, as a
+/// Vortex slice of them does, without that fixed cost.
 pub(crate) const LOCATED_POINT_READ_MAX_ROWS: usize = 1_024;
 
 /// Rows up to which rows that may lie anywhere in a base, or that a probe

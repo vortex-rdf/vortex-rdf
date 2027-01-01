@@ -7,8 +7,6 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use vortex_array::VortexSessionExecute as _;
-use vortex_array::arrays::PrimitiveArray;
 use vortex_buffer::Buffer;
 #[cfg(feature = "file-io")]
 use vortex_layout::segments::SegmentSource;
@@ -19,8 +17,6 @@ use vortex_rdf_encoded_search::OwnedSortedProbe;
 use vortex_session::VortexSession;
 
 use crate::error::Result;
-use crate::observe::observe;
-use crate::session::VORTEX_SESSION;
 #[cfg(feature = "file-io")]
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::probes::probe_buffer;
@@ -29,7 +25,6 @@ use crate::store::scan::column_reads::{
     PastPointCap, Yields, leaves_holding, listed_in, read_codes, take_codes,
 };
 use crate::store::schema::TermCode;
-use crate::store::view::selection::point_sized;
 
 /// A table's `(s, p, o, g)` columns.
 pub(super) type Columns = [Column; 4];
@@ -237,11 +232,9 @@ impl Column {
         matches!(&*self.0, Probes::File { .. }).then(Yields::new)
     }
 
-    /// The codes at `rows`: on file a run of any length, read through the
-    /// probes of the leaves it spans ([`read_codes`]); in memory a short run
-    /// ([`point_sized`]) read through the column's probe, and any other
-    /// sliced from the column and decoded, Vortex's own read, which costs
-    /// about what the probe's does on a long block.
+    /// The codes at `rows`, a run of any length: read through the column's
+    /// probe in memory, and on file through those of the leaves it spans
+    /// ([`read_codes`]).
     pub(super) async fn read(&self, rows: Range<u64>) -> Result<Buffer<TermCode>> {
         match &*self.0 {
             #[cfg(feature = "file-io")]
@@ -255,18 +248,10 @@ impl Column {
                 if rows.is_empty() {
                     return Ok(Buffer::empty());
                 }
-                let (start, end) = (rows.start as usize, rows.end as usize);
-                if point_sized(rows.end - rows.start) {
-                    let mut codes = Vec::with_capacity(end - start);
-                    probe.probe().extend_into(start, end - start, &mut codes);
-                    return Ok(Buffer::from(codes));
-                }
-                observe!(LocatedVortexRead(rows.end - rows.start));
-                let mut ctx = VORTEX_SESSION.create_execution_ctx();
-                let slice = probe.array().slice(start..end)?;
-                Ok(slice
-                    .execute::<PrimitiveArray>(&mut ctx)?
-                    .into_buffer::<TermCode>())
+                let (start, len) = (rows.start as usize, (rows.end - rows.start) as usize);
+                let mut codes = Vec::with_capacity(len);
+                probe.probe().extend_into(start, len, &mut codes);
+                Ok(Buffer::from(codes))
             }
         }
     }
