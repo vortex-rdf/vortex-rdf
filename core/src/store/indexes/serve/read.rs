@@ -71,7 +71,7 @@ pub(crate) enum PointRead {
 
 impl PointRead {
     /// How many rows these are.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "file-io"))]
     pub(crate) fn len(&self) -> usize {
         match self {
             PointRead::At(positions) => positions.len(),

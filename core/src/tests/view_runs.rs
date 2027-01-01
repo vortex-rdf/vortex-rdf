@@ -528,3 +528,48 @@ async fn the_piecewise_read_hands_on_a_declined_leaf_whole() {
         "the declined leaf taken"
     );
 }
+
+/// The rows of a leaf whose encoding declines its probe count towards the
+/// yields of the read that decodes it, like those read through a probe: of
+/// an index's subjects in leaves of 700 rows, the second leaf without a
+/// probe, both located reads of the second and the third leaf yield once,
+/// between the two, where a yield is due every 700 rows.
+#[tokio::test]
+async fn located_column_reads_count_a_declined_leafs_rows() {
+    use crate::store::scan::column_reads::{read_code_pieces, read_codes};
+
+    let index = Some(IndexType::SecondaryByCopy);
+    let unprobed = Some(Unprobed::IndexLeaf {
+        component: "index:posg",
+        column: "s",
+        leaf: 1,
+    });
+    let (_dir, path) = write_chunked_store(&hub_quads(), 700, index, false, unprobed).await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let file = store.debug_native_file().unwrap();
+    let column = file.component_column_chunks("index:posg", "s").unwrap();
+    let (source, session) = (file.segment_source(), file.session());
+    let rows = 700..2_100;
+    let want = read_codes(&column, rows.clone(), &source, session)
+        .await
+        .unwrap();
+
+    let _every = ForcedYieldRows::set(700);
+    let rec = Recorder::start();
+    let (got, yields) = polled(read_codes(&column, rows.clone(), &source, session));
+    assert_eq!(got.unwrap(), want, "the one-shot read");
+    assert_eq!(yields, 1, "the one-shot read's yields");
+    let mut codes = Vec::new();
+    let read = read_code_pieces(&column, rows, &source, session, |_, piece| {
+        codes.extend_from_slice(piece);
+    });
+    let (read, yields) = polled(read);
+    read.unwrap();
+    assert_eq!(codes, want.as_slice(), "the piecewise read");
+    assert_eq!(yields, 1, "the piecewise read's yields");
+    assert_eq!(
+        rec.count(&Event::LocatedVortexRead(700)),
+        2,
+        "the declined leaf, once a read"
+    );
+}

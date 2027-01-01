@@ -320,9 +320,10 @@ impl<'a> Served<'a> {
     /// component's column is read through its probe a piece of the rows at
     /// a time, each code tested, and the ids of the rows kept alone
     /// ([`rows_admitted`](InMemoryServePlan::rows_admitted)); on file the
-    /// column is read over the rows, or at the kept rows, a read's rows
-    /// narrowed at once ([`kept_rows`](FileServePlan::kept_rows)). `None`
-    /// for an in-memory column no probe reads.
+    /// column and the ids are read a larger piece of the rows at a time,
+    /// each piece narrowed before the next is read
+    /// ([`kept_rows`](FileServePlan::kept_rows)). `None` for an in-memory
+    /// column no probe reads.
     async fn admitted(
         &self,
         column: QuadColumn,

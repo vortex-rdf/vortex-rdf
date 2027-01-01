@@ -9,8 +9,9 @@
 //! unlocated served file run's first rows reads the run in them
 //! (`serve::file`). A stream that may stop at its first windows reads a
 //! served run, in memory or its codes on file, in pieces that grow alike,
-//! each a whole number of its windows and at most a chunk's rows
-//! ([`window_pieces`]).
+//! each a whole number of its windows and at most a chunk's rows, and so
+//! does the keep pass of a window or a capped count over a served view, up
+//! to the most rows it reads at once ([`window_pieces`]).
 
 use std::ops::Range;
 

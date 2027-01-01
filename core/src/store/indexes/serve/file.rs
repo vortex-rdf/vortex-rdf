@@ -232,9 +232,7 @@ impl FileServePlan {
     /// order: point by point through the child's cached chunk probes, kept
     /// rows at their positions and runs as runs (a long one whole, short
     /// ones at their rows), or, where a probe declines (a string column), by
-    /// a scan of those rows, one run by its row range and any others selected
-    /// (Vortex's row indices), which reads only the child's chunks that hold
-    /// them.
+    /// a scan of those rows ([`scanned_columns`](Self::scanned_columns)).
     pub(crate) async fn columns_at(
         &self,
         file: &NativeStoreFile,
@@ -247,6 +245,18 @@ impl FileServePlan {
             rows.observe_runs();
             return Ok(read);
         }
+        self.scanned_columns(columns, rows).await
+    }
+
+    /// The child's `columns` at the child rows `rows` (not none), in their
+    /// order, by a scan of those rows, no probe asked: one run by its row
+    /// range and any others selected (Vortex's row indices), which reads only
+    /// the child's chunks that hold them.
+    async fn scanned_columns(
+        &self,
+        columns: &[&'static str],
+        rows: &PointRead,
+    ) -> Result<ArrayRef> {
         let scan = self.child.scan(columns)?;
         // One run, which may be a wide one, needs no list of its positions.
         if let Some([run]) = rows.runs() {
@@ -324,14 +334,7 @@ impl FileServePlan {
             .read_columns(file, span.read(0..span.len()), &with_rids)
             .await?;
         let rids = extract_codes(read.clone(), &[COL_RID])?.remove(0);
-        observe!(RidsRead(rids.len()));
-        let rows = ServedRows {
-            positions: positions_of(runs),
-            rids: base_rows(rids),
-        };
-        // The read covers the span's rows, which are its runs'.
-        debug_assert_eq!(rows.positions.len(), rows.rids.len());
-        Ok((rows, read))
+        Ok((rows_beside(positions_of(runs), rids), read))
     }
 
     /// The view's rows in the child's order, each with its base row id: the
@@ -446,14 +449,9 @@ impl FileServePlan {
 
     /// The code columns `columns` of the child rows `rows` (rows of the
     /// view's run), in their order, read through the child's chunk probes
-    /// straight into code buffers, with no chunk built: one run whole,
-    /// whatever its length ([`component_run_codes`]), several by their
-    /// lengths
-    /// ([`ColumnChunks::values_in`](vortex_rdf_encoded_search::ColumnChunks::values_in)),
-    /// and kept rows at their positions. Only the columns the plan's terms do
-    /// not pin are read, and the pinned ones filled with their codes
-    /// ([`ServedKeys::fill_pinned`]). `None` declines (a column without
-    /// probes, or a chunk without one under several runs or kept rows): the
+    /// ([`probed_codes`](Self::probed_codes)). Only the columns the plan's
+    /// terms do not pin are read, and the pinned ones filled with their codes
+    /// ([`ServedKeys::fill_pinned`]). `None` where the probes decline: the
     /// caller reads the rows' chunk.
     async fn point_codes(
         &self,
@@ -464,30 +462,51 @@ impl FileServePlan {
         let read: Vec<&'static str> = (self.keys.unpinned(columns).into_iter())
             .map(QuadColumn::name)
             .collect();
-        let component = self.child.name;
-        let (codes, len) = match rows.runs() {
-            Some([run]) => (
-                component_run_codes(file, component, &read, run.clone()).await?,
-                (run.end - run.start) as usize,
-            ),
-            _ => {
-                // The rows as the reads take them, counted by their plan.
-                let planned = read_rows(rows);
-                let len = planned.len();
-                let values = component_point_values(file, component, &read, planned).await?;
-                let codes = values.map(|values| values.into_iter().map(Buffer::from).collect());
-                (codes, len)
-            }
-        };
-        let Some(codes) = codes else {
+        let Some(codes) = self.probed_codes(file, &read, rows).await? else {
             return Ok(None);
         };
-        if !read.is_empty() {
-            rows.observe_runs();
-        }
-        observe!(ServedCodesRead(read));
+        let len = rows.len();
         observe!(PointCodesRead(len));
         Ok(Some(self.keys.fill_pinned(columns, codes, len)))
+    }
+
+    /// The codes of the child's `columns` at the child rows `rows`, one
+    /// buffer a column in that order, read through its chunk probes with no
+    /// chunk built: one run whole, whatever its length
+    /// ([`component_run_codes`]), several by their lengths
+    /// ([`ColumnChunks::values_in`](vortex_rdf_encoded_search::ColumnChunks::values_in)),
+    /// and kept rows at their positions. `None` declines (a column without
+    /// probes, or a chunk without one under several runs or kept rows).
+    async fn probed_codes(
+        &self,
+        file: &NativeStoreFile,
+        columns: &[&'static str],
+        rows: &PointRead,
+    ) -> Result<Option<Vec<Buffer<TermCode>>>> {
+        let component = self.child.name;
+        let codes = match rows.runs() {
+            Some([run]) => component_run_codes(file, component, columns, run.clone()).await?,
+            _ => (component_point_values(file, component, columns, read_rows(rows)).await?)
+                .map(|values| values.into_iter().map(Buffer::from).collect()),
+        };
+        if codes.is_some() {
+            observe!(ServedCodesRead(columns.to_vec()));
+            if !columns.is_empty() {
+                rows.observe_runs();
+            }
+        }
+        Ok(codes)
+    }
+}
+
+/// The child rows `positions` beside their base row ids: `rids`, the child's
+/// rid column read at them.
+fn rows_beside(positions: Buffer<u64>, rids: Buffer<u64>) -> ServedRows {
+    observe!(RidsRead(rids.len()));
+    debug_assert_eq!(positions.len(), rids.len(), "an id a row");
+    ServedRows {
+        positions,
+        rids: base_rows(rids),
     }
 }
 

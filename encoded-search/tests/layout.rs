@@ -633,7 +633,8 @@ async fn column_chunks_empty_column() {
 
 /// A leaf whose wire encoding the probe does not support (pcodec) declines
 /// its searches and point reads with `Ok(None)` at query time, while the
-/// column itself still resolves and a take reads the leaf all the same.
+/// column itself still resolves and a take or a slice reads the leaf all the
+/// same.
 #[tokio::test(flavor = "multi_thread")]
 async fn column_chunks_decline_unsupported_leaf() {
     if !vortex_rdf_encoded_search::encoded_search_enabled() {
@@ -691,6 +692,12 @@ async fn column_chunks_decline_unsupported_leaf() {
     let taken = column.take(&rows, &source, &session).await.unwrap();
     let want: Vec<u32> = rows.iter().map(|&r| data[r as usize]).collect();
     assert_eq!(taken_u32(taken, &session), want);
+    let sliced = column.leaf_slice(1_000..3_000, &source, &session).await;
+    assert_eq!(
+        taken_u32(sliced.unwrap(), &session),
+        &data[1_000..3_000],
+        "a slice"
+    );
 }
 
 /// A FastLanes run-length leaf, a wire form of the store's writer edition,
@@ -1001,7 +1008,8 @@ async fn column_chunks_probe_run_of_dictionaries() {
 /// span leaves answers each leaf's part already decoded: decoding a chunk of
 /// lazy takes appends each to one builder, which decodes the whole leaf
 /// behind a part before it gathers the part's rows, where a part decoded on
-/// its own takes only its rows, through the leaf's encoding.
+/// its own takes only its rows, through the leaf's encoding. A slice, of rows
+/// inside one leaf, holds the values of its rows, wherever the leaf starts.
 #[tokio::test(flavor = "multi_thread")]
 async fn column_chunks_take_rows_across_leaves() {
     use vortex_array::AnyCanonical;
@@ -1038,6 +1046,12 @@ async fn column_chunks_take_rows_across_leaves() {
     assert_eq!(taken_u32(taken, &session), want);
     let none = column.take(&[], &source, &session).await.unwrap();
     assert_eq!(none.len(), 0);
+    let second = column.leaf_end(0)..column.leaf_end(column.leaf_end(0));
+    for rows in [second.clone(), second.start + 7..second.end - 3] {
+        let sliced = column.leaf_slice(rows.clone(), &source, &session).await;
+        let want = &data[rows.start as usize..rows.end as usize];
+        assert_eq!(taken_u32(sliced.unwrap(), &session), want, "{rows:?}");
+    }
 
     let p: Vec<u32> = (0..9_000).map(|i| (i / 3_000) as u32).collect();
     let o: Vec<u32> = (0..9_000).map(|i| ((i % 3_000) / 300) as u32).collect();

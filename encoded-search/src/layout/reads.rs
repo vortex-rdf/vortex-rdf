@@ -272,6 +272,30 @@ impl ColumnChunks {
         Ok(ChunkedArray::try_new(parts, self.dtype.clone())?.into_array())
     }
 
+    /// The values at `rows` (absolute, not none, all inside one leaf) as a
+    /// slice of that leaf's array in its wire encoding, still to decode:
+    /// what reads a run's part of a leaf whose encoding declines the probe
+    /// ([`leaf_rows`](Self::leaf_rows)). Decoding it reads what its rows
+    /// cover, where a [`take`](Self::take) of them may read the whole leaf.
+    ///
+    /// # Panics
+    /// Panics if `rows` reaches past the leaf that holds its first row.
+    pub async fn leaf_slice(
+        &self,
+        rows: Range<u64>,
+        source: &Arc<dyn SegmentSource>,
+        session: &VortexSession,
+    ) -> VortexResult<ArrayRef> {
+        let idx = self.leaf_holding(rows.start);
+        let leaf = &self.chunks[idx];
+        assert!(rows.end <= leaf.end(), "rows {rows:?} reach past a leaf");
+        // Local rows are below the leaf's row count, which its fetch
+        // checked fits a `usize`.
+        let local = |row: u64| (row - leaf.row_offset) as usize;
+        let fetched = self.chunk_leaf(idx, source, session).await?;
+        fetched.array().slice(local(rows.start)..local(rows.end))
+    }
+
     /// How many of the values at `rows` (absolute) equal `needle`: each leaf
     /// the rows reach fetched (and cached) once and counted through its probe
     /// on the encoding where it allows ([`SortedProbe::count_eq`]), and a
