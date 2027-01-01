@@ -160,6 +160,7 @@ impl<'a, 'py> Strings<'a, 'py> {
     }
 
     /// Term `i`'s string, for one of its positions.
+    #[inline]
     fn take(&mut self, i: usize) -> Py<PyString> {
         let string = self.strings[i].take().unwrap_or_else(|| {
             PyString::new(self.py, self.terms.get(i).unwrap_or_default()).unbind()

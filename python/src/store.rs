@@ -4,7 +4,7 @@ use std::sync::Arc;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
-use vortex_rdf_core::blocking::{Batch, Token, runtime};
+use vortex_rdf_core::blocking::Batch;
 use vortex_rdf_core::default_lookahead;
 use vortex_rdf_core::{Probe, QuadColumn, TermCode, VortexRdfStore as CoreStore};
 
@@ -17,7 +17,7 @@ use crate::iterators::{
 use crate::kernels::U64Column;
 use crate::probes::{Position, narrowed_probe, parse_probes};
 use crate::serialize::{self, Document};
-use crate::{CancelToken, detached, py_err, raced};
+use crate::{detached, py_err};
 
 /// A batch call's `lookahead`, or [`default_lookahead`] for `None`; zero
 /// raises `ValueError`.
@@ -30,18 +30,6 @@ fn batch_lookahead(lookahead: Option<usize>) -> PyResult<usize> {
         Some(lookahead) => Ok(lookahead),
         None => Ok(default_lookahead()),
     }
-}
-
-/// The token a `cancel=` argument carries, refused ([`Token::check`]) when it
-/// is already cancelled, before the call runs or spawns anything.
-fn token_of(cancel: Option<&Bound<'_, CancelToken>>) -> PyResult<Option<Token>> {
-    let token = cancel.map(|cancel| cancel.get().token.clone());
-    token
-        .as_ref()
-        .map(Token::check)
-        .transpose()
-        .map_err(py_err)?;
-    Ok(token)
 }
 
 /// `(subjects, predicates, objects, graphs)` as returned by
@@ -79,9 +67,9 @@ fn check_batch_rows(batch_rows: usize) -> PyResult<()> {
 /// There is no RDF export or membership test.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct VortexRdfStore {
-    /// Handed to each read by pointer: a read's future owns what it reads
-    /// (it runs as a task of its own when it races a token), and the store's
-    /// own clone copies its view, a cost every call would pay.
+    /// Shared with the probes of a batch, each a task that owns what it
+    /// reads: the store's own clone copies its view, a cost every probe would
+    /// pay.
     store: Arc<CoreStore>,
     /// `None` for a store that has no file: opened from bytes, or built.
     path: Option<PathBuf>,
@@ -109,21 +97,19 @@ impl VortexRdfStore {
 
     /// `probe`'s rows in chunks of at most `batch_rows`, the columns
     /// `columns` spelled GIL-released as each chunk is pulled. This call
-    /// matches the probe, raced with `token`. Backs both
-    /// [`Self::iter_quads`] and [`Self::match_column_chunks`].
+    /// matches the probe. Backs both [`Self::iter_quads`] and
+    /// [`Self::match_column_chunks`].
     fn spelled_chunks(
         &self,
         py: Python<'_>,
         probe: Probe,
         columns: Vec<QuadColumn>,
         batch_rows: usize,
-        token: Option<&Token>,
     ) -> PyResult<SpelledChunks> {
-        let store = Arc::clone(&self.store);
-        raced(py, token, || async move {
-            let chunks = store.probe_row_chunks(&probe, &columns, batch_rows).await?;
-            Ok(spell_chunks(chunks, columns))
-        })
+        let chunks = detached(py, || {
+            self.store.probe_row_chunks(&probe, &columns, batch_rows)
+        })?;
+        Ok(spell_chunks(chunks, columns))
     }
 }
 
@@ -297,15 +283,13 @@ impl VortexRdfStore {
     /// read and spelled when the iteration reaches it. A Dictionary store's
     /// chunks are code columns decoded through its dictionary, any other
     /// store's rows decoded to terms. `keep`, `limit` and `offset` narrow
-    /// the match as for `get_quads`. With a `cancel` token this call and
-    /// every chunk pull race it. `batch_rows=0` or a malformed term raises
-    /// `ValueError`.
+    /// the match as for `get_quads`. `batch_rows=0` or a malformed term
+    /// raises `ValueError`.
     // The parameters are the Python signature: a pattern, its narrowing and
     // the chunk shape.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
-        s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0, batch_rows=8192,
-        cancel=None
+        s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0, batch_rows=8192
     ))]
     fn iter_quads(
         &self,
@@ -318,14 +302,12 @@ impl VortexRdfStore {
         limit: Option<usize>,
         offset: usize,
         batch_rows: usize,
-        cancel: Option<&Bound<'_, CancelToken>>,
     ) -> PyResult<QuadIterator> {
         let probe = narrowed_probe([s, p, o, g], keep, limit, offset)?;
         check_batch_rows(batch_rows)?;
-        let token = token_of(cancel)?;
         let columns = QuadColumn::ALL.to_vec();
-        let chunks = self.spelled_chunks(py, probe, columns, batch_rows, token.as_ref())?;
-        Ok(QuadIterator::new(chunks, token))
+        let chunks = self.spelled_chunks(py, probe, columns, batch_rows)?;
+        Ok(QuadIterator::new(chunks))
     }
 
     /// Number of quads matching a pattern (positions as for
@@ -338,13 +320,11 @@ impl VortexRdfStore {
     /// `offset` and `limit` window the rows as [`Self::match_codes`] does:
     /// `offset` skips that many matched rows, and `limit` caps the count,
     /// stopping the read as soon as that many rows are known to exist
-    /// (`count_quads(..., limit=1)` is an existence test). With a `cancel`
-    /// token the count runs as a task raced with it ([`CancelToken`]);
-    /// without one it runs on the calling thread.
+    /// (`count_quads(..., limit=1)` is an existence test).
     // The parameters are the Python signature: a pattern and its narrowing.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
-        s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0, cancel=None
+        s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0
     ))]
     fn count_quads(
         &self,
@@ -356,14 +336,9 @@ impl VortexRdfStore {
         keep: Option<&Bound<'_, PyAny>>,
         limit: Option<usize>,
         offset: usize,
-        cancel: Option<&Bound<'_, CancelToken>>,
     ) -> PyResult<usize> {
         let probe = narrowed_probe([s, p, o, g], keep, limit, offset)?;
-        let token = token_of(cancel)?;
-        let store = Arc::clone(&self.store);
-        raced(py, token.as_ref(), || async move {
-            store.count_probe(&probe).await
-        })
+        detached(py, || self.store.count_probe(&probe))
     }
 
     /// [`Self::count_quads`] for a batch of probes in one GIL-released call,
@@ -374,28 +349,20 @@ impl VortexRdfStore {
     /// run concurrently on the bindings' runtime, each a task of its own, at
     /// most `lookahead` of them at a time (by default
     /// [`default_lookahead`]). The call raises the error of the first
-    /// failing probe in input order and aborts the probes after it. With a
-    /// `cancel` token the whole batch is one pull raced with it.
-    #[pyo3(signature = (probes, *, lookahead=None, cancel=None))]
+    /// failing probe in input order and aborts the probes after it.
+    #[pyo3(signature = (probes, *, lookahead=None))]
     fn count_quads_many(
         &self,
         py: Python<'_>,
         probes: &Bound<'_, PyAny>,
         lookahead: Option<usize>,
-        cancel: Option<&Bound<'_, CancelToken>>,
     ) -> PyResult<Vec<usize>> {
         let lookahead = batch_lookahead(lookahead)?;
         let probes = parse_probes(probes)?;
-        let token = token_of(cancel)?;
         py.detach(|| {
-            Batch::collect(
-                runtime(),
-                token.as_ref(),
-                &self.store,
-                probes,
-                lookahead,
-                |store, probe| async move { store.count_probe(&probe).await },
-            )
+            Batch::collect(&self.store, probes, lookahead, |store, probe| async move {
+                store.count_probe(&probe).await
+            })
         })
         .map_err(py_err)
     }
@@ -404,13 +371,12 @@ impl VortexRdfStore {
     /// `"g"`) over the rows of the pattern's match, narrowed by `keep`,
     /// `limit` and `offset` as for [`Self::count_quads`]: core's
     /// [`CoreStore::probe_code_bounds`]. `None` is a match with no row, so a
-    /// store without a term dictionary raises `VortexRdfError`. With a
-    /// `cancel` token the read races it.
+    /// store without a term dictionary raises `VortexRdfError`.
     // The parameters are the Python signature: a pattern, the column read and
     // the pattern's narrowing.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
-        s=None, p=None, o=None, g=None, *, column, keep=None, limit=None, offset=0, cancel=None
+        s=None, p=None, o=None, g=None, *, column, keep=None, limit=None, offset=0
     ))]
     fn match_code_bounds(
         &self,
@@ -423,15 +389,10 @@ impl VortexRdfStore {
         keep: Option<&Bound<'_, PyAny>>,
         limit: Option<usize>,
         offset: usize,
-        cancel: Option<&Bound<'_, CancelToken>>,
     ) -> PyResult<Option<(TermCode, TermCode)>> {
         let probe = narrowed_probe([s, p, o, g], keep, limit, offset)?;
         let column = column_named(column)?;
-        let token = token_of(cancel)?;
-        let store = Arc::clone(&self.store);
-        raced(py, token.as_ref(), || async move {
-            store.probe_code_bounds(&probe, column).await
-        })
+        detached(py, || self.store.probe_code_bounds(&probe, column))
     }
 
     /// The distinct codes of `column` over the rows of the pattern's match,
@@ -439,13 +400,12 @@ impl VortexRdfStore {
     /// narrowed as for [`Self::match_code_bounds`]: core's
     /// [`CoreStore::probe_value_counts`], its buffers as two columns,
     /// uncopied. Both are empty for a match with no row, and a store without
-    /// a term dictionary raises `VortexRdfError`. With a `cancel` token the
-    /// read races it.
+    /// a term dictionary raises `VortexRdfError`.
     // The parameters are the Python signature: a pattern, the column read and
     // the pattern's narrowing.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
-        s=None, p=None, o=None, g=None, *, column, keep=None, limit=None, offset=0, cancel=None
+        s=None, p=None, o=None, g=None, *, column, keep=None, limit=None, offset=0
     ))]
     fn match_value_counts(
         &self,
@@ -458,15 +418,10 @@ impl VortexRdfStore {
         keep: Option<&Bound<'_, PyAny>>,
         limit: Option<usize>,
         offset: usize,
-        cancel: Option<&Bound<'_, CancelToken>>,
     ) -> PyResult<(U64Column, U64Column)> {
         let probe = narrowed_probe([s, p, o, g], keep, limit, offset)?;
         let column = column_named(column)?;
-        let token = token_of(cancel)?;
-        let store = Arc::clone(&self.store);
-        let (codes, counts) = raced(py, token.as_ref(), || async move {
-            store.probe_value_counts(&probe, column).await
-        })?;
+        let (codes, counts) = detached(py, || self.store.probe_value_counts(&probe, column))?;
         Ok((U64Column::from(codes), U64Column::from(counts)))
     }
 
@@ -488,11 +443,10 @@ impl VortexRdfStore {
     /// hints of its subjects and objects: exact while its row count is exact
     /// and is every quad with that predicate, otherwise bounds, the lesser of
     /// the predicate's counts and the view's row bound.
-    /// With a `cancel` token the call races it ([`CancelToken`]).
     // The parameters are the Python signature: a pattern and its narrowing.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
-        s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0, cancel=None
+        s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0
     ))]
     fn view_statistics(
         &self,
@@ -504,14 +458,9 @@ impl VortexRdfStore {
         keep: Option<&Bound<'_, PyAny>>,
         limit: Option<usize>,
         offset: usize,
-        cancel: Option<&Bound<'_, CancelToken>>,
     ) -> PyResult<crate::statistics::ViewStatistics> {
         let probe = narrowed_probe([s, p, o, g], keep, limit, offset)?;
-        let token = token_of(cancel)?;
-        let store = Arc::clone(&self.store);
-        let statistics = raced(py, token.as_ref(), || async move {
-            store.probe_statistics(&probe).await
-        })?;
+        let statistics = detached(py, || self.store.probe_statistics(&probe))?;
         Ok(statistics.into())
     }
 
@@ -554,15 +503,14 @@ impl VortexRdfStore {
     /// other store's rows are decoded to terms and the named columns taken
     /// from them. `keep`, `limit` and `offset` narrow the match as for
     /// `match_columns`. This call matches the pattern; each chunk is read
-    /// when the iteration reaches it. With a `cancel` token this call and
-    /// every pull race it ([`CancelToken`]). `batch_rows == 0`, no column,
-    /// an unknown name or a malformed term raises `ValueError`.
+    /// when the iteration reaches it. `batch_rows == 0`, no column, an
+    /// unknown name or a malformed term raises `ValueError`.
     // The parameters are the Python signature: a pattern, its narrowing and
     // the chunk shape.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0,
-        columns=every_column(), batch_rows=8192, cancel=None
+        columns=every_column(), batch_rows=8192
     ))]
     fn match_column_chunks(
         &self,
@@ -576,15 +524,13 @@ impl VortexRdfStore {
         offset: usize,
         columns: Vec<String>,
         batch_rows: usize,
-        cancel: Option<&Bound<'_, CancelToken>>,
     ) -> PyResult<ColumnChunks> {
         let probe = narrowed_probe([s, p, o, g], keep, limit, offset)?;
         let columns = NamedColumns::new(chunk_columns(&columns)?);
         check_batch_rows(batch_rows)?;
-        let token = token_of(cancel)?;
         let read = columns.read().to_vec();
-        let chunks = self.spelled_chunks(py, probe, read, batch_rows, token.as_ref())?;
-        Ok(ColumnChunks::new(chunks, token, columns, batch_rows))
+        let chunks = self.spelled_chunks(py, probe, read, batch_rows)?;
+        Ok(ColumnChunks::new(chunks, columns, batch_rows))
     }
 
     /// The store's term dictionary, or `None` for a non-Dictionary layout. A
@@ -620,13 +566,11 @@ impl VortexRdfStore {
     /// file match's rows turn out to fall short of returns the match as it is
     /// too, read from the window's evaluation of the filter, which a match
     /// whose reads evaluate the filter before reading a row makes even when
-    /// its bound fits the limit. With a `cancel` token the match runs as a
-    /// task raced with it ([`CancelToken`]); without one it runs on the
-    /// calling thread.
+    /// its bound fits the limit.
     // The parameters are the Python signature: a pattern and its narrowing.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
-        s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0, cancel=None
+        s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0
     ))]
     fn match_codes(
         &self,
@@ -638,17 +582,12 @@ impl VortexRdfStore {
         keep: Option<&Bound<'_, PyAny>>,
         limit: Option<usize>,
         offset: usize,
-        cancel: Option<&Bound<'_, CancelToken>>,
     ) -> PyResult<Option<CodeColumns>> {
         let probe = narrowed_probe([s, p, o, g], keep, limit, offset)?;
-        let token = token_of(cancel)?;
         if !self.store.is_code_view() {
             return Ok(None);
         }
-        let store = Arc::clone(&self.store);
-        let columns = raced(py, token.as_ref(), || async move {
-            store.probe_codes(&probe).await
-        })?;
+        let columns = detached(py, || self.store.probe_codes(&probe))?;
         Ok(Some(code_columns(columns)))
     }
 
@@ -660,17 +599,15 @@ impl VortexRdfStore {
     /// the match as for [`Self::match_codes`]; this call resolves the
     /// narrowed match. In memory each chunk is sliced or gathered when it is pulled;
     /// on file a scan reads a bounded window of splits ahead of the pulls.
-    /// With a `cancel` token this call and every pull race it
-    /// ([`CancelToken`]). Chunks cut off one read share its buffers, so a
-    /// column held keeps them all: `U64Column(memoryview(col))` copies one to
-    /// keep it on its own. `batch_rows == 0`, no column or an unknown name
-    /// raises `ValueError`.
+    /// Chunks cut off one read share its buffers, so a column held keeps them
+    /// all: `U64Column(memoryview(col))` copies one to keep it on its own.
+    /// `batch_rows == 0`, no column or an unknown name raises `ValueError`.
     // The parameters are the Python signature: a pattern, its narrowing and
     // the chunk shape.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0,
-        columns=every_column(), batch_rows=8192, cancel=None
+        columns=every_column(), batch_rows=8192
     ))]
     fn match_code_chunks(
         &self,
@@ -684,21 +621,17 @@ impl VortexRdfStore {
         offset: usize,
         columns: Vec<String>,
         batch_rows: usize,
-        cancel: Option<&Bound<'_, CancelToken>>,
     ) -> PyResult<Option<CodeChunks>> {
         let probe = narrowed_probe([s, p, o, g], keep, limit, offset)?;
         let columns = chunk_columns(&columns)?;
         check_batch_rows(batch_rows)?;
-        let token = token_of(cancel)?;
         if !self.store.is_code_view() {
             return Ok(None);
         }
-        let store = Arc::clone(&self.store);
-        let wanted = columns.clone();
-        let stream = raced(py, token.as_ref(), || async move {
-            store.probe_code_chunks(&probe, &wanted, batch_rows).await
+        let stream = detached(py, || {
+            self.store.probe_code_chunks(&probe, &columns, batch_rows)
         })?;
-        Ok(Some(CodeChunks::new(stream, token, columns, batch_rows)))
+        Ok(Some(CodeChunks::new(stream, columns, batch_rows)))
     }
 
     /// [`Self::match_codes`] for a batch of probes, answered in input order
@@ -710,32 +643,27 @@ impl VortexRdfStore {
     /// default twice the machine's parallelism, at least 64). The first
     /// failing probe in input order raises at its position, and the probes
     /// after it are aborted, as are the probes in flight when the iterator
-    /// is dropped. With a `cancel` token every pull races it
-    /// ([`CancelToken`]): a cancelled pull raises at its position and aborts
-    /// the probes in flight. On a store whose rows have no codes every
-    /// answer is `None` and no probe runs.
-    #[pyo3(signature = (probes, *, lookahead=None, cancel=None))]
+    /// is dropped. On a store whose rows have no codes every answer is
+    /// `None` and no probe runs.
+    #[pyo3(signature = (probes, *, lookahead=None))]
     fn match_codes_many(
         &self,
         probes: &Bound<'_, PyAny>,
         lookahead: Option<usize>,
-        cancel: Option<&Bound<'_, CancelToken>>,
     ) -> PyResult<ProbeAnswers> {
         let lookahead = batch_lookahead(lookahead)?;
         let probes = parse_probes(probes)?;
-        let token = token_of(cancel)?;
         let len = probes.len();
-        let answers = if self.store.is_code_view() {
-            Answers::Batch(Batch::spawn(
-                runtime(),
+        let answers: Answers = if self.store.is_code_view() {
+            Box::new(Batch::spawn(
                 &self.store,
                 probes,
                 lookahead,
-                |store, probe| async move { store.probe_codes(&probe).await },
+                |store, probe| async move { store.probe_codes(&probe).await.map(Some) },
             ))
         } else {
-            Answers::Declined(len)
+            Box::new(std::iter::repeat_with(|| Ok(None)).take(len))
         };
-        Ok(ProbeAnswers::new(answers, token, len))
+        Ok(ProbeAnswers::new(answers, len))
     }
 }

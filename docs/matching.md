@@ -1054,9 +1054,9 @@ even after resolving the filter.
 the rows for one subject, can [read the requested columns directly](../core/src/store/query/located/view.rs).
 It needs neither a row struct nor a split scan. On file these reads run
 on the polling task. A one-shot read of a long run
-[yields periodically](../core/src/store/scan/column_reads.rs) so the
-runtime can handle cancellation. In memory a resident primitive buffer
-can be sliced without copying.
+[yields periodically](../core/src/store/scan/column_reads.rs) so that one
+that is dropped stops and its worker can run other tasks. In memory a
+resident primitive buffer can be sliced without copying.
 
 ---
 
@@ -1867,8 +1867,8 @@ mapped file's segments never keep one waiting: a pass between chunks, once it
 has passed 65,536 rows since its last yield
 ([`paced`](../core/src/store/scan/column_reads.rs#L136)), whether the chunks are
 a located run's or the general match's, and the boundaries between codes, each
-code counted as `ROWS_PER_SEARCHED_CODE` rows. A cancel raced with the read
-lands there, and its worker runs other tasks. The rows a pass counts are the
+code counted as `ROWS_PER_SEARCHED_CODE` rows. A read that is dropped stops
+there, and its worker runs other tasks. The rows a pass counts are the
 match's, those it is handed: the rows a run's checks test and reject are not
 counted, so a located run whose checks pass few of the rows they test is walked
 with few yields or none, as `probe_codes` and the counts walk it. A read of one

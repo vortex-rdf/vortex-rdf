@@ -1,14 +1,14 @@
 //! A match read a chunk at a time, for the Java side: sent as packed payloads ([`TermStream`]) or as rows of codes
 //! ([`CodeStream`]), each taking its rows through a [`Cursor`]. A stream owns what it reads (the chunks of core's
-//! probe read), so it lives on after the store handle that opened it is dropped. A stream opened with a cancel token
-//! races it at each pull of a chunk, and a term stream also while it spells one: a cancel lands there. A cancel, an
-//! error or the end spends a stream, dropping what it held.
+//! probe read), so it lives on after the store handle that opened it is dropped. An error or the end spends a stream,
+//! dropping what it held.
+
+use std::pin::pin;
 
 use futures::stream::{BoxStream, StreamExt};
 use vortex_buffer::Buffer;
+use vortex_rdf_core::blocking::{block_on, pull_next};
 use vortex_rdf_core::{CodeChunkStream, QuadRows, QuadRowsStream, Result, TermCode};
-
-use vortex_rdf_core::blocking::{Token, pull, pull_next, runtime};
 
 use crate::payload::{Limits, Pace, Payload, ROW_BYTES, encode_codes, encode_shared, write_rows};
 
@@ -16,13 +16,10 @@ use crate::payload::{Limits, Pace, Payload, ROW_BYTES, encode_codes, encode_shar
 type Codes = [Buffer<TermCode>; 4];
 
 /// Rows taken a chunk at a time: the chunk being taken and its first row not taken yet, beside the chunks not pulled
-/// yet and the token each pull races. Once spent (every row taken, or a take failed or was cancelled) it holds
-/// nothing.
+/// yet. Once spent (every row taken, or a take failed) it holds nothing.
 struct Cursor<C> {
     /// The chunks not pulled yet; `None` once the cursor is spent.
     chunks: Option<BoxStream<'static, Result<C>>>,
-    /// The token each pull of a chunk races; `None` for pulls nothing cancels.
-    token: Option<Token>,
     /// The chunk being taken.
     chunk: Option<C>,
     /// The chunk's first row not taken yet.
@@ -47,11 +44,10 @@ impl Rows for QuadRows {
 }
 
 impl<C: Rows + Send + 'static> Cursor<C> {
-    /// The rows of `chunks`, pulled as they are taken, each pull racing `token`.
-    fn pulling(chunks: BoxStream<'static, Result<C>>, token: Option<Token>) -> Self {
+    /// The rows of `chunks`, pulled as they are taken.
+    fn pulling(chunks: BoxStream<'static, Result<C>>) -> Self {
         Cursor {
             chunks: Some(chunks),
-            token,
             chunk: None,
             at: 0,
         }
@@ -61,7 +57,6 @@ impl<C: Rows + Send + 'static> Cursor<C> {
     fn of(chunk: C) -> Self {
         Cursor {
             chunks: None,
-            token: None,
             chunk: Some(chunk),
             at: 0,
         }
@@ -71,17 +66,15 @@ impl<C: Rows + Send + 'static> Cursor<C> {
     fn spent() -> Self {
         Cursor {
             chunks: None,
-            token: None,
             chunk: None,
             at: 0,
         }
     }
 
     /// What `take` makes of the current chunk from its first row not taken (some are left), beside the rows it took
-    /// (at least one); the next chunk is pulled once the current one is spent, racing the cursor's token. `None`
-    /// once every row was taken. The end, an error (a failed pull or a failed `take`) and a cancel spend the cursor:
-    /// what it held goes then, not when it is dropped, and every later take answers `None` without racing the token
-    /// again, which a cursor kept live would answer with `Cancelled` once the token is cancelled.
+    /// (at least one); the next chunk is pulled once the current one is spent. `None` once every row was taken. The
+    /// end and an error (a failed pull or a failed `take`) spend the cursor: what it held goes then, not when it is
+    /// dropped, and every later take answers `None`.
     fn take<T>(&mut self, take: impl FnOnce(&C, usize) -> Result<(T, usize)>) -> Result<Option<T>> {
         let taken = self.take_next(take);
         if !matches!(taken, Ok(Some(_))) {
@@ -102,8 +95,8 @@ impl<C: Rows + Send + 'static> Cursor<C> {
                 self.at += rows;
                 return Ok(Some(taken));
             }
-            match pull_next(runtime(), self.token.as_ref(), &mut self.chunks)? {
-                Some(chunk) => (self.chunk, self.at) = (Some(chunk?), 0),
+            match pull_next(&mut self.chunks)? {
+                Some(chunk) => (self.chunk, self.at) = (Some(chunk), 0),
                 None => return Ok(None),
             }
         }
@@ -121,9 +114,9 @@ pub struct TermStream {
 }
 
 impl TermStream {
-    /// A stream of the chunks `chunks` yields, each pull racing `token`, sent under `limits`.
-    pub(crate) fn pulling(chunks: QuadRowsStream, limits: Limits, token: Option<Token>) -> Self {
-        Self::new(Cursor::pulling(chunks, token), limits)
+    /// A stream of the chunks `chunks` yields, sent under `limits`.
+    pub(crate) fn pulling(chunks: QuadRowsStream, limits: Limits) -> Self {
+        Self::new(Cursor::pulling(chunks), limits)
     }
 
     /// A stream of `rows`, read already, sent under `limits`.
@@ -138,21 +131,15 @@ impl TermStream {
         }
     }
 
-    /// The next payload; `None` once every row was sent, or after an error or a cancel. A chunk's codes are
-    /// spelled through its dictionary racing the stream's token, as its pulls do.
+    /// The next payload; `None` once every row was sent, or after an error.
     pub fn next_payload(&mut self) -> Result<Option<Payload>> {
-        let token = self.rows.token.clone();
         let pace = &mut self.pace;
         let limits = pace.limits();
         self.rows.take(|chunk, at| {
             let (payload, held) = match chunk {
                 QuadRows::Codes { columns, dict } => {
-                    let dict = dict.clone();
-                    let rest: [Buffer<TermCode>; 4] =
-                        std::array::from_fn(|c| columns[c].slice(at..));
-                    pull(runtime(), token.as_ref(), async move {
-                        encode_codes(&dict, rest.each_ref().map(|c| c.as_slice()), limits).await
-                    })?
+                    let rest = std::array::from_fn(|c| &columns[c][at..]);
+                    block_on(pin!(encode_codes(dict, rest, limits)))?
                 }
                 QuadRows::Terms(quads) => encode_shared(&quads[at..], limits),
             };
@@ -167,13 +154,13 @@ impl TermStream {
 pub struct CodeStream(Cursor<Codes>);
 
 impl CodeStream {
-    /// A stream of the code chunks `chunks` yields, each of all four columns, each pull racing `token`.
-    pub(crate) fn pulling(chunks: CodeChunkStream, token: Option<Token>) -> Self {
-        CodeStream(Cursor::pulling(four_columns(chunks), token))
+    /// A stream of the code chunks `chunks` yields, each of all four columns.
+    pub(crate) fn pulling(chunks: CodeChunkStream) -> Self {
+        CodeStream(Cursor::pulling(four_columns(chunks)))
     }
 
     /// Writes up to `out.len()` rows, each its `(s, p, o, g)` codes, eight native-endian bytes apiece; returns
-    /// the rows written, 0 once every row was, after an error or a cancel, or when `out` holds no row.
+    /// the rows written, 0 once every row was, after an error, or when `out` holds no row.
     pub fn next(&mut self, out: &mut [[u8; ROW_BYTES]]) -> Result<usize> {
         if out.is_empty() {
             return Ok(0);
@@ -204,31 +191,45 @@ fn four_columns(chunks: CodeChunkStream) -> BoxStream<'static, Result<Codes>> {
 mod tests {
     use futures::stream::{self, StreamExt};
     use vortex_buffer::buffer;
-    use vortex_rdf_core::VortexRdfError;
-    use vortex_rdf_core::blocking::Token;
+    use vortex_rdf_core::{Result, VortexRdfError};
 
     use super::{Codes, Cursor, Rows};
 
-    /// A failed pull spends the cursor: the take after it answers `None`, though the token was cancelled since and
-    /// the chunks would yield another.
+    fn unreadable() -> VortexRdfError {
+        VortexRdfError::InvalidInput("unreadable".into())
+    }
+
+    /// Takes every row the chunk has left.
+    fn take_all(chunk: &Codes, at: usize) -> Result<(usize, usize)> {
+        Ok((chunk.rows() - at, chunk.rows() - at))
+    }
+
+    /// Checks that `failed` is the error and that `cursor` has nothing left.
+    fn assert_spent(mut cursor: Cursor<Codes>, failed: Result<Option<usize>>) {
+        assert!(matches!(failed, Err(VortexRdfError::InvalidInput(_))));
+        assert!(
+            matches!(cursor.take(take_all), Ok(None)),
+            "a failure left the cursor live"
+        );
+    }
+
+    /// A failed pull spends the cursor: the take after it answers `None`, though the chunks would yield another.
     #[test]
     fn a_failed_pull_spends_the_cursor() {
         let one_row: Codes = std::array::from_fn(|_| buffer![1u64]);
-        let unreadable = VortexRdfError::InvalidInput("unreadable".into());
-        let token = Token::new();
-        let mut cursor = Cursor::pulling(
-            stream::iter([Err(unreadable), Ok(one_row)]).boxed(),
-            Some(token.clone()),
-        );
-        let take = |chunk: &Codes, at: usize| Ok((chunk.rows() - at, chunk.rows() - at));
-        assert!(matches!(
-            cursor.take(take),
-            Err(VortexRdfError::InvalidInput(_))
-        ));
-        token.cancel();
-        assert!(
-            matches!(cursor.take(take), Ok(None)),
-            "a failed pull left the cursor live"
-        );
+        let mut cursor = Cursor::pulling(stream::iter([Err(unreadable()), Ok(one_row)]).boxed());
+        let failed = cursor.take(take_all);
+        assert_spent(cursor, failed);
+    }
+
+    /// So does a failed take, with a row of its chunk not taken yet and another chunk to pull.
+    #[test]
+    fn a_failed_take_spends_the_cursor() {
+        let two_rows: Codes = std::array::from_fn(|_| buffer![1u64, 2]);
+        let mut cursor =
+            Cursor::pulling(stream::iter([Ok(two_rows.clone()), Ok(two_rows)]).boxed());
+        assert!(matches!(cursor.take(|_, at| Ok((at, 1))), Ok(Some(0))));
+        let failed = cursor.take(|_, _| Err(unreadable()));
+        assert_spent(cursor, failed);
     }
 }

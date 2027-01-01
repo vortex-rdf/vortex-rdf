@@ -1,6 +1,5 @@
 package org.vortexrdf;
 
-import java.lang.ref.Reference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -40,8 +39,10 @@ import java.util.function.LongUnaryOperator;
  * names the position, as {@code pattern subject: ...}), raises {@link IllegalArgumentException}; a file that cannot be
  * opened, read or written raises {@link java.io.UncheckedIOException}; a call the store cannot serve, such as a code or
  * a keep on a store without a term dictionary, and any other failure of the native library raise
- * {@link VortexException}. A call given a {@link CancelToken} throws
- * {@link java.util.concurrent.CancellationException} once the token is cancelled.
+ * {@link VortexException}.
+ *
+ * <p>A call runs to its end: nothing stops it from another thread. To stop a long read, take it in chunks
+ * ({@link #iterateQuads}, {@link #matchCodeChunks}), check between them and close the iterator.
  *
  * <p>Thread safe: any number of threads may query one store. {@link #close()} waits for the calls in progress and
  * later calls raise {@link IllegalStateException}. The native library is located as described in {@code Native}.
@@ -99,8 +100,8 @@ public final class VortexRdfStore implements AutoCloseable {
 
 	/**
 	 * Builds a store in memory from an RDF document held in a string, in the {@code dictionary} layout. It is
-	 * {@link #fromRdf(byte[], String, String, List, CancelToken)} of the string's UTF-8 with no cancel token, and fails
-	 * as that does. Give the bytes where you have them: a string is encoded into an array of its own first.
+	 * {@link #fromRdf(byte[], String, String, List)} of the string's UTF-8, and fails as that does. Give the bytes where
+	 * you have them: a string is encoded into an array of its own first.
 	 *
 	 * @param data the RDF document
 	 * @param format its format, one of {@code "ntriples"}, {@code "nquads"}, {@code "turtle"}, {@code "trig"},
@@ -120,7 +121,7 @@ public final class VortexRdfStore implements AutoCloseable {
 
 	/**
 	 * Builds a store in memory from an RDF document, in the {@code dictionary} layout. It is
-	 * {@link #fromRdf(byte[], String, String, List, CancelToken)} with no cancel token, and fails as that does.
+	 * {@link #fromRdf(byte[], String, String, List)}, and fails as that does.
 	 *
 	 * @param data the RDF document's bytes, in UTF-8
 	 * @param format its format, one of {@code "ntriples"}, {@code "nquads"}, {@code "turtle"}, {@code "trig"},
@@ -130,7 +131,7 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @return the open store
 	 */
 	public static VortexRdfStore fromRdf(byte[] data, String format, List<String> indexes) {
-		return fromRdf(data, format, "dictionary", indexes, null);
+		return fromRdf(data, format, "dictionary", indexes);
 	}
 
 	/**
@@ -152,43 +153,30 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * {@code typed-object} layouts it holds its terms uncompressed, which reads faster and takes many times the memory of
 	 * the same store loaded from its file.
 	 *
-	 * <p>A cancel stops the build at the next quad while it reads its input; a JSON-LD document that is one object gives
-	 * its first quad once all of it is parsed. Then the build sorts what it read and lays the store out, and stops once
-	 * that is done.
-	 *
 	 * @param data the RDF document's bytes, in UTF-8
 	 * @param format its format, one of {@code "ntriples"}, {@code "nquads"}, {@code "turtle"}, {@code "trig"},
 	 *            {@code "n3"}, {@code "rdfxml"} and {@code "jsonld"}
 	 * @param layout the column layout, one of {@code "dictionary"}, {@code "default"} and {@code "typed-object"}
 	 * @param indexes the secondary indexes to build, any of {@code "secondary-by-copy"} and
 	 *            {@code "secondary-by-reference"}; none null
-	 * @param cancel the token that stops the build, or {@code null} for none
 	 * @return the open store
 	 * @throws IllegalArgumentException if a name is unknown, or {@code VORTEX_RDF_BUILD_MEMORY} is no size or too small
 	 *             for the build
 	 * @throws java.io.UncheckedIOException if what does not fit in memory cannot be sorted on disk
 	 * @throws VortexException if the input does not parse
-	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the store is built
 	 */
-	public static VortexRdfStore fromRdf(byte[] data, String format, String layout, List<String> indexes,
-			CancelToken cancel) {
+	public static VortexRdfStore fromRdf(byte[] data, String format, String layout, List<String> indexes) {
 		Objects.requireNonNull(data, "data");
 		Objects.requireNonNull(format, "format");
 		Objects.requireNonNull(layout, "layout");
 		String[] names = List.copyOf(indexes).toArray(new String[0]);
-		long token = CancelToken.handle(cancel);
-		try {
-			return new VortexRdfStore(Native.fromRdf(data, format, layout, names, token));
-		} finally {
-			Reference.reachabilityFence(cancel);
-		}
+		return new VortexRdfStore(Native.fromRdf(data, format, layout, names));
 	}
 
 	/**
 	 * Writes an RDF file as a {@code .vortex} file, which {@link #open(Path)} opens: of the {@code dictionary} layout,
 	 * its input read in the format the file's extension names. It is
-	 * {@link #serializeRdf(Path, Path, String, String, List, CancelToken)} with no format given and no cancel token,
-	 * and fails as that does.
+	 * {@link #serializeRdf(Path, Path, String, String, List)} with no format given, and fails as that does.
 	 *
 	 * @param input the RDF file
 	 * @param output the {@code .vortex} file to write
@@ -196,7 +184,7 @@ public final class VortexRdfStore implements AutoCloseable {
 	 *            {@code "secondary-by-reference"}; none null
 	 */
 	public static void serializeRdf(Path input, Path output, List<String> indexes) {
-		serializeRdf(input, output, null, "dictionary", indexes, null);
+		serializeRdf(input, output, null, "dictionary", indexes);
 	}
 
 	/**
@@ -204,15 +192,12 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * and the Python bindings write of the same input and options, but for the labels of blank nodes the input leaves
 	 * unnamed, which every parse draws anew.
 	 *
-	 * <p>The store is written beside {@code output} and renamed into place once it is whole, so a build that fails or is
-	 * cancelled leaves no partial file, and a store already there as it was. The build runs on the calling thread and
-	 * holds its memory outside the Java heap, within a budget of 1 GiB or what the environment variable
+	 * <p>The store is written beside {@code output} and renamed into place once it is whole, so a build that fails
+	 * leaves no partial file, and a store already there as it was. The build runs on the calling thread and holds its
+	 * memory outside the Java heap, within a budget of 1 GiB or what the environment variable
 	 * {@code VORTEX_RDF_BUILD_MEMORY} sets; what does not fit is sorted on disk, beside {@code output} or in the
 	 * directory {@code VORTEX_RDF_SPILL_DIR} names. A JSON-LD document that is one object, rather than an array of
 	 * nodes, comes on top of the budget: the parser holds all of it before it gives the first quad.
-	 *
-	 * <p>A cancel stops the build at the next quad while it reads its input, and at the next wait while it writes the
-	 * store. Between the two it sorts what it read, and stops once that is done.
 	 *
 	 * @param input the RDF file
 	 * @param output the {@code .vortex} file to write
@@ -221,26 +206,18 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @param layout the column layout, one of {@code "dictionary"}, {@code "default"} and {@code "typed-object"}
 	 * @param indexes the secondary indexes to write, any of {@code "secondary-by-copy"} and
 	 *            {@code "secondary-by-reference"}; none null
-	 * @param cancel the token that stops the build, or {@code null} for none
 	 * @throws IllegalArgumentException if a name is unknown, no format is given and the extension names none, or
 	 *             {@code VORTEX_RDF_BUILD_MEMORY} is no size or too small for the build
 	 * @throws java.io.UncheckedIOException if a file cannot be read or written
 	 * @throws VortexException if the input does not parse
-	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the store is written
 	 */
-	public static void serializeRdf(Path input, Path output, String format, String layout, List<String> indexes,
-			CancelToken cancel) {
+	public static void serializeRdf(Path input, Path output, String format, String layout, List<String> indexes) {
 		Objects.requireNonNull(input, "input");
 		Objects.requireNonNull(output, "output");
 		Objects.requireNonNull(layout, "layout");
 		String[] names = List.copyOf(indexes).toArray(new String[0]);
-		long token = CancelToken.handle(cancel);
-		try {
-			Native.serializeRdf(input.toAbsolutePath().toString(), output.toAbsolutePath().toString(), format, layout,
-					names, token);
-		} finally {
-			Reference.reachabilityFence(cancel);
-		}
+		Native.serializeRdf(input.toAbsolutePath().toString(), output.toAbsolutePath().toString(), format, layout,
+				names);
 	}
 
 	/** {@code call}'s answer for the open store's handle, the store held open until it returns. */
@@ -378,26 +355,10 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @param probe the pattern and what to keep of its match
 	 */
 	public long count(Probe probe) {
-		return count(probe, null);
-	}
-
-	/**
-	 * {@return {@link #count(Probe)}, counted racing a cancel token}
-	 *
-	 * @param probe the pattern and what to keep of its match
-	 * @param cancel the token the count races, or {@code null} for none
-	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the count is
-	 */
-	public long count(Probe probe, CancelToken cancel) {
 		String[] terms = probe.terms();
 		long[] narrowing = probe.narrowing();
-		long token = CancelToken.handle(cancel);
-		try {
-			return callLong(h -> Native.count(h, terms, probe.code(0), probe.code(1), probe.code(2), probe.code(3),
-					narrowing, token));
-		} finally {
-			Reference.reachabilityFence(cancel);
-		}
+		return callLong(h -> Native.count(h, terms, probe.code(0), probe.code(1), probe.code(2), probe.code(3),
+				narrowing));
 	}
 
 	/**
@@ -415,84 +376,47 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @param probe the pattern and what to keep of its match
 	 */
 	public ViewStatistics viewStatistics(Probe probe) {
-		return viewStatistics(probe, null);
-	}
-
-	/**
-	 * {@return {@link #viewStatistics(Probe)}, built racing a cancel token}
-	 *
-	 * @param probe the pattern and what to keep of its match
-	 * @param cancel the token the call races, or {@code null} for none
-	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the statistics are built
-	 */
-	public ViewStatistics viewStatistics(Probe probe, CancelToken cancel) {
 		String[] terms = probe.terms();
 		long[] narrowing = probe.narrowing();
-		long token = CancelToken.handle(cancel);
-		long[] longs;
-		try {
-			longs = call(h -> Native.viewStatistics(h, terms, probe.code(0), probe.code(1), probe.code(2), probe.code(3),
-					narrowing, token));
-		} finally {
-			Reference.reachabilityFence(cancel);
-		}
-		return ViewStatistics.of(longs);
+		return ViewStatistics.of(call(h -> Native.viewStatistics(h, terms, probe.code(0), probe.code(1), probe.code(2),
+				probe.code(3), narrowing)));
 	}
 
 	/**
 	 * {@return each probe's {@link #count(Probe)}, in their order} Every probe is checked before any is counted. Each
 	 * is then counted as a task of its own, so the probes spread over the library's threads and a file store overlaps
 	 * their reads, with at most a lookahead of them running at a time: twice the machine's processors, and at least 64
-	 * ({@link #countMany(List, int, CancelToken)} sets it). The first probe in their order whose count fails throws, and
-	 * the probes after it are dropped.
+	 * ({@link #countMany(List, int)} sets it). The first probe in their order whose count fails throws, and the probes
+	 * after it are dropped.
 	 *
 	 * @param probes the probes; none null
 	 */
 	public long[] countMany(List<Probe> probes) {
-		return countMany(probes, null);
+		return countBatch(probes, 0);
 	}
 
 	/**
-	 * {@return {@link #countMany(List)}, the batch counted as one read racing a cancel token}
-	 *
-	 * @param probes the probes; none null
-	 * @param cancel the token the batch races, or {@code null} for none; a cancel drops every probe in flight
-	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before every probe is counted
-	 */
-	public long[] countMany(List<Probe> probes, CancelToken cancel) {
-		return countBatch(probes, 0, cancel);
-	}
-
-	/**
-	 * {@return {@link #countMany(List, CancelToken)} with at most {@code lookahead} probes running at a time} A probe's
-	 * count waiting for an earlier one to be taken holds its place in that window, so at most that many probes are
-	 * running or counted and not yet taken at once.
+	 * {@return {@link #countMany(List)} with at most {@code lookahead} probes running at a time} A probe's count waiting
+	 * for an earlier one to be taken holds its place in that window, so at most that many probes are running or counted
+	 * and not yet taken at once.
 	 *
 	 * @param probes the probes; none null
 	 * @param lookahead the most probes running at a time, at least 1
-	 * @param cancel the token the batch races, or {@code null} for none
-	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before every probe is counted
 	 */
-	public long[] countMany(List<Probe> probes, int lookahead, CancelToken cancel) {
+	public long[] countMany(List<Probe> probes, int lookahead) {
 		if (lookahead < 1) {
 			throw new IllegalArgumentException(
 					"lookahead must be at least 1: the probes a batch keeps in flight, and the answers it keeps waiting");
 		}
-		return countBatch(probes, lookahead, cancel);
+		return countBatch(probes, lookahead);
 	}
 
-	/** {@link #countMany(List, int, CancelToken)} with the library's default lookahead for 0. */
-	private long[] countBatch(List<Probe> probes, int lookahead, CancelToken cancel) {
+	/** {@link #countMany(List, int)} with the library's default lookahead for 0. */
+	private long[] countBatch(List<Probe> probes, int lookahead) {
 		List<Probe> checked = List.copyOf(probes);
 		String[] terms = Probe.terms(checked);
 		long[] specs = Probe.specs(checked);
-		long token = CancelToken.handle(cancel);
-		long[] counts;
-		try {
-			counts = call(h -> Native.countMany(h, terms, specs, lookahead, token));
-		} finally {
-			Reference.reachabilityFence(cancel);
-		}
+		long[] counts = call(h -> Native.countMany(h, terms, specs, lookahead));
 		if (counts.length != checked.size()) {
 			throw new VortexException(
 					"countMany: " + counts.length + " counts answered for " + checked.size() + " probes");
@@ -560,31 +484,12 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @return an iterator over the rows kept
 	 */
 	public QuadIterator iterateQuads(Probe probe, int batchRows) {
-		return iterateQuads(probe, batchRows, null);
-	}
-
-	/**
-	 * {@link #iterateQuads(Probe, int)} racing a cancel token: the match, and the read of each chunk. Once the token is
-	 * cancelled, the iterator's next read of a chunk throws, and the iteration ends there.
-	 *
-	 * @param probe the pattern and what to keep of its match
-	 * @param batchRows the most rows read at a time, at least 1
-	 * @param cancel the token the reads race, or {@code null} for none
-	 * @return an iterator over the rows kept
-	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the match is
-	 */
-	public QuadIterator iterateQuads(Probe probe, int batchRows, CancelToken cancel) {
 		checkBatchRows(batchRows);
 		String[] terms = probe.terms();
 		long[] narrowing = probe.narrowing();
-		long token = CancelToken.handle(cancel);
-		try {
-			return new QuadIterator(openStream(h -> Native.termStreamOpen(h, terms, probe.code(0), probe.code(1),
-					probe.code(2), probe.code(3), narrowing, batchRows, Payload.CHUNK_ROWS, Payload.CHUNK_BYTES,
-					Payload.LARGE_TERM, token)));
-		} finally {
-			Reference.reachabilityFence(cancel);
-		}
+		return new QuadIterator(openStream(h -> Native.termStreamOpen(h, terms, probe.code(0), probe.code(1),
+				probe.code(2), probe.code(3), narrowing, batchRows, Payload.CHUNK_ROWS, Payload.CHUNK_BYTES,
+				Payload.LARGE_TERM)));
 	}
 
 	/**
@@ -610,30 +515,11 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @return the codes of the rows kept, a chunk at a time
 	 */
 	public CodeChunks matchCodeChunks(Probe probe, int batchRows) {
-		return matchCodeChunks(probe, batchRows, null);
-	}
-
-	/**
-	 * {@link #matchCodeChunks(Probe, int)} racing a cancel token: the match, and the read of each chunk. Once the token
-	 * is cancelled, the chunks' next read of a chunk throws, and the read ends there.
-	 *
-	 * @param probe the pattern and what to keep of its match
-	 * @param batchRows the most rows read at a time, at least 1
-	 * @param cancel the token the reads race, or {@code null} for none
-	 * @return the codes of the rows kept, a chunk at a time
-	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the match is
-	 */
-	public CodeChunks matchCodeChunks(Probe probe, int batchRows, CancelToken cancel) {
 		checkBatchRows(batchRows);
 		String[] terms = probe.terms();
 		long[] narrowing = probe.narrowing();
-		long token = CancelToken.handle(cancel);
-		try {
-			return new CodeChunks(openStream(h -> Native.codeStreamOpen(h, terms, probe.code(0), probe.code(1),
-					probe.code(2), probe.code(3), narrowing, batchRows, token)));
-		} finally {
-			Reference.reachabilityFence(cancel);
-		}
+		return new CodeChunks(openStream(h -> Native.codeStreamOpen(h, terms, probe.code(0), probe.code(1),
+				probe.code(2), probe.code(3), narrowing, batchRows)));
 	}
 
 	/**
@@ -652,33 +538,14 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @return the number of rows written
 	 */
 	public int matchCodes(Probe probe, ByteBuffer out, int maxRows) {
-		return matchCodes(probe, out, maxRows, null);
-	}
-
-	/**
-	 * {@link #matchCodes(Probe, ByteBuffer, int)} read racing a cancel token.
-	 *
-	 * @param probe the pattern and what to keep of its match
-	 * @param out a writable direct buffer in native byte order of at least {@code maxRows * ROW_BYTES} bytes
-	 * @param maxRows the most rows to write, not negative
-	 * @param cancel the token the read races, or {@code null} for none
-	 * @return the number of rows written
-	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the read is done
-	 */
-	public int matchCodes(Probe probe, ByteBuffer out, int maxRows, CancelToken cancel) {
 		checkCodeBuffer(out, maxRows);
 		if (maxRows < 0) {
 			throw new IllegalArgumentException("maxRows must not be negative");
 		}
 		String[] terms = probe.terms();
 		long[] narrowing = probe.narrowing();
-		long token = CancelToken.handle(cancel);
-		try {
-			return callInt(h -> Native.matchCodes(h, terms, probe.code(0), probe.code(1), probe.code(2), probe.code(3),
-					narrowing, out, maxRows, token));
-		} finally {
-			Reference.reachabilityFence(cancel);
-		}
+		return callInt(h -> Native.matchCodes(h, terms, probe.code(0), probe.code(1), probe.code(2), probe.code(3),
+				narrowing, out, maxRows));
 	}
 
 	private static void checkBatchRows(int batchRows) {
@@ -699,33 +566,11 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @throws VortexException on a store without a dictionary
 	 */
 	public Optional<CodeBounds> matchCodeBounds(Probe probe, Probe.Position position) {
-		return matchCodeBounds(probe, position, null);
-	}
-
-	/**
-	 * {@return {@link #matchCodeBounds(Probe, Probe.Position)}, read racing a cancel token}
-	 *
-	 * @param probe the pattern and what to keep of its match
-	 * @param position the position whose codes to bound
-	 * @param cancel the token the call races, or {@code null} for none
-	 * @throws VortexException on a store without a dictionary
-	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the call, while the call
-	 * waits for data, or, on file, between blocks of 65,536 matching rows of a pass; on a store in memory the read runs
-	 * in one step, so a cancel stops it only before it starts
-	 */
-	public Optional<CodeBounds> matchCodeBounds(Probe probe, Probe.Position position, CancelToken cancel) {
 		int column = position.ordinal();
 		String[] terms = probe.terms();
 		long[] narrowing = probe.narrowing();
-		long token = CancelToken.handle(cancel);
-		long[] longs;
-		try {
-			longs = call(h -> Native.matchCodeBounds(h, terms, probe.code(0), probe.code(1), probe.code(2),
-					probe.code(3), narrowing, column, token));
-		} finally {
-			Reference.reachabilityFence(cancel);
-		}
-		return CodeBounds.of(longs);
+		return CodeBounds.of(call(h -> Native.matchCodeBounds(h, terms, probe.code(0), probe.code(1), probe.code(2),
+				probe.code(3), narrowing, column)));
 	}
 
 	/**
@@ -741,32 +586,11 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @throws VortexException on a store without a dictionary
 	 */
 	public ValueCounts matchValueCounts(Probe probe, Probe.Position position) {
-		return matchValueCounts(probe, position, null);
-	}
-
-	/**
-	 * {@return {@link #matchValueCounts(Probe, Probe.Position)}, read racing a cancel token}
-	 *
-	 * @param probe the pattern and what to keep of its match
-	 * @param position the position whose codes to count
-	 * @param cancel the token the call races, or {@code null} for none
-	 * @throws VortexException on a store without a dictionary
-	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the call, while the call
-	 * waits for data, or, on file, between blocks of 65,536 matching rows of a pass, or of the codes whose searches
-	 * cost as much; on a store in memory the read runs in one step, so a cancel stops it only before it starts
-	 */
-	public ValueCounts matchValueCounts(Probe probe, Probe.Position position, CancelToken cancel) {
 		int column = position.ordinal();
 		String[] terms = probe.terms();
 		long[] narrowing = probe.narrowing();
-		long token = CancelToken.handle(cancel);
-		long[][] answer;
-		try {
-			answer = call(h -> Native.matchValueCounts(h, terms, probe.code(0), probe.code(1), probe.code(2),
-					probe.code(3), narrowing, column, token));
-		} finally {
-			Reference.reachabilityFence(cancel);
-		}
+		long[][] answer = call(h -> Native.matchValueCounts(h, terms, probe.code(0), probe.code(1), probe.code(2),
+				probe.code(3), narrowing, column));
 		return new ValueCounts(answer[0], answer[1]);
 	}
 

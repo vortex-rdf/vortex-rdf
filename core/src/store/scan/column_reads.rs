@@ -81,9 +81,9 @@ pub(crate) async fn listed_in(
 /// runtime, at most, or the rows one leaf's take decodes when more, and the
 /// rows a [`paced`] stream hands on between its own: a read of a mapped
 /// file's segments never waits, so without them a long run's read would hold
-/// its worker throughout and a cancel raced with it (the bindings'
-/// `blocking::pull`) could land only once it ended. A yield costs well under
-/// a microsecond; decoding this many rows, tens of microseconds.
+/// its worker throughout, and an engine that drops the read would be rid of
+/// it only once it ended. A yield costs well under a microsecond; decoding
+/// this many rows, tens of microseconds.
 const YIELD_ROWS: u64 = 65_536;
 
 /// The rows a located read decodes before it yields: [`YIELD_ROWS`], or what

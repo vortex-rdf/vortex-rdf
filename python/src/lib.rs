@@ -25,7 +25,7 @@ use std::pin::pin;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use vortex_rdf_core::VortexRdfError as CoreError;
-use vortex_rdf_core::blocking::{Token, pull, runtime};
+use vortex_rdf_core::blocking::block_on;
 
 // Each exception's module is the extension's import path, as each class's is:
 // pickle finds the exception there, and a traceback names it as it is imported.
@@ -47,25 +47,15 @@ pyo3::create_exception!(
      naming the count and the cap."
 );
 
-pyo3::create_exception!(
-    vortex_rdf._native,
-    Cancelled,
-    VortexRdfError,
-    "Raised by a call or a pull whose `CancelToken` was cancelled before it completed: the work \
-     it had in flight is dropped, and an iterator that raises it stops."
-);
-
 /// A core error as the Python exception it raises: an invalid argument (a
 /// malformed term, an unknown name, predicate kind or option, candidate codes
 /// out of order) is a `ValueError`; an I/O failure is the `OSError` subclass
-/// its kind names (`FileNotFoundError`, `PermissionError`, …); a read its
-/// [`CancelToken`] stopped raises [`Cancelled`]; everything else raises the
-/// package's `VortexRdfError`.
+/// its kind names (`FileNotFoundError`, `PermissionError`, …); everything
+/// else raises the package's `VortexRdfError`.
 pub(crate) fn py_err(e: CoreError) -> PyErr {
     match e {
         CoreError::InvalidInput(_) => PyValueError::new_err(e.to_string()),
         CoreError::Io(io) => io.into(),
-        CoreError::Cancelled => Cancelled::new_err("cancelled through its CancelToken"),
         other => VortexRdfError::new_err(other.to_string()),
     }
 }
@@ -80,69 +70,17 @@ pub(crate) fn one_of(names: impl IntoIterator<Item = &'static str>) -> String {
 }
 
 /// Builds the future `task` returns and drives it to completion on the
-/// bindings' [`runtime`], both with the GIL released, raising its error as
-/// [`py_err`] maps it. The future is pinned where it is built, so the
-/// runtime's `block_on` layers pass a pointer to it rather than moving it.
+/// bindings' runtime ([`block_on`]), both with the GIL released, raising its
+/// error as [`py_err`] maps it. Taking the builder rather than the future
+/// keeps the future out of the closure that runs GIL-released, which would
+/// otherwise copy it in on every call.
 pub(crate) fn detached<T, F, Fut>(py: Python<'_>, task: F) -> PyResult<T>
 where
     T: Send,
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<T, CoreError>>,
 {
-    py.detach(|| runtime().block_on(pin!(task())))
-        .map_err(py_err)
-}
-
-/// Builds the future `task` returns and drives it to completion on the
-/// bindings' [`runtime`], both with the GIL released, raising its error as
-/// [`py_err`] maps it ([`Cancelled`] for a cancelled pull). Given the call's
-/// cancel token, the future runs as a task raced with it while the calling
-/// thread waits (see [`pull`]); without one it runs on the calling thread,
-/// pinned where it is built, as [`detached`] runs a future. Taking the
-/// builder rather than the future keeps the future out of the closure that
-/// runs GIL-released, which would otherwise copy it in on every call.
-pub(crate) fn raced<T, F, Fut>(py: Python<'_>, token: Option<&Token>, task: F) -> PyResult<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Fut + Send,
-    Fut: Future<Output = Result<T, CoreError>> + Send + 'static,
-{
-    py.detach(|| pull(runtime(), token, task())).map_err(py_err)
-}
-
-/// A cancel token for one query's long calls: passed as `cancel=` to the
-/// calls that take it, it stops them from any thread. A call or pull still
-/// in progress when the token is cancelled stops at its next await (on
-/// file, the next split boundary or block of 65,536 rows) and raises
-/// [`Cancelled`]; one that
-/// completes without awaiting again (an in-memory gather) returns its
-/// result, and the next call or pull given the token raises [`Cancelled`].
-/// Cancelling is final.
-#[pyclass(frozen, module = "vortex_rdf._native")]
-pub struct CancelToken {
-    pub(crate) token: Token,
-}
-
-#[pymethods]
-impl CancelToken {
-    #[new]
-    fn new() -> Self {
-        CancelToken {
-            token: Token::new(),
-        }
-    }
-
-    /// Cancels the token, from any thread; cancelling it again does
-    /// nothing.
-    fn cancel(&self) {
-        self.token.cancel();
-    }
-
-    /// Whether the token has been cancelled.
-    #[getter]
-    fn cancelled(&self) -> bool {
-        self.token.is_cancelled()
-    }
+    py.detach(|| block_on(pin!(task()))).map_err(py_err)
 }
 
 /// The work counters (`VORTEX_RDF_COUNTERS=1`; all zero otherwise), by name: the encoded search's and the
@@ -161,7 +99,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<iterators::CodeChunks>()?;
     m.add_class::<iterators::ColumnChunks>()?;
     m.add_class::<iterators::QuadIterator>()?;
-    m.add_class::<CancelToken>()?;
     m.add_class::<dict::TermDict>()?;
     m.add_class::<dict::TermPredicate>()?;
     m.add_class::<sections::TypeSections>()?;
@@ -180,7 +117,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(engine_counters, m)?)?;
     m.add("VortexRdfError", m.py().get_type::<VortexRdfError>())?;
     m.add("JoinTooLarge", m.py().get_type::<JoinTooLarge>())?;
-    m.add("Cancelled", m.py().get_type::<Cancelled>())?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

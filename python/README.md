@@ -14,7 +14,7 @@ To run SPARQL queries through rdflib, use [`vortex-rdflib`](https://pypi.org/pro
 - [Files and memory](#files-and-memory)
 - [Term codes](#term-codes-low-level)
 - [View statistics](#view-statistics)
-- [Cancelling](#cancelling-a-call)
+- [Stopping early](#stopping-early)
 - [Development](#development)
 
 ## Install
@@ -474,28 +474,20 @@ subjects.upper_bound        # 2: at most this many different subjects
 
 `distinct_counts` has one entry per position. An entry is `None` when the store knows nothing without reading. See [what a view promises](../docs/interfaces.md#3-what-a-view-promises-before-it-is-read) for the details.
 
-## Cancelling a call
+## Stopping early
 
-A `CancelToken` stops a call from another thread. This stops a count that takes longer than five seconds:
+A call runs to its end: nothing stops it from another thread. To stop a long read, take it in chunks and check between them. Letting go of the iterator ends its read:
 
 ```python
-import threading
-from vortex_rdf import CancelToken, Cancelled
+import time
 
-token = CancelToken()
-timer = threading.Timer(5, token.cancel)
-timer.start()
-try:
-    print(store.count_quads(p=NAME, cancel=token))    # 2
-except Cancelled:
-    print("took too long")
-finally:
-    timer.cancel()
+deadline = time.monotonic() + 5
+rows = 0
+for (subjects,) in store.match_code_chunks(p=NAME, columns=("s",)):
+    rows += len(subjects)             # 2 in the end
+    if time.monotonic() > deadline:
+        break
 ```
-
-One token can stop any number of calls. All reads accept one, except `get_quads` and `match_columns`: use `iter_quads` or `match_column_chunks` instead.
-
-A cancel of `match_code_bounds` or `match_value_counts` lands before the call, while the call waits for data, or, on file, between blocks of 65,536 matching rows of a pass, or of the codes whose searches cost as much (the value counts alone search); on a store in memory the read runs in one step, so a cancel stops it only before it starts.
 
 ## Development
 

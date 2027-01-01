@@ -78,11 +78,6 @@ class JoinTooLarge(VortexRdfError):
         """The join's pair count (``args[1]``)."""
         ...
 
-class Cancelled(VortexRdfError):
-    """Raised by a call or a pull whose `CancelToken` was cancelled before it
-    completed: the work it had in flight is dropped, and an iterator that
-    raises it stops."""
-
 class TermDict:
     def decode(self, code: int) -> Optional[str]:
         """The N-Triples string for `code`, or None when the code is out of
@@ -772,8 +767,7 @@ class ProbeAnswers:
     code path does not apply. Each `__next__` waits, with the GIL released,
     for the next answer; the probes run from the call on, at most 2 ×
     `lookahead` of them running or answered but not yet pulled. The first
-    failing probe, or a pull whose `CancelToken` is cancelled
-    (`Cancelled`), raises at its position and ends the iteration; dropping
+    failing probe raises at its position and ends the iteration; dropping
     the iterator aborts the probes still in flight."""
 
     def __iter__(self) -> "ProbeAnswers": ...
@@ -787,10 +781,10 @@ class CodeChunks:
     columns in chunks of at most `batch_rows` rows, in the match's order. Each
     `__next__` pulls one chunk with the GIL released and returns one
     zero-copy `U64Column` per name in `columns`, in that order. The end of
-    the match, an error or a cancelled `CancelToken` (`Cancelled`) ends the
-    iteration; every later `__next__` raises ``StopIteration``. Chunks cut
-    off one read share its buffers, so a column held keeps them all:
-    ``U64Column(memoryview(col))`` copies one to keep it on its own."""
+    the match or an error ends the iteration; every later `__next__` raises
+    ``StopIteration``. Chunks cut off one read share its buffers, so a column
+    held keeps them all: ``U64Column(memoryview(col))`` copies one to keep it
+    on its own."""
 
     def __iter__(self) -> "CodeChunks": ...
     def __next__(self) -> Tuple[U64Column, ...]: ...
@@ -808,9 +802,9 @@ class ColumnChunks:
     rows, in its order and spelling, in chunks of at most `batch_rows` rows.
     Each `__next__` pulls one chunk with the GIL released and returns one
     list of N-Triples strings per name in `columns`, in that order. The end
-    of the match, an error or a cancelled `CancelToken` (`Cancelled`) ends
-    the iteration; every later `__next__` raises ``StopIteration``. Several
-    threads may pull one iterator: each chunk goes to one of them."""
+    of the match or an error ends the iteration; every later `__next__`
+    raises ``StopIteration``. Several threads may pull one iterator: each
+    chunk goes to one of them."""
 
     def __iter__(self) -> "ColumnChunks": ...
     def __next__(self) -> Tuple[List[str], ...]: ...
@@ -826,37 +820,12 @@ class ColumnChunks:
 class QuadIterator:
     """The quads of `VortexRdfStore.iter_quads`: `get_quads`' rows, in its order and spelling, read a
     chunk of at most `batch_rows` rows at a time. A `__next__` that has used up its chunk pulls the next
-    with the GIL released. The end of the match, an error or a cancelled `CancelToken` (`Cancelled`)
-    ends the iteration; every later `__next__` raises ``StopIteration``. Several threads may pull one
-    iterator: they take turns, and each quad goes to one of them."""
+    with the GIL released. The end of the match or an error ends the iteration; every later `__next__`
+    raises ``StopIteration``. Several threads may pull one iterator: they take turns, and each quad goes
+    to one of them."""
 
     def __iter__(self) -> "QuadIterator": ...
     def __next__(self) -> Tuple[str, str, str, str]: ...
-
-class CancelToken:
-    """A cancel token for one query's long calls: passed as ``cancel=`` to
-    `VortexRdfStore.match_codes`, `count_quads`, `match_codes_many`,
-    `count_quads_many`, `match_code_chunks`, `iter_quads`,
-    `match_column_chunks`, `match_code_bounds`, `match_value_counts` and
-    `view_statistics`, it stops them from any thread. A call or pull still in
-    progress when the token is cancelled stops at its next wait for data (on
-    file, the next split boundary) and raises `Cancelled`; one that finishes
-    without waiting again (in memory, a chunk's or a probe's gather) returns
-    its result, and the next call or pull given the token raises `Cancelled`.
-    `iter_quads` and `match_column_chunks` read a chunk's terms within the
-    raced pull but build its Python strings unraced, so a cancel then is
-    raised by the next pull. Cancelling is final. Without a token those calls
-    run on the calling thread, unraced."""
-
-    def __init__(self) -> None: ...
-    def cancel(self) -> None:
-        """Cancel the token, from any thread; cancelling it again does
-        nothing."""
-        ...
-    @property
-    def cancelled(self) -> bool:
-        """Whether the token has been cancelled."""
-        ...
 
 class CountHint:
     """A count, exact or bounded: the count is at most `upper_bound`, and
@@ -983,7 +952,6 @@ class VortexRdfStore:
         keep: Optional[_KeepSpec] = None,
         limit: Optional[int] = None,
         offset: int = 0,
-        cancel: Optional[CancelToken] = None,
     ) -> Optional[Tuple[U64Column, U64Column, U64Column, U64Column]]:
         """The matching rows as four zero-copy u64 code columns ``(s, p, o,
         g)`` decodable through `term_dict`, or None when the code path does
@@ -1008,8 +976,7 @@ class VortexRdfStore:
         `limit` that a filtered file match's rows turn out to fall short of
         returns the match as it is too, read from the window's evaluation of
         the filter, which a match whose reads evaluate the filter before
-        reading a row makes even when its bound fits the limit. With a `cancel`
-        token the match races it (`CancelToken`)."""
+        reading a row makes even when its bound fits the limit."""
         ...
     def match_code_chunks(
         self,
@@ -1023,7 +990,6 @@ class VortexRdfStore:
         offset: int = 0,
         columns: Sequence[str] = ("s", "p", "o", "g"),
         batch_rows: int = 8192,
-        cancel: Optional[CancelToken] = None,
     ) -> Optional[CodeChunks]:
         """`match_codes` in chunks: an iterator (`CodeChunks`) of at most
         `batch_rows` rows a chunk, in `match_codes`' order, each chunk one
@@ -1032,9 +998,8 @@ class VortexRdfStore:
         does not apply. `keep`, `limit` and `offset` narrow the match as for
         `match_codes`; this call resolves the narrowed match. In memory each
         chunk is sliced or gathered when it is pulled; on file a scan reads a
-        bounded window of splits ahead of the pulls. With a `cancel` token
-        this call and every pull race it (`CancelToken`). Chunks cut off one
-        read share its buffers, so a column held keeps them all:
+        bounded window of splits ahead of the pulls. Chunks cut off one read
+        share its buffers, so a column held keeps them all:
         ``U64Column(memoryview(col))`` copies one to keep it on its own.
         ``batch_rows=0``, no column or an unknown name raises
         ``ValueError``."""
@@ -1044,7 +1009,6 @@ class VortexRdfStore:
         probes: Sequence[_Probe],
         *,
         lookahead: Optional[int] = None,
-        cancel: Optional[CancelToken] = None,
     ) -> ProbeAnswers:
         """`match_codes` for a batch of probes, answered in input order by an
         iterator (`ProbeAnswers`). A probe is an ``(s, p, o, g)`` tuple of
@@ -1059,25 +1023,21 @@ class VortexRdfStore:
         least 64; ``0`` raises ``ValueError``; an explicit value is used as
         given. The first failing probe in input order raises at its position
         and the probes after it are aborted, as are the probes in flight
-        when the iterator is dropped. With a `cancel` token every pull races
-        it (`CancelToken`): a cancelled pull raises `Cancelled` at its
-        position and aborts the probes in flight. On a store whose rows have
-        no codes every answer is None and no probe runs."""
+        when the iterator is dropped. On a store whose rows have no codes
+        every answer is None and no probe runs."""
         ...
     def count_quads_many(
         self,
         probes: Sequence[_Probe],
         *,
         lookahead: Optional[int] = None,
-        cancel: Optional[CancelToken] = None,
     ) -> List[int]:
         """`count_quads` for a batch of probes (see `match_codes_many`), in
         input order, in one GIL-released call. The probes run concurrently,
         at most `lookahead` of them at a time (by default as for
         `match_codes_many`; ``0`` raises ``ValueError``). The call raises the
         error of the first failing probe in input order and aborts the probes
-        after it. With a `cancel` token the whole batch races it
-        (`CancelToken`)."""
+        after it."""
         ...
     def get_quads(
         self,
@@ -1110,13 +1070,12 @@ class VortexRdfStore:
         limit: Optional[int] = None,
         offset: int = 0,
         batch_rows: int = 8192,
-        cancel: Optional[CancelToken] = None,
     ) -> QuadIterator:
         """`get_quads` as an iterator (`QuadIterator`): the same rows, order and spelling, read
         `batch_rows` rows at a time, so it holds about one chunk's terms. This call matches the
         pattern; each chunk is read when the iteration reaches it. `keep`, `limit` and `offset`
-        narrow the match as for `get_quads`. With a `cancel` token this call and every chunk pull
-        race it (`CancelToken`). ``batch_rows=0`` or a malformed term raises ``ValueError``."""
+        narrow the match as for `get_quads`. ``batch_rows=0`` or a malformed term raises
+        ``ValueError``."""
         ...
     def count_quads(
         self,
@@ -1128,15 +1087,13 @@ class VortexRdfStore:
         keep: Optional[_KeepSpec] = None,
         limit: Optional[int] = None,
         offset: int = 0,
-        cancel: Optional[CancelToken] = None,
     ) -> int:
         """Number of quads matching the pattern, counted from the row
         selection; no term is materialized. `keep` narrows as for
         `match_codes` (Dictionary layout only). `offset` and `limit` window
         the rows as `match_codes` does: `offset` skips that many matched
         rows, and `limit` caps the count and stops the read once that many
-        rows are known to exist. With a `cancel` token the count races it
-        (`CancelToken`)."""
+        rows are known to exist."""
         ...
     def match_code_bounds(
         self,
@@ -1149,19 +1106,13 @@ class VortexRdfStore:
         keep: Optional[_KeepSpec] = None,
         limit: Optional[int] = None,
         offset: int = 0,
-        cancel: Optional[CancelToken] = None,
     ) -> Optional[Tuple[int, int]]:
         """The least and the greatest code of `column` (``"s"``, ``"p"``,
         ``"o"`` or ``"g"``) over the rows matching the pattern, as
         ``(least, greatest)``, or None for a match with no row. `keep`,
         `limit` and `offset` narrow the match as for `match_codes`; any other
         `column` raises ``ValueError``. The read needs the Dictionary layout:
-        a store without term codes raises ``VortexRdfError``, never None.
-        With a `cancel` token the read races it (`CancelToken`): it raises
-        ``Cancelled`` when the token is cancelled before the call, while the
-        call waits for data, or, on file, between blocks of 65,536 matching
-        rows of a pass; on a store in memory the read runs in one step, so a
-        cancel stops it only before it starts."""
+        a store without term codes raises ``VortexRdfError``, never None."""
         ...
     def match_value_counts(
         self,
@@ -1174,19 +1125,13 @@ class VortexRdfStore:
         keep: Optional[_KeepSpec] = None,
         limit: Optional[int] = None,
         offset: int = 0,
-        cancel: Optional[CancelToken] = None,
     ) -> Tuple[U64Column, U64Column]:
         """The distinct codes of `column` over the rows matching the pattern,
         ascending, and the number of rows holding each, as
         ``(codes, counts)``; two empty columns for a match with no row. The
         arguments are those of `match_code_bounds`. The read needs the
         Dictionary layout: a store without term codes raises
-        ``VortexRdfError``. With a `cancel` token the read races it
-        (`CancelToken`): it raises ``Cancelled`` when the token is cancelled
-        before the call, while the call waits for data, or, on file, between
-        blocks of 65,536 matching rows of a pass, or of the codes whose
-        searches cost as much; on a store in memory the read runs in one step,
-        so a cancel stops it only before it starts."""
+        ``VortexRdfError``."""
         ...
     def view_statistics(
         self,
@@ -1198,7 +1143,6 @@ class VortexRdfStore:
         keep: Optional[_KeepSpec] = None,
         limit: Optional[int] = None,
         offset: int = 0,
-        cancel: Optional[CancelToken] = None,
     ) -> ViewStatistics:
         """What the store promises about the pattern's view before reading
         it: a hint of its rows and, per position, of the distinct terms
@@ -1215,8 +1159,7 @@ class VortexRdfStore:
         predicate counts (as every one this version builds has), holds the
         hints of its subjects and objects: exact while its row count is
         exact and is every quad with that predicate, otherwise bounds, the
-        lesser of the predicate's counts and the view's row bound. With a
-        `cancel` token the call races it (`CancelToken`)."""
+        lesser of the predicate's counts and the view's row bound."""
         ...
     def match_columns(
         self,
@@ -1244,7 +1187,6 @@ class VortexRdfStore:
         offset: int = 0,
         columns: Sequence[str] = ("s", "p", "o", "g"),
         batch_rows: int = 8192,
-        cancel: Optional[CancelToken] = None,
     ) -> ColumnChunks:
         """`match_columns` in chunks: an iterator (`ColumnChunks`) of at most
         `batch_rows` rows a chunk, in `match_columns`' order and spelling,
@@ -1256,9 +1198,7 @@ class VortexRdfStore:
         Available on every layout, as `match_columns` is. `keep`, `limit`
         and `offset` narrow the match as for `match_columns`. This call
         matches the pattern; each chunk is read when the iteration reaches
-        it. With a
-        `cancel` token this call and every pull race it (`CancelToken`).
-        ``batch_rows=0``, no column, an unknown name or a malformed term
+        it. ``batch_rows=0``, no column, an unknown name or a malformed term
         raises ``ValueError``."""
         ...
 

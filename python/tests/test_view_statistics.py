@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from conftest import NAME
-from vortex_rdf import Cancelled, CancelToken, CountHint, ViewStatistics, VortexRdfStore
+from vortex_rdf import CountHint, ViewStatistics, VortexRdfStore
 
 #: A Dictionary store written without the optional per-predicate counts
 #: (core's fixture of one), whose views have no distinct-count hints.
@@ -90,13 +90,6 @@ def test_a_file_without_predicate_counts_has_no_distinct_counts(in_memory):
     stats = store.view_statistics(p=predicate)
     assert stats.rows.upper_bound >= 1
     assert stats.distinct_counts == NONE
-
-
-def test_a_cancelled_token_stops_the_call(dictionary_store):
-    token = CancelToken()
-    token.cancel()
-    with pytest.raises(Cancelled):
-        dictionary_store.view_statistics(cancel=token)
 
 
 def test_statistics_print_and_compare_by_value(copy_store, dictionary_store):

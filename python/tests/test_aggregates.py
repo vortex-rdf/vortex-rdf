@@ -15,8 +15,6 @@ from decimal import Decimal
 import pytest
 
 from vortex_rdf import (
-    CancelToken,
-    Cancelled,
     GroupFold,
     SelectionSums,
     U64Column,
@@ -370,10 +368,6 @@ def test_the_reads_refuse(repeats_files, tmp_path, read):
     with pytest.raises(ValueError) as refusal:
         call(None, V, column="x")
     assert str(refusal.value) == 'unknown column "x": expected "s", "p", "o" or "g"'
-    token = CancelToken()
-    token.cancel()
-    with pytest.raises(Cancelled):
-        call(None, V, column="o", cancel=token)
     strings = VortexRdfStore(serialized(tmp_path, "strings", REPEATS, layout="default"))
     with pytest.raises(VortexRdfError, match="needs the Dictionary layout"):
         getattr(strings, read)(None, V, column="o")

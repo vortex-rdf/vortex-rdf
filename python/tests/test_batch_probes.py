@@ -1,12 +1,12 @@
 """Batch probes: answered in input order through a bounded window of
-probes in flight, and a failing probe raises its error (`pull/tests/batch.rs`
-pins that it stops the rest)."""
+probes in flight, and a failing probe raises its error (core's
+`tests/blocking_batch.rs` pins that it stops the rest)."""
 
 import sys
 
 import pytest
 
-from vortex_rdf import CancelToken, Cancelled, VortexRdfError, VortexRdfStore
+from vortex_rdf import VortexRdfError, VortexRdfStore
 
 from conftest import NAME, one_shot, u64_rows
 
@@ -69,57 +69,6 @@ def test_a_window_past_the_batch_answers_like_the_default_window(dictionary_stor
     assert widest == [u64_rows(cols) for cols in dictionary_store.match_codes_many(FIXTURE_PROBES)]
     counts = dictionary_store.count_quads_many(FIXTURE_PROBES, lookahead=sys.maxsize)
     assert counts == dictionary_store.count_quads_many(FIXTURE_PROBES)
-
-
-def test_a_cancelled_token_refuses_the_calls_before_anything_runs(dictionary_store, string_store):
-    cancelled = CancelToken()
-    cancelled.cancel()
-    # Run, this probe fails (a keep needs the Dictionary layout), so a call
-    # that raises `Cancelled` for it checked the token before the probe's
-    # error could surface.
-    failing = {"o": "<http://ex.org/o/7>", "keep": {"s": (0, 5)}}
-    for store in (dictionary_store, string_store):
-        with pytest.raises(Cancelled):
-            store.match_codes_many(FIXTURE_PROBES, cancel=cancelled)
-        with pytest.raises(Cancelled):
-            store.count_quads_many([failing], cancel=cancelled)
-        with pytest.raises(Cancelled):
-            store.count_quads(**failing, cancel=cancelled)
-        # The arguments are checked before the token: a bad one raises
-        # `ValueError`, not `Cancelled`.
-        with pytest.raises(ValueError, match="batch_rows"):
-            store.match_code_chunks(batch_rows=0, cancel=cancelled)
-        with pytest.raises(ValueError, match="lookahead"):
-            store.count_quads_many(FIXTURE_PROBES, lookahead=0, cancel=cancelled)
-        with pytest.raises(ValueError, match="Invalid input"):
-            store.count_quads(p="<bad", cancel=cancelled)
-    # Where no code path applies, the token still refuses before the answer.
-    for call in (string_store.match_codes, string_store.match_code_chunks):
-        with pytest.raises(Cancelled):
-            call(cancel=cancelled)
-    # A batch of declined probes stops at its next pull once the token is
-    # cancelled.
-    token = CancelToken()
-    answers = string_store.match_codes_many([failing] * 3, cancel=token)
-    assert next(answers) is None
-    token.cancel()
-    with pytest.raises(Cancelled):
-        next(answers)
-    with pytest.raises(StopIteration):
-        next(answers)
-
-
-def test_a_cancelled_token_raises_at_the_next_pull_then_stops(dictionary_store):
-    token = CancelToken()
-    answers = dictionary_store.match_codes_many(FIXTURE_PROBES, cancel=token)
-    assert u64_rows(next(answers)) == u64_rows(one_shot(dictionary_store.match_codes, FIXTURE_PROBES[0]))
-    token.cancel()
-    with pytest.raises(Cancelled):
-        next(answers)
-    for _ in range(2):
-        with pytest.raises(StopIteration):
-            next(answers)
-    assert len(answers) == len(FIXTURE_PROBES)
 
 
 def test_a_store_without_codes_answers_none_and_runs_no_probe(string_store):
