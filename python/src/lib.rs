@@ -11,6 +11,7 @@ mod dict;
 mod folds;
 mod iterators;
 mod kernels;
+mod lookups;
 mod probes;
 mod sections;
 mod serialize;

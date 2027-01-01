@@ -459,6 +459,10 @@ for s, p, o, g in store.match_codes_many(patterns):
 
 The API calls a pattern written this way a **probe**.
 
+### Several threads
+
+Threads can share a store. A call lets go of the interpreter lock while it reads, so other threads can run. A lookup of a few rows keeps it, because handing the lock over takes longer than the lookup.
+
 ## View statistics
 
 `view_statistics` tells you how large a result can be before you read it. Query planners use this to decide what to run first:

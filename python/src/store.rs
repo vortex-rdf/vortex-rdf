@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use vortex_rdf_core::blocking::Batch;
 use vortex_rdf_core::default_lookahead;
-use vortex_rdf_core::{Probe, QuadColumn, TermCode, VortexRdfStore as CoreStore};
+use vortex_rdf_core::{FoundProbe, Probe, QuadColumn, TermCode, VortexRdfStore as CoreStore};
 
 use crate::decode::{PyQuad, Spelled, SpelledChunks, four_columns, spell, spell_chunks};
 use crate::dict::TermDict;
@@ -15,6 +15,7 @@ use crate::iterators::{
     chunk_columns, code_columns, column_named, every_column,
 };
 use crate::kernels::U64Column;
+use crate::lookups::Lookups;
 use crate::probes::{Position, narrowed_probe, parse_probes};
 use crate::serialize::{self, Document};
 use crate::{detached, py_err};
@@ -73,6 +74,7 @@ pub struct VortexRdfStore {
     store: Arc<CoreStore>,
     /// `None` for a store that has no file: opened from bytes, or built.
     path: Option<PathBuf>,
+    lookups: Lookups,
 }
 
 impl VortexRdfStore {
@@ -81,6 +83,7 @@ impl VortexRdfStore {
         Self {
             store: Arc::new(store),
             path: None,
+            lookups: Lookups::in_memory(),
         }
     }
 
@@ -149,6 +152,10 @@ impl VortexRdfStore {
         Ok(Self {
             store: Arc::new(store),
             path: Some(path),
+            lookups: match in_memory {
+                true => Lookups::in_memory(),
+                false => Lookups::on_file(),
+            },
         })
     }
 
@@ -320,7 +327,10 @@ impl VortexRdfStore {
     /// `offset` and `limit` window the rows as [`Self::match_codes`] does:
     /// `offset` skips that many matched rows, and `limit` caps the count,
     /// stopping the read as soon as that many rows are known to exist
-    /// (`count_quads(..., limit=1)` is an existence test).
+    /// (`count_quads(..., limit=1)` is an existence test). It keeps or
+    /// releases the GIL by the rule of [`Self::match_codes`]; a count without
+    /// a `limit` reads no row where a located run holds the matches and
+    /// nothing else, so it keeps the GIL however many they are.
     // The parameters are the Python signature: a pattern and its narrowing.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
@@ -338,7 +348,8 @@ impl VortexRdfStore {
         offset: usize,
     ) -> PyResult<usize> {
         let probe = narrowed_probe([s, p, o, g], keep, limit, offset)?;
-        detached(py, || self.store.count_probe(&probe))
+        let (store, brief) = (&self.store, FoundProbe::counts_briefly);
+        (self.lookups).answer(py, store, &probe, brief, async |found| found.count().await)
     }
 
     /// [`Self::count_quads`] for a batch of probes in one GIL-released call,
@@ -567,6 +578,9 @@ impl VortexRdfStore {
     /// too, read from the window's evaluation of the filter, which a match
     /// whose reads evaluate the filter before reading a row makes even when
     /// its bound fits the limit.
+    ///
+    /// A few rows are read with the GIL held; more, or those a `keep` of
+    /// several codes leaves, with it released ([`Lookups::answer`]).
     // The parameters are the Python signature: a pattern and its narrowing.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
@@ -587,7 +601,9 @@ impl VortexRdfStore {
         if !self.store.is_code_view() {
             return Ok(None);
         }
-        let columns = detached(py, || self.store.probe_codes(&probe))?;
+        let (store, brief) = (&self.store, FoundProbe::reads_briefly);
+        let columns =
+            (self.lookups).answer(py, store, &probe, brief, async |found| found.codes().await)?;
         Ok(Some(code_columns(columns)))
     }
 
