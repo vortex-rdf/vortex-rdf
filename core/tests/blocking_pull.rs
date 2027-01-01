@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::stream::{self, StreamExt};
-use tokio::runtime::Handle;
+use tokio::runtime::{Builder, Handle, Id};
 use tokio::sync::Notify;
 
 use vortex_rdf_core::VortexRdfError;
@@ -48,6 +48,70 @@ fn the_calling_thread_drives_the_future() {
         "the call returned before its future was notified"
     );
     notifier.join().unwrap();
+}
+
+/// The runtime the calling thread is in, if any.
+fn current() -> Option<Id> {
+    Handle::try_current().ok().map(|runtime| runtime.id())
+}
+
+/// The runtime a call waits in.
+fn called_in() -> Option<Id> {
+    block_on(pin!(async { current() }))
+}
+
+/// A thread's first call enters the bindings' runtime for as long as the
+/// thread lives, and no later call enters it again: one made inside another
+/// would panic if it did.
+#[test]
+fn a_thread_enters_the_runtime_once() {
+    let thread = std::thread::spawn(|| {
+        assert_eq!(current(), None);
+        let runtime = called_in();
+        assert!(runtime.is_some());
+        assert_eq!(current(), runtime, "the call left the runtime");
+        assert_eq!(block_on(pin!(async { called_in() })), runtime);
+    });
+    thread.join().unwrap();
+}
+
+/// A thread that is in another runtime, as one of its blocking threads is,
+/// still waits in the bindings' runtime, and each call gives it back to its
+/// own.
+#[test]
+fn a_thread_of_another_runtime_goes_back_to_it() {
+    let bindings = std::thread::spawn(called_in).join().unwrap();
+    let other = Builder::new_multi_thread().build().unwrap();
+    let id = Some(other.handle().id());
+    let calls = other.spawn_blocking(move || {
+        assert_eq!(current(), id);
+        [called_in(), current(), called_in(), current()]
+    });
+    let calls = futures::executor::block_on(calls).unwrap();
+    assert_eq!(calls, [bindings, id, bindings, id]);
+}
+
+/// A thread that has called before must not call from inside another runtime,
+/// where a wide read could wait for tasks that nothing runs. A debug build
+/// catches it, so a test shows that code makes no call by running it inside a
+/// runtime.
+#[cfg(debug_assertions)]
+#[test]
+fn a_call_inside_another_runtime_is_caught() {
+    let call = std::thread::spawn(|| {
+        called_in();
+        let other = Builder::new_current_thread().build().unwrap();
+        other.block_on(async { called_in() })
+    });
+    assert!(call.join().is_err(), "the call was let through");
+}
+
+/// What a call reads may run an executor of its own on the calling thread, as
+/// Vortex does to open a file from a buffer.
+#[test]
+fn a_call_may_run_another_executor() {
+    let opened = block_on(pin!(async { futures::executor::block_on(async { 1 }) }));
+    assert_eq!(opened, 1);
 }
 
 /// A stream gives its items in order, each pulled on the calling thread, and

@@ -3080,6 +3080,7 @@ dependencies = [
  "clap",
  "codspeed-divan-compat",
  "futures",
+ "futures-lite",
  "hashbrown 0.17.2",
  "log",
  "memmap2",

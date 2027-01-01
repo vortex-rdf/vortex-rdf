@@ -11,7 +11,7 @@ import java.util.function.LongFunction;
  * exactly once: then, when its store closes, or, as the iterator's {@link Cleaner} action, when the iterator becomes
  * unreachable unclosed. It holds no reference to its iterator, so the iterator can become unreachable while its store
  * still tracks this. Its native calls and its freeing are serialized on it, so threads misusing one iterator can
- * interleave rows but never reach a freed stream. Lock order: the store's lock, then this.
+ * interleave rows but never reach a freed stream. Lock order: a lock of the store's, then this.
  */
 final class NativeStream {
 	private final VortexRdfStore store;
