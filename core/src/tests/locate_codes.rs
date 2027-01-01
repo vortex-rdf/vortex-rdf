@@ -481,14 +481,13 @@ fn located_blocks(rec: &Recorder) -> Vec<u64> {
     })
 }
 
-/// A located run's block past the point-read cap reads through probes on
-/// file and by Vortex in memory: a subject's run of 5,000 quads, between
-/// other subjects' runs, streamed in blocks of 4,096 rows and read in a
-/// window of 3,000, reads no code by Vortex on file, across leaves of 1,000
-/// rows, where in memory each free column slices the blocks past the cap;
-/// both answer as the term path does.
+/// A located run's block reads through probes at any length: a subject's run
+/// of 5,000 quads, between other subjects' runs, streamed in blocks of 4,096
+/// rows and read in a window of 3,000, all past the point-read cap, reads no
+/// code by Vortex, on file across leaves of 1,000 rows and in memory; both
+/// answer as the term path does.
 #[tokio::test]
-async fn a_located_run_past_the_point_read_cap_reads_through_probes_on_file() {
+async fn a_located_run_past_the_point_read_cap_reads_through_probes() {
     use crate::CodePattern;
 
     if !locate_enabled() {
@@ -508,15 +507,8 @@ async fn a_located_run_past_the_point_read_cap_reads_through_probes_on_file() {
         .chain((0..300).map(|k| subject("z", k)))
         .collect();
     let (_dir, path) = write_chunked_store_file(&quads, 1_000).await;
-    // Rows read by Vortex, the stream's and the window's: none on file; in
-    // memory those of the free columns (p, o, g) in each block past the cap,
-    // the stream's first 4,096 rows (not its last 904) and the window's 3,000.
     let stores = [
-        (
-            "on file",
-            VortexRdfStore::from_file(&path).await.unwrap(),
-            [0, 0],
-        ),
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
         (
             "in memory",
             streamed_store(
@@ -525,10 +517,9 @@ async fn a_located_run_past_the_point_read_cap_reads_through_probes_on_file() {
                 IndexConfig::NoIndex.types(),
             )
             .await,
-            [3 * 4_096, 3 * 3_000],
         ),
     ];
-    for (tag, store, [stream_reads, window_reads]) in stores {
+    for (tag, store) in stores {
         let hub = code_of(&store, "<http://example.org/hub>").await;
         let pattern = CodePattern::new(Some(hub), None, None, None);
         let rec = Recorder::start();
@@ -538,11 +529,7 @@ async fn a_located_run_past_the_point_read_cap_reads_through_probes_on_file() {
             [4_096, 904],
             "{tag}: the run, in blocks"
         );
-        assert_eq!(
-            vortex_reads(&rec),
-            stream_reads,
-            "{tag}: the stream's reads by Vortex"
-        );
+        assert_eq!(vortex_reads(&rec), 0, "{tag}: the stream's reads by Vortex");
         drop(rec);
         let mut sorted = stream.clone();
         sorted.sort_unstable();
@@ -553,11 +540,7 @@ async fn a_located_run_past_the_point_read_cap_reads_through_probes_on_file() {
             .await
             .unwrap();
         assert_eq!(located_blocks(&rec), [3_000], "{tag}: the window's rows");
-        assert_eq!(
-            vortex_reads(&rec),
-            window_reads,
-            "{tag}: the window's reads by Vortex"
-        );
+        assert_eq!(vortex_reads(&rec), 0, "{tag}: the window's reads by Vortex");
         assert_eq!(code_rows::<4>(&window), stream[1_000..4_000], "{tag}");
     }
 }
