@@ -25,10 +25,10 @@ use crate::u64s::extract_u64s;
 /// The column kernels ([`distinct`](Self::distinct),
 /// [`value_counts`](Self::value_counts), [`take`](Self::take),
 /// [`group_ids`](Self::group_ids), [`run_starts`](Self::run_starts),
-/// [`join_count`](Self::join_count), [`join_indices`](Self::join_indices),
-/// [`groups`](Self::groups)) run GIL-released and preserve the orders a
-/// query layer observes: first-seen order for distinct values and groups,
-/// nested-loop order for a join's pairs.
+/// [`equal_rows`](Self::equal_rows), [`join_count`](Self::join_count),
+/// [`join_indices`](Self::join_indices), [`groups`](Self::groups)) run
+/// GIL-released and preserve the orders a query layer observes: first-seen
+/// order for distinct values and groups, nested-loop order for a join's pairs.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct U64Column {
     pub(crate) codes: Buffer<u64>,
@@ -158,6 +158,20 @@ impl U64Column {
             .detach(|| columns::run_starts(&self.beside(&others)))
             .ok_or_else(|| PyValueError::new_err("run_starts columns differ in length"))?;
         Ok(U64Column::from(starts))
+    }
+
+    /// The rows where this column and `other` (a `U64Column`, u64 buffer or
+    /// int sequence of this column's length) hold the same value, ascending.
+    /// Gathered with [`take`](Self::take) they keep the matches of a pattern
+    /// that repeats a variable, its subjects against its objects, or the
+    /// pairs of [`join_indices`](Self::join_indices) that agree on a second
+    /// key. Columns of unequal lengths raise `ValueError`.
+    fn equal_rows(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<U64Column> {
+        let other = extract_u64s(other)?;
+        let rows = py
+            .detach(|| columns::equal_rows(self.codes.as_slice(), other.as_slice()))
+            .ok_or_else(|| PyValueError::new_err("equal_rows columns differ in length"))?;
+        Ok(U64Column::from(rows))
     }
 
     /// `(ids, first_rows)`: the group of each row, two rows sharing one
