@@ -1,7 +1,6 @@
-//! The bindings' iterators, each `__next__` one pull on the bindings'
-//! runtime, GIL-released and raced with the call's cancel token if it passed
-//! one ([`Pulls`]): a match's term-code columns in chunks from core's chunk
-//! stream ([`CodeChunks`]), a match's string columns in chunks
+//! The bindings' iterators, each `__next__` one GIL-released pull on the
+//! bindings' runtime ([`Pulls`]): a match's term-code columns in chunks from
+//! core's chunk stream ([`CodeChunks`]), a match's string columns in chunks
 //! ([`ColumnChunks`]), a match's quads ([`QuadIterator`]), each chunk
 //! spelled as it is pulled, and a batch's answers in input order
 //! ([`ProbeAnswers`]).
@@ -15,7 +14,7 @@ use pyo3::sync::MutexExt;
 use pyo3::types::{PyList, PyString, PyTuple};
 use vortex_buffer::Buffer;
 use vortex_rdf_core::VortexRdfError as CoreError;
-use vortex_rdf_core::blocking::{Batch, Token, pull_next, runtime};
+use vortex_rdf_core::blocking::pull_next;
 use vortex_rdf_core::{CodeChunkStream, QuadColumn, TermCode};
 
 use crate::decode::{PyQuad, SpelledChunks};
@@ -23,48 +22,35 @@ use crate::kernels::U64Column;
 use crate::py_err;
 
 /// A stream pulled an item at a time from Python, each pull on the
-/// bindings' runtime, GIL-released and raced with the call's cancel token
-/// if it passed one, and each item made into its Python value as it is
-/// pulled. The end of the stream, an error, a cancel or a failure to make
-/// an item drops it, and every later pull answers `None`, whatever the
-/// token says since. Pulls from several threads take turns.
+/// bindings' runtime, GIL-released, and each item made into its Python value
+/// as it is pulled. The end of the stream, an error or a failure to make an
+/// item drops it, and every later pull answers `None`. Pulls from several
+/// threads take turns.
 pub(crate) struct Pulls<S> {
-    /// The stream; `None` once it has ended, failed or been cancelled.
+    /// The stream; `None` once it has ended or failed.
     stream: Mutex<Option<S>>,
-    /// The token every pull races, when the call passed one.
-    token: Option<Token>,
 }
 
 impl<S, T> Pulls<S>
 where
-    S: Stream<Item = Result<T, CoreError>> + Unpin + Send + 'static,
-    T: Send + 'static,
+    S: Stream<Item = Result<T, CoreError>> + Unpin + Send,
+    T: Send,
 {
-    pub(crate) fn new(stream: S, token: Option<Token>) -> Self {
+    pub(crate) fn new(stream: S) -> Self {
         Pulls {
             stream: Mutex::new(Some(stream)),
-            token,
         }
     }
 
     /// The stream's next item, made by `make` with the GIL held, or `None`
-    /// once the stream has ended, failed or been cancelled. A failed `make`
-    /// ends the stream as a failed pull does.
+    /// once the stream has ended or failed. A failed `make` ends the stream
+    /// as a failed pull does.
     fn next<U>(&self, py: Python<'_>, make: impl FnOnce(T) -> PyResult<U>) -> PyResult<Option<U>> {
         // The lock is taken GIL-released, so a thread waiting on it holds
         // no GIL the pulling thread needs back.
-        let pulled = py.detach(|| {
-            let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-            let pulled = pull_next(runtime(), self.token.as_ref(), &mut stream);
-            // Dropped rather than kept past its end or its error: a pull races
-            // the token before it polls the stream, so a cancel landing since
-            // would answer a spent iterator's next pull with `Cancelled`.
-            if !matches!(pulled, Ok(Some(Ok(_)))) {
-                *stream = None;
-            }
-            pulled
-        });
-        let Some(item) = pulled.and_then(Option::transpose).map_err(py_err)? else {
+        let pulled = py
+            .detach(|| pull_next(&mut *self.stream.lock().unwrap_or_else(PoisonError::into_inner)));
+        let Some(item) = pulled.map_err(py_err)? else {
             return Ok(None);
         };
         // Made outside the lock, so another thread can pull meanwhile.
@@ -90,12 +76,11 @@ pub struct CodeChunks {
 impl CodeChunks {
     pub(crate) fn new(
         stream: CodeChunkStream,
-        token: Option<Token>,
         columns: Vec<QuadColumn>,
         batch_rows: usize,
     ) -> Self {
         CodeChunks {
-            pulls: Pulls::new(stream, token),
+            pulls: Pulls::new(stream),
             columns,
             batch_rows,
         }
@@ -200,14 +185,9 @@ pub struct ColumnChunks {
 
 impl ColumnChunks {
     /// `chunks`, which spells the columns `columns` reads.
-    pub(crate) fn new(
-        chunks: SpelledChunks,
-        token: Option<Token>,
-        columns: NamedColumns,
-        batch_rows: usize,
-    ) -> Self {
+    pub(crate) fn new(chunks: SpelledChunks, columns: NamedColumns, batch_rows: usize) -> Self {
         ColumnChunks {
-            pulls: Pulls::new(chunks, token),
+            pulls: Pulls::new(chunks),
             columns,
             batch_rows,
         }
@@ -254,9 +234,9 @@ pub struct QuadIterator {
 
 impl QuadIterator {
     /// `chunks`, which spells all four columns.
-    pub(crate) fn new(chunks: SpelledChunks, token: Option<Token>) -> Self {
+    pub(crate) fn new(chunks: SpelledChunks) -> Self {
         QuadIterator {
-            pulls: Pulls::new(chunks, token),
+            pulls: Pulls::new(chunks),
             quads: Mutex::new(Vec::new().into_iter()),
         }
     }
@@ -323,64 +303,30 @@ pub(crate) fn code_columns(columns: [Buffer<TermCode>; 4]) -> CodeColumns {
     (s, p, o, g)
 }
 
-/// One probe's gathered `(s, p, o, g)` code columns.
-pub(crate) type ProbeColumns = [Buffer<TermCode>; 4];
+/// What a [`ProbeAnswers`] has still to answer, pulled one probe at a time:
+/// its gathered `(s, p, o, g)` code columns, or `None` where the code path
+/// does not apply.
+pub(crate) type Answers =
+    Box<dyn Iterator<Item = Result<Option<[Buffer<TermCode>; 4]>, CoreError>> + Send>;
 
 /// The answers of [`VortexRdfStore::match_codes_many`], one per probe in
 /// input order: its `(s, p, o, g)` code columns, or `None` where the code
-/// path does not apply. A bounded [`Batch`] runs the probes from the call
-/// on; each `__next__` waits, GIL-released, for its next answer, raced with
-/// the call's cancel token if it passed one. The first failing probe, or a
-/// cancelled pull, raises at its position and ends the iteration, and
-/// dropping the iterator aborts the probes still in flight.
+/// path does not apply. A bounded batch runs the probes from the call on;
+/// each `__next__` waits, GIL-released, for its next answer. The first
+/// failing probe raises at its position and ends the iteration, and dropping
+/// the iterator aborts the probes still in flight.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct ProbeAnswers {
     answers: Mutex<Answers>,
-    /// The token every pull races, when the call passed one.
-    token: Option<Token>,
     /// The number of probes, answered or not.
     len: usize,
 }
 
 impl ProbeAnswers {
-    pub(crate) fn new(answers: Answers, token: Option<Token>, len: usize) -> Self {
+    pub(crate) fn new(answers: Answers, len: usize) -> Self {
         ProbeAnswers {
             answers: Mutex::new(answers),
-            token,
             len,
-        }
-    }
-}
-
-/// What a [`ProbeAnswers`] has still to answer.
-pub(crate) enum Answers {
-    /// The probes' gathered code columns, from a running batch.
-    Batch(Batch<ProbeColumns>),
-    /// `None` for each of this many probes: the store's rows have no codes,
-    /// so no probe runs.
-    Declined(usize),
-}
-
-impl Answers {
-    /// The next probe's answer, pulled with `token`: its code columns, or
-    /// `None` where the code path does not apply; `None` once the probes
-    /// have all answered, one has failed or a pull was cancelled.
-    fn next(&mut self, token: Option<&Token>) -> Result<Option<Option<ProbeColumns>>, CoreError> {
-        match self {
-            Answers::Batch(batch) => Ok(batch.next(runtime(), token)?.map(Some)),
-            // No probe runs, so a cancelled token is read here: it ends the
-            // answers still due.
-            Answers::Declined(left) if *left > 0 && token.is_some_and(Token::is_cancelled) => {
-                *left = 0;
-                Err(CoreError::Cancelled)
-            }
-            Answers::Declined(left) => Ok(match left.checked_sub(1) {
-                Some(rest) => {
-                    *left = rest;
-                    Some(None)
-                }
-                None => None,
-            }),
         }
     }
 }
@@ -398,9 +344,10 @@ impl ProbeAnswers {
             self.answers
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .next(self.token.as_ref())
+                .next()
         });
         Ok(answer
+            .transpose()
             .map_err(py_err)?
             .map(|columns| columns.map(code_columns)))
     }

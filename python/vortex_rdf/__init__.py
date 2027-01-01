@@ -6,8 +6,6 @@ rdflib Store on top of these bindings.
 """
 
 from ._native import (
-    CancelToken,
-    Cancelled,
     CodeChunks,
     CodeGroups,
     CodeValues,
@@ -38,8 +36,6 @@ from ._native import (
 JoinTooLarge.pairs = property(lambda self: self.args[1])
 
 __all__ = [
-    "CancelToken",
-    "Cancelled",
     "CodeChunks",
     "CodeGroups",
     "CodeValues",

@@ -7,11 +7,9 @@
 //!
 //! Conventions: a store handle is the address of a boxed [`engine::Store`] (the Java side owns it and never calls
 //! after `close`); a stream handle is the address of a boxed [`Stream`], which the Java side frees once, through
-//! its `NativeStream`; a cancel token handle is the address of a boxed [`Token`], which the Java side frees once,
-//! through its `CancelToken`'s cleaner, and a call takes `0` for no token; a term code is a non-negative `long`, a
-//! negative one is no code (a free position), and [`ABSENT`] is the code of a term the dictionary lacks; a `null`
-//! string is a free position, while `""` is the default graph; a single term is encoded from and decoded to a `byte[]`
-//! of its UTF-8.
+//! its `NativeStream`; a term code is a non-negative `long`, a negative one is no code (a free position), and
+//! [`ABSENT`] is the code of a term the dictionary lacks; a `null` string is a free position, while `""` is the
+//! default graph; a single term is encoded from and decoded to a `byte[]` of its UTF-8.
 //!
 //! Probes cross as their terms, four per probe, beside their specs ([`probes`]). Terms come back in packed
 //! chunks (`Payload.java`, [`java_payload`]): the UTF-8 text of a chunk's distinct terms once, and an `int` per
@@ -41,7 +39,7 @@ use convert::{
 };
 use engine::Store;
 use exceptions::{bind_exceptions, call, call_without_env};
-use handles::{OPEN_HANDLES, Stream, cancel_token, store, token_of};
+use handles::{OPEN_HANDLES, Stream, store};
 use jni::objects::{
     JBooleanArray, JByteArray, JByteBuffer, JClass, JLongArray, JObject, JObjectArray, JString,
 };
@@ -50,7 +48,6 @@ use jni::{Env, EnvUnowned};
 use payload::Pace;
 use probes::{call_with_probe, java_probe, java_probes, java_terms};
 use serialize::{from_rdf, serialize_rdf};
-use vortex_rdf_core::blocking::Token;
 use vortex_rdf_core::{QuadColumn, default_lookahead};
 
 /// A native call's failure: the store's own, or a JNI call's.
@@ -75,7 +72,6 @@ pub extern "system" fn Java_org_vortexrdf_Native_bindExceptions<'local>(
 }
 
 /// Writes an RDF file as a store file ([`serialize_rdf`]): `format` is `null` for the one the input's extension names.
-/// A cancel of the token ([`token_of`]) stops the build.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_serializeRdf<'local>(
     mut env: EnvUnowned<'local>,
@@ -85,7 +81,6 @@ pub extern "system" fn Java_org_vortexrdf_Native_serializeRdf<'local>(
     format: JString<'local>,
     layout: JString<'local>,
     indexes: JObjectArray<'local, JString<'local>>,
-    token: jlong,
 ) {
     call(&mut env, |env| {
         let input = input.try_to_string(env)?;
@@ -93,20 +88,18 @@ pub extern "system" fn Java_org_vortexrdf_Native_serializeRdf<'local>(
         let format = nullable(env, &format)?;
         let layout = layout.try_to_string(env)?;
         let indexes = index_names(env, &indexes)?;
-        let token = token_of(token)?;
         Ok(serialize_rdf(
             input.as_ref(),
             output.as_ref(),
             format.as_deref(),
             &layout,
             &indexes,
-            token.as_ref(),
         )?)
     })
 }
 
 /// Builds the RDF document `data` into a store in memory ([`from_rdf`]), and returns its handle. The array is read as
-/// the build goes ([`ArrayReader`]). A cancel of the token ([`token_of`]) stops the build.
+/// the build goes ([`ArrayReader`]).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_fromRdf<'local>(
     mut env: EnvUnowned<'local>,
@@ -115,15 +108,13 @@ pub extern "system" fn Java_org_vortexrdf_Native_fromRdf<'local>(
     format: JString<'local>,
     layout: JString<'local>,
     indexes: JObjectArray<'local, JString<'local>>,
-    token: jlong,
 ) -> jlong {
     call(&mut env, |env| {
         let format = format.try_to_string(env)?;
         let layout = layout.try_to_string(env)?;
         let indexes = index_names(env, &indexes)?;
-        let token = token_of(token)?;
         let document = ArrayReader::new(env, &data)?;
-        let store = from_rdf(document, &format, &layout, &indexes, token.as_ref())?;
+        let store = from_rdf(document, &format, &layout, &indexes)?;
         Ok(Box::into_raw(Box::new(store)) as jlong)
     })
 }
@@ -197,8 +188,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_indexes<'local>(
     })
 }
 
-/// One probe's count ([`java_probe`]): the rows it keeps of its match, within its window, counted racing the token
-/// ([`token_of`]).
+/// One probe's count ([`java_probe`]): the rows it keeps of its match, within its window.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_count<'local>(
     mut env: EnvUnowned<'local>,
@@ -210,16 +200,14 @@ pub extern "system" fn Java_org_vortexrdf_Native_count<'local>(
     o: jlong,
     g: jlong,
     narrowing: JLongArray<'local>,
-    token: jlong,
 ) -> jlong {
     call_with_probe(&mut env, &terms, [s, p, o, g], &narrowing, |probe| {
-        let token = token_of(token)?;
-        Ok(store(h).count(probe, token.as_ref())? as jlong)
+        Ok(store(h).count(&probe)? as jlong)
     })
 }
 
-/// One probe's view statistics ([`java_probe`]), built racing the token ([`token_of`]): the ten longs of
-/// [`statistics_longs`](engine::statistics_longs), its row-count hint and each position's distinct-count hint.
+/// One probe's view statistics ([`java_probe`]): the ten longs of [`statistics_longs`](engine::statistics_longs), its
+/// row-count hint and each position's distinct-count hint.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_viewStatistics<'local>(
     mut env: EnvUnowned<'local>,
@@ -231,12 +219,10 @@ pub extern "system" fn Java_org_vortexrdf_Native_viewStatistics<'local>(
     o: jlong,
     g: jlong,
     narrowing: JLongArray<'local>,
-    token: jlong,
 ) -> JLongArray<'local> {
     call(&mut env, |env| {
         let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
-        let token = token_of(token)?;
-        let stats = store(h).view_statistics(probe, token.as_ref())?;
+        let stats = store(h).view_statistics(&probe)?;
         java_longs(
             env,
             &engine::statistics_longs(stats.rows, stats.distinct_counts),
@@ -251,7 +237,7 @@ fn java_position(position: jint) -> Result<QuadColumn, Failure> {
 }
 
 /// The least and the greatest code of the column at `position` ([`java_position`]) over one probe's rows
-/// ([`java_probe`]), read racing the token ([`token_of`]): two `long`s, least first, or none where it keeps no row.
+/// ([`java_probe`]): two `long`s, least first, or none where it keeps no row.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_matchCodeBounds<'local>(
     mut env: EnvUnowned<'local>,
@@ -264,13 +250,11 @@ pub extern "system" fn Java_org_vortexrdf_Native_matchCodeBounds<'local>(
     g: jlong,
     narrowing: JLongArray<'local>,
     position: jint,
-    token: jlong,
 ) -> JLongArray<'local> {
     call(&mut env, |env| {
         let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
         let column = java_position(position)?;
-        let token = token_of(token)?;
-        let bounds = store(h).code_bounds(probe, column, token.as_ref())?;
+        let bounds = store(h).code_bounds(&probe, column)?;
         let codes = bounds.map_or_else(Vec::new, |(least, greatest)| vec![least, greatest]);
         java_unsigned(env, &codes)
     })
@@ -290,20 +274,17 @@ pub extern "system" fn Java_org_vortexrdf_Native_matchValueCounts<'local>(
     g: jlong,
     narrowing: JLongArray<'local>,
     position: jint,
-    token: jlong,
 ) -> JObjectArray<'local, JLongArray<'local>> {
     call(&mut env, |env| {
         let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
         let column = java_position(position)?;
-        let token = token_of(token)?;
-        let (codes, counts) = store(h).value_counts(probe, column, token.as_ref())?;
+        let (codes, counts) = store(h).value_counts(&probe, column)?;
         java_unsigned_pair(env, [&codes, &counts])
     })
 }
 
 /// Each probe's count, in their order ([`java_probes`]): the rows it keeps of its match, within its window. At most
-/// `lookahead` probes run at a time, [`default_lookahead`] for `0` (the Java side sends no negative one); the batch is
-/// one read racing the token ([`token_of`]).
+/// `lookahead` probes run at a time, [`default_lookahead`] for `0` (the Java side sends no negative one).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_countMany<'local>(
     mut env: EnvUnowned<'local>,
@@ -312,7 +293,6 @@ pub extern "system" fn Java_org_vortexrdf_Native_countMany<'local>(
     terms: JObjectArray<'local, JString<'local>>,
     specs: JLongArray<'local>,
     lookahead: jint,
-    token: jlong,
 ) -> JLongArray<'local> {
     call(&mut env, |env| {
         let probes = java_probes(env, &terms, &specs)?;
@@ -320,8 +300,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_countMany<'local>(
             0 => default_lookahead(),
             lookahead => lookahead,
         };
-        let token = token_of(token)?;
-        let counts = store(h).count_many(probes, lookahead, token.as_ref())?;
+        let counts = store(h).count_many(probes, lookahead)?;
         let counts: Vec<i64> = counts.into_iter().map(|count| count as i64).collect();
         java_longs(env, &counts)
     })
@@ -330,8 +309,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_countMany<'local>(
 /// A read of the rows one probe keeps ([`java_probe`]) as a stream of chunks of at most `batchRows` rows, in the
 /// match's order (a `secondary-by-copy` index's for a pattern it serves, else base row order), each sent as packed
 /// payloads of at most `chunkRows` rows and `chunkBytes` bytes of terms, terms over `largeTerm` bytes crossing on
-/// their own; the probe is parsed and matched now. The match and each pull of a chunk race the token
-/// ([`token_of`]). Returns the stream's handle.
+/// their own; the probe is parsed and matched now. Returns the stream's handle.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_termStreamOpen<'local>(
     mut env: EnvUnowned<'local>,
@@ -347,14 +325,12 @@ pub extern "system" fn Java_org_vortexrdf_Native_termStreamOpen<'local>(
     chunk_rows: jint,
     chunk_bytes: jint,
     large_term: jint,
-    token: jlong,
 ) -> jlong {
     call(&mut env, |env| {
         let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
         let limits = limits(chunk_rows, chunk_bytes, large_term)?;
-        let token = token_of(token)?;
-        let opened = store(h).term_stream(probe, size(batch_rows), limits, token.as_ref());
-        Ok(Stream::Terms(opened?).open())
+        let opened = store(h).term_stream(&probe, size(batch_rows), limits)?;
+        Ok(Stream::Terms(opened).open())
     })
 }
 
@@ -417,8 +393,8 @@ pub extern "system" fn Java_org_vortexrdf_Native_termStreamNext<'local>(
 }
 
 /// A read of the rows one probe keeps ([`java_probe`]) as a stream of their codes, in chunks of at most `batchRows`
-/// rows, in the match's order (a `secondary-by-copy` index's for a pattern it serves, else base row order). The match
-/// and each pull of a chunk race the token ([`token_of`]). Returns the stream's handle.
+/// rows, in the match's order (a `secondary-by-copy` index's for a pattern it serves, else base row order); the probe is
+/// matched now. Returns the stream's handle.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_codeStreamOpen<'local>(
     mut env: EnvUnowned<'local>,
@@ -431,13 +407,11 @@ pub extern "system" fn Java_org_vortexrdf_Native_codeStreamOpen<'local>(
     g: jlong,
     narrowing: JLongArray<'local>,
     batch_rows: jint,
-    token: jlong,
 ) -> jlong {
     call(&mut env, |env| {
         let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
-        let token = token_of(token)?;
-        let opened = store(h).code_stream(probe, size(batch_rows), token.as_ref());
-        Ok(Stream::Codes(opened?).open())
+        let opened = store(h).code_stream(&probe, size(batch_rows))?;
+        Ok(Stream::Codes(opened).open())
     })
 }
 
@@ -831,8 +805,8 @@ pub extern "system" fn Java_org_vortexrdf_Native_sumSelections<'local>(
 }
 
 /// Writes the rows one probe keeps ([`java_probe`]), at most `maxRows` of them, as `(s, p, o, g)` codes straight
-/// into the direct buffer `buf` from its start (native byte order, `32 * maxRows` bytes at least), read racing the
-/// token ([`token_of`]). Returns the rows written.
+/// into the direct buffer `buf` from its start (native byte order, `32 * maxRows` bytes at least). Returns the rows
+/// written.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_matchCodes<'local>(
     mut env: EnvUnowned<'local>,
@@ -846,64 +820,10 @@ pub extern "system" fn Java_org_vortexrdf_Native_matchCodes<'local>(
     narrowing: JLongArray<'local>,
     buf: JByteBuffer<'local>,
     max_rows: jint,
-    token: jlong,
 ) -> jint {
     // SAFETY: `VortexRdfStore.matchCodes` has checked that the buffer holds the rows.
     let out = unsafe { direct_rows(&env, &buf, max_rows, "matchCodes") };
     call_with_probe(&mut env, &terms, [s, p, o, g], &narrowing, |probe| {
-        let token = token_of(token)?;
-        Ok(store(h).match_codes(probe, out?, token.as_ref())? as jint)
-    })
-}
-
-/// A new cancel token, for a `CancelToken`: its handle ([`token_of`]).
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_vortexrdf_Native_tokenOpen<'local>(
-    mut env: EnvUnowned<'local>,
-    _: JClass<'local>,
-) -> jlong {
-    call(&mut env, |_| {
-        Ok(Box::into_raw(Box::new(Token::new())) as jlong)
-    })
-}
-
-/// Cancels a token: every call racing it stops at its next await, and a call given it later refuses to start.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_vortexrdf_Native_tokenCancel<'local>(
-    mut env: EnvUnowned<'local>,
-    _: JClass<'local>,
-    h: jlong,
-) {
-    call(&mut env, |_| {
-        // SAFETY: the Java side passes its `CancelToken`'s handle, which it frees only once that is unreachable.
-        unsafe { cancel_token(h) }.cancel();
-        Ok(())
-    })
-}
-
-/// Whether a token was cancelled.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_vortexrdf_Native_tokenCancelled<'local>(
-    mut env: EnvUnowned<'local>,
-    _: JClass<'local>,
-    h: jlong,
-) -> jboolean {
-    // SAFETY: as for `tokenCancel`.
-    call(&mut env, |_| Ok(unsafe { cancel_token(h) }.is_cancelled()))
-}
-
-/// Frees a token's handle; the calls and streams that took the token keep their own clone of it.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_vortexrdf_Native_tokenClose<'local>(
-    mut env: EnvUnowned<'local>,
-    _: JClass<'local>,
-    h: jlong,
-) {
-    call(&mut env, |_| {
-        if h != 0 {
-            // SAFETY: the Java side frees a handle once, through its `CancelToken`'s cleaner, after its last use.
-            drop(unsafe { Box::from_raw(h as *mut Token) });
-        }
-        Ok(())
+        Ok(store(h).match_codes(probe, out?)? as jint)
     })
 }

@@ -47,13 +47,13 @@ fn term_patterns_match_a_scan_on_every_layout() {
             // reference's, row for row (below), which are the scan's.
             let patterns = patterns(&quads);
             let probes: Vec<Probe> = patterns.iter().map(|p| probe(as_refs(p))).collect();
-            let counts = store.count_many(probes.clone(), 8, None).unwrap();
+            let counts = store.count_many(probes.clone(), 8).unwrap();
             assert_eq!(counts.len(), patterns.len(), "{tag}: a count apiece");
             for ((pattern, probe), count) in patterns.iter().zip(&probes).zip(counts) {
                 let want = scan(&quads, &as_refs(pattern));
                 assert_eq!(count, want.len() as u64, "{tag} {pattern:?}: count");
                 assert_eq!(
-                    store.count(probe.clone(), None).unwrap(),
+                    store.count(probe).unwrap(),
                     count,
                     "{tag} {pattern:?}: alone"
                 );
@@ -131,7 +131,7 @@ fn quads_reads_pace_chunks_by_the_last_fit() {
         };
         let store = Store::open(&write(dir.path(), &built, &quads), false).unwrap();
         let mut stream = store
-            .term_stream(Probe::default(), 65_536, limits, None)
+            .term_stream(&Probe::default(), 65_536, limits)
             .unwrap();
         let mut held = Vec::new();
         while let Some(payload) = stream.next_payload().unwrap() {
@@ -439,7 +439,7 @@ fn a_missing_file_is_io_and_the_default_graph_is_spelled_empty() {
     let default_graph = quads.iter().filter(|q| q[3].is_empty()).count() as u64;
     assert!(default_graph > 0 && default_graph < quads.len() as u64);
     let probes = vec![probe([None, None, None, Some("")]), Probe::default()];
-    let counts = store.count_many(probes, 1, None).unwrap();
+    let counts = store.count_many(probes, 1).unwrap();
     assert_eq!(counts, [default_graph, quads.len() as u64]);
 }
 
@@ -517,7 +517,7 @@ fn code_patterns_match_a_scan_on_dictionary_stores() {
                 let codes = Probe::from(CodePattern::new(code(0), code(1), code(2), code(3)));
                 let tag = format!("{tag} {pattern:?}");
                 assert_eq!(
-                    store.count_many(vec![codes.clone()], 1, None).unwrap(),
+                    store.count_many(vec![codes.clone()], 1).unwrap(),
                     [want.len() as u64],
                     "{tag}: count"
                 );
@@ -536,7 +536,7 @@ fn code_patterns_match_a_scan_on_dictionary_stores() {
                 let mut out = vec![[0u8; ROW_BYTES]; page];
                 loop {
                     let window = codes.clone().window(all.len(), None);
-                    let n = store.match_codes(window, &mut out, None).unwrap();
+                    let n = store.match_codes(window, &mut out).unwrap();
                     for row in &out[..n] {
                         let spelled = spell(row);
                         assert!(seen.insert(spelled.clone()), "{tag}: repeated row");
@@ -550,7 +550,7 @@ fn code_patterns_match_a_scan_on_dictionary_stores() {
                 // A probe's own limit under the rows `out` holds takes the fewer.
                 let mut out = vec![[0u8; ROW_BYTES]; 8];
                 let window = codes.clone().window(1, Some(2));
-                let n = store.match_codes(window, &mut out, None).unwrap();
+                let n = store.match_codes(window, &mut out).unwrap();
                 let taken: Vec<Quad> = out[..n].iter().map(spell).collect();
                 assert_eq!(
                     taken,
@@ -579,9 +579,9 @@ fn code_patterns_that_cannot_match_are_empty_not_errors() {
         CodePattern::new(None, Some(blank), None, None),
     ] {
         let probe = Probe::from(pattern);
-        let count = store.count_many(vec![probe.clone()], 1, None).unwrap();
+        let count = store.count_many(vec![probe.clone()], 1).unwrap();
         assert_eq!(count, [0]);
-        assert_eq!(store.match_codes(probe, &mut out, None).unwrap(), 0);
+        assert_eq!(store.match_codes(probe, &mut out).unwrap(), 0);
     }
 }
 
@@ -599,10 +599,8 @@ fn a_store_without_a_dictionary_refuses_code_calls_only() {
     for result in [
         store.term_count().map(|_| ()),
         store.encode("<http://example.org/s1>").map(|_| ()),
-        store.count_many(vec![bound], 1, None).map(|_| ()),
-        store
-            .match_codes(Probe::default(), &mut out, None)
-            .map(|_| ()),
+        store.count_many(vec![bound], 1).map(|_| ()),
+        store.match_codes(Probe::default(), &mut out).map(|_| ()),
         store.decode_payload(&[0], JAVA_LIMITS).map(|_| ()),
         store.filter_codes(&TermPredicate::IsIri, &[0]).map(|_| ()),
         store.sections().map(|_| ()),
@@ -614,7 +612,7 @@ fn a_store_without_a_dictionary_refuses_code_calls_only() {
         assert!(error.contains("no term dictionary"), "{error}");
     }
     assert_eq!(
-        store.count_many(vec![Probe::default()], 1, None).unwrap(),
+        store.count_many(vec![Probe::default()], 1).unwrap(),
         [quads.len() as u64]
     );
 }
@@ -670,7 +668,7 @@ fn view_statistics_are_cores_for_every_probe() {
                 }
             }
             for probe in probes {
-                let stats = store.view_statistics(probe.clone(), None).unwrap();
+                let stats = store.view_statistics(&probe).unwrap();
                 assert_eq!(
                     (stats.rows, stats.distinct_counts),
                     common::reference_statistics(&path, in_memory, &probe),
@@ -680,7 +678,7 @@ fn view_statistics_are_cores_for_every_probe() {
             // The predicate alone: hints that bound the true counts, a distinct count for the subjects and objects
             // of a Dictionary build only, and exact ones where the copy index serves the predicate as a run.
             let stats = store
-                .view_statistics(probe([None, Some(p.as_str()), None, None]), None)
+                .view_statistics(&probe([None, Some(p.as_str()), None, None]))
                 .unwrap();
             let rows = stats.rows;
             assert!(
@@ -748,13 +746,13 @@ fn a_keep_only_a_pass_answers_waits_and_bounds_the_rows() {
         let store = Store::open(&path, in_memory).unwrap();
         let o = store.encode(&o).unwrap().expect("a stored object");
         let kept = probe([None, Some(p.as_str()), None, None]).keep(QuadColumn::O, Keep::set([o]));
-        let count = store.count(kept.clone(), None).unwrap() as usize;
+        let count = store.count(&kept).unwrap() as usize;
         assert!(
             (1..with_p.len()).contains(&count),
             "in_memory={in_memory}: {count} of {} quads",
             with_p.len()
         );
-        let stats = store.view_statistics(kept.clone(), None).unwrap();
+        let stats = store.view_statistics(&kept).unwrap();
         assert_eq!(
             (stats.rows, stats.distinct_counts),
             (
@@ -768,9 +766,7 @@ fn a_keep_only_a_pass_answers_waits_and_bounds_the_rows() {
             ),
             "in_memory={in_memory}"
         );
-        let windowed = store
-            .view_statistics(kept.window(0, Some(1)), None)
-            .unwrap();
+        let windowed = store.view_statistics(&kept.window(0, Some(1))).unwrap();
         assert_eq!(
             windowed.rows,
             RowCountHint::exact(1),
@@ -795,7 +791,7 @@ fn a_file_without_predicate_counts_has_no_distinct_counts() {
             Probe::default(),
             probe([None, Some(p.as_str()), None, None]),
         ] {
-            let stats = store.view_statistics(probe.clone(), None).unwrap();
+            let stats = store.view_statistics(&probe).unwrap();
             assert_eq!(
                 stats.distinct_counts, [None; 4],
                 "in_memory={in_memory} {probe:?}"
@@ -854,7 +850,7 @@ fn code_bounds_and_value_counts_are_the_rows() {
             let mut rows = vec![[0u8; ROW_BYTES]; quads.len()];
             for pattern in patterns(&quads) {
                 let probe = probe(as_refs(&pattern));
-                let len = store.match_codes(probe.clone(), &mut rows, None).unwrap();
+                let len = store.match_codes(probe.clone(), &mut rows).unwrap();
                 for (position, column) in QuadColumn::ALL.into_iter().enumerate() {
                     let tag = format!(
                         "{} in_memory={in_memory} {pattern:?} {column:?}",
@@ -866,11 +862,11 @@ fn code_bounds_and_value_counts_are_the_rows() {
                     }
                     let bounds = want.keys().next().copied().zip(want.keys().last().copied());
                     assert_eq!(
-                        store.code_bounds(probe.clone(), column, None).unwrap(),
+                        store.code_bounds(&probe, column).unwrap(),
                         bounds,
                         "{tag}: bounds"
                     );
-                    let (codes, counts) = store.value_counts(probe.clone(), column, None).unwrap();
+                    let (codes, counts) = store.value_counts(&probe, column).unwrap();
                     let got: Vec<(u64, u64)> =
                         codes.iter().copied().zip(counts.iter().copied()).collect();
                     assert_eq!(codes.len(), counts.len(), "{tag}: a count a code");

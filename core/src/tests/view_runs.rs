@@ -407,8 +407,8 @@ async fn a_leaf_that_fails_to_decode_ends_a_views_run_with_its_error() {
 }
 
 /// A located read of a long run on file yields to the runtime between the
-/// blocks of rows it decodes (forced here to 100 rows), so a cancel raced
-/// with it lands mid-read and its worker is not held throughout: the
+/// blocks of rows it decodes (forced here to 100 rows), so one that is
+/// dropped stops mid-read and its worker is not held throughout: the
 /// one-shot read of a view of one run, and the probe of the same rows, each
 /// yield at least once a block past a column's first. A run within one
 /// block reads on its first poll. The rows are those read without yields.

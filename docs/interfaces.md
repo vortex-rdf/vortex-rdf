@@ -110,21 +110,13 @@ distinct term once per chunk.
 | Term chunks | `iter_quads`, `match_column_chunks` | `iterateQuads` | `match` |
 | All terms (`probe_rows`) | `get_quads`, `match_columns` | `quads` | `getQuads` |
 
-Python's `match_codes` and Java's `matchCodes` accept cancellation tokens.
-If the read finishes before it observes cancellation, it returns its result.
-Otherwise it raises `Cancelled` in Python or `CancellationException` in
-Java. Core's `blocking` module checks for cancellation before the read,
-while waiting for data and between blocks of 65,536 rows for file probes.
-
-Python's `match_code_bounds` and `match_value_counts`, and Java's
-`matchCodeBounds` and `matchValueCounts`, given a token raise `Cancelled`
-(Java: `CancellationException`) when it is cancelled before the call, while
-the call waits for data, or, on file, between blocks of 65,536 matching rows
-of a pass, or of the codes whose searches cost as much (the value counts
-alone search)
+A Python or Java call waits until its read is done, and nothing stops it from
+another thread. An engine that cancels a query checks between calls. It stops
+a long read by taking it in chunks and letting go of the stream: a dropped
+Python iterator or a closed Java one ends its read. In Rust, dropping a read's
+future ends it where it waits. A long read on file yields to the runtime about
+every 65,536 matching rows, so that it can be dropped in between
 ([matching.md §15.6](./matching.md#156-a-columns-bounds-and-value-counts)).
-On a store in memory the read runs in one step, so a cancel stops it only
-before it starts.
 
 ### Converting to Arrow
 

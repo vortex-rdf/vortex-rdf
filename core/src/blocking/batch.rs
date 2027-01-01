@@ -1,9 +1,8 @@
 //! A batch of probes run on the bindings' runtime, each probe a task of its
 //! own, through an ordered window of at most `lookahead` of them: answered
-//! whole in one pull ([`Batch::collect`]), or one answer per pull
-//! ([`Batch::spawn`]), a driver task keeping the window full between pulls.
-//! Either way the answers come back in input order, with or without a
-//! cancel token. A binding's batch calls default `lookahead` to
+//! whole ([`Batch::collect`]), or one answer per pull ([`Batch::spawn`]), a
+//! driver task keeping the window full between pulls. Either way the answers
+//! come back in input order. A binding's batch calls default `lookahead` to
 //! [`default_lookahead`](crate::default_lookahead).
 
 use std::future::Future;
@@ -11,15 +10,15 @@ use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 
 use crate::Result;
-use futures::stream::{self, BoxStream, Stream, StreamExt, TryStreamExt};
-use tokio::runtime::{Handle, Runtime};
+use futures::stream::{self, Stream, StreamExt, TryStreamExt};
 use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinHandle};
 
-use super::cancel::{Token, joined, pull, pull_next};
+use super::{block_on, runtime};
 
 /// A spawned task's handle, which aborts the task when dropped before the
-/// task has finished.
+/// task has finished. An abort only asks: a task that is running stops at its
+/// next await, which can be after the drop has returned.
 struct AbortOnDrop<T>(JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
@@ -40,15 +39,21 @@ impl<T> Future for AbortOnDrop<T> {
 /// failed.
 type Joined<T> = std::result::Result<Result<T>, JoinError>;
 
+/// A joined task's output: its own, or its panic, re-raised here. A task
+/// fails to join for no other reason, since only what would have joined it
+/// aborts it.
+fn joined<T>(joined: Joined<T>) -> Result<T> {
+    joined.unwrap_or_else(|failed| std::panic::resume_unwind(failed.into_panic()))
+}
+
 /// The window a batch reads: `task` of each probe, with `shared` cloned into
-/// it, spawned on `handle` as a task of its own once the window reaches it,
-/// at most `lookahead` (at least one) of them spawned and not yet taken, and
-/// their outcomes taken in input order. So the probes spread over the
-/// runtime's workers (an in-memory match is CPU work; a file-backed one
-/// overlaps its reads). Dropping the window aborts the probes in it and
+/// it, spawned on the bindings' runtime as a task of its own once the window
+/// reaches it, at most `lookahead` (at least one) of them spawned and not
+/// yet taken, and their outcomes taken in input order. So the probes spread
+/// over the runtime's workers (an in-memory match is CPU work; a file-backed
+/// one overlaps its reads). Dropping the window aborts the probes in it and
 /// spawns none of the rest.
 fn window<S, P, F, Fut, T>(
-    handle: Handle,
     shared: &S,
     probes: Vec<P>,
     lookahead: usize,
@@ -63,7 +68,7 @@ where
 {
     let shared = shared.clone();
     stream::iter(probes)
-        .map(move |probe| AbortOnDrop(handle.spawn(task(shared.clone(), probe))))
+        .map(move |probe| AbortOnDrop(runtime().spawn(task(shared.clone(), probe))))
         .buffered(lookahead.max(1))
 }
 
@@ -75,28 +80,20 @@ where
 /// running or answered but not yet pulled: the channel's, the one in the
 /// driver's hand, and the window's, which lacks that one while the driver
 /// waits to hand it over. The driver forwards a failure and stops,
-/// dropping the window. Dropping the batch, or cancelling a pull's token,
-/// closes the channel and aborts the driver, which drops the window and
-/// aborts the probes in it at once.
+/// dropping the window. Dropping the batch aborts the driver, which drops
+/// the window and so aborts the probes in it.
 pub struct Batch<T> {
-    /// The answers the driver forwards, in input order; `None` once the
-    /// batch is over.
-    answers: Option<BoxStream<'static, Joined<T>>>,
-    /// The driver; dropping it aborts the driver, dropping its window.
-    driver: Option<AbortOnDrop<()>>,
+    /// The outcomes the driver forwards, in input order.
+    outcomes: mpsc::Receiver<Joined<T>>,
+    /// Aborts the driver when the batch is dropped.
+    _driver: AbortOnDrop<()>,
 }
 
 impl<T: Send + 'static> Batch<T> {
-    /// A batch running `task` on `runtime` for each probe, with `shared`
-    /// cloned into every task and at most `lookahead` probes (at least one)
-    /// in flight. The driver starts at once, spawning the first window.
-    pub fn spawn<S, P, F, Fut>(
-        runtime: &Runtime,
-        shared: &S,
-        probes: Vec<P>,
-        lookahead: usize,
-        task: F,
-    ) -> Self
+    /// A batch running `task` for each probe, with `shared` cloned into every
+    /// task and at most `lookahead` probes (at least one) in flight. The
+    /// driver starts at once, spawning the first window.
+    pub fn spawn<S, P, F, Fut>(shared: &S, probes: Vec<P>, lookahead: usize, task: F) -> Self
     where
         S: Clone + Send + 'static,
         P: Send + 'static,
@@ -105,19 +102,11 @@ impl<T: Send + 'static> Batch<T> {
     {
         // A batch never holds more answers than probes, and an empty one
         // still needs a channel.
-        let (sender, mut receiver) = mpsc::channel(lookahead.min(probes.len()).max(1));
-        let window = window(runtime.handle().clone(), shared, probes, lookahead, task);
-        let driver = runtime.spawn(async move {
+        let (sender, outcomes) = mpsc::channel(lookahead.min(probes.len()).max(1));
+        let window = window(shared, probes, lookahead, task);
+        let driver = runtime().spawn(async move {
             let mut window = pin!(window);
-            loop {
-                let joined = tokio::select! {
-                    biased;
-                    () = sender.closed() => break,
-                    joined = window.next() => match joined {
-                        Some(joined) => joined,
-                        None => break,
-                    },
-                };
+            while let Some(joined) = window.next().await {
                 let failed = !matches!(joined, Ok(Ok(_)));
                 if sender.send(joined).await.is_err() || failed {
                     break;
@@ -125,23 +114,20 @@ impl<T: Send + 'static> Batch<T> {
             }
         });
         Batch {
-            answers: Some(stream::poll_fn(move |cx| receiver.poll_recv(cx)).boxed()),
-            driver: Some(AbortOnDrop(driver)),
+            outcomes,
+            _driver: AbortOnDrop(driver),
         }
     }
 
     /// Every answer of `task` over `probes`, in input order, or the error of
     /// the first probe in input order that fails: the probes run as
     /// [`spawn`](Self::spawn) runs them, at most `lookahead` (at least one)
-    /// at a time, while the calling thread waits for the whole batch on
-    /// `runtime` in one pull with `token`, with no driver: the window refills
-    /// as the pull takes each answer. A failure or a cancel drops the window,
-    /// aborting the probes in it, and spawns none of the rest; a probe that
-    /// panics re-raises its panic on the calling thread, as it would from a
-    /// single call.
+    /// at a time, while the calling thread waits for the whole batch, with no
+    /// driver: the window refills as the calling thread takes each answer. A
+    /// failure drops the window, aborting the probes in it, and spawns none
+    /// of the rest; a probe that panics re-raises its panic on the calling
+    /// thread, as it would from a single call.
     pub fn collect<S, P, F, Fut>(
-        runtime: &Runtime,
-        token: Option<&Token>,
         shared: &S,
         probes: Vec<P>,
         lookahead: usize,
@@ -153,28 +139,18 @@ impl<T: Send + 'static> Batch<T> {
         F: Fn(S, P) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
-        let window = window(runtime.handle().clone(), shared, probes, lookahead, task);
-        pull(runtime, token, window.map(joined).try_collect())
+        let window = window(shared, probes, lookahead, task);
+        block_on(pin!(window.map(joined).try_collect()))
     }
+}
 
-    /// The next answer in input order, blocking the calling thread on
-    /// `runtime` until it is in, pulled as [`pull_next`] pulls with `token`;
-    /// `None` after the last. An error ends the batch: the driver has
-    /// stopped at it, the channel is dropped, and every later call answers
-    /// `None`. A cancelled pull
-    /// ([`VortexRdfError::Cancelled`](crate::VortexRdfError::Cancelled)) ends
-    /// it the same way, the channel dropped with the pull. A probe that
-    /// panics ends the batch, then re-raises its panic, as it would from a
-    /// single call.
-    pub fn next(&mut self, runtime: &Runtime, token: Option<&Token>) -> Result<Option<T>> {
-        let next = pull_next(runtime, token, &mut self.answers);
-        if let Ok(Some(Ok(Ok(value)))) = next {
-            return Ok(Some(value));
-        }
-        // The batch is over: dropping the channel and the driver aborts the
-        // probes still in flight.
-        self.answers = None;
-        self.driver = None;
-        next?.map(joined).transpose()
+/// The answers in input order, each waited for on the calling thread. An
+/// error is the last, since the driver stops at it, and so is a probe's
+/// panic, re-raised there.
+impl<T> Iterator for Batch<T> {
+    type Item = Result<T>;
+
+    fn next(&mut self) -> Option<Result<T>> {
+        block_on(pin!(self.outcomes.recv())).map(joined)
     }
 }

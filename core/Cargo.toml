@@ -85,8 +85,8 @@ file-io = [
 # the process's global allocator, instead of picking one itself.
 mimalloc = ["dep:mimalloc"]
 # Opt-in: the `blocking` module, how a binding that calls from its own threads
-# (Python's, Java's) waits for the async reads: the shared multi-threaded tokio
-# runtime, cancel tokens, cancellable pulls and bounded probe batches. Needs no
+# (Python's, Java's) waits for the async reads: on one shared multi-threaded
+# tokio runtime, for a read or for a bounded batch of probes. Needs no
 # dependency core lacks, only tokio's multi-threaded scheduler; off by default,
 # so the wasm build and the CLI never compile it.
 blocking = ["tokio/rt-multi-thread"]

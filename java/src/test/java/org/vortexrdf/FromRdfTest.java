@@ -11,8 +11,6 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -21,17 +19,14 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * {@link VortexRdfStore#fromRdf} through the native library: a document crosses whole, as bytes or as a string, the
- * store it gives answers as the one core wrote of the same quads, its failures arrive typed, and a cancel reaches a
- * build under way. The engine's own tests (tests/from_rdf.rs) cover every pattern shape, and where a cancel stops a
- * build.
+ * store it gives answers as the one core wrote of the same quads, and its failures arrive typed. The engine's own tests
+ * (tests/from_rdf.rs) cover every pattern shape.
  */
 class FromRdfTest {
 	private static final String BY_COPY = "secondary-by-copy";
 
 	/** Two quads, in a document only a Turtle parser reads. */
 	private static final String TURTLE = "@prefix ex: <http://example.org/> .\nex:s ex:p ex:o , \"v\" .\n";
-
-	private static final String LINE = "<http://example.org/s> <http://example.org/p> \"o\" .\n";
 
 	@BeforeAll
 	static void loadOracle() throws IOException {
@@ -79,8 +74,7 @@ class FromRdfTest {
 			"reference, dictionary, secondary-by-reference", "default, default,", "typed, typed-object," })
 	void everyLayoutAndIndexNamedIsBuilt(String name, String layout, String index) throws IOException {
 		List<String> indexes = index == null ? List.of() : List.of(index);
-		try (VortexRdfStore store = VortexRdfStore.fromRdf(fixture("quads.nq"), "nquads", layout, indexes,
-				new CancelToken())) {
+		try (VortexRdfStore store = VortexRdfStore.fromRdf(fixture("quads.nq"), "nquads", layout, indexes)) {
 			assertAnswersAs(name, store);
 		}
 	}
@@ -122,8 +116,7 @@ class FromRdfTest {
 		byte[] data = TURTLE.getBytes(StandardCharsets.UTF_8);
 		List<String> none = List.of();
 		assertThrows(IllegalArgumentException.class, () -> VortexRdfStore.fromRdf(data, "nope", none));
-		assertThrows(IllegalArgumentException.class,
-				() -> VortexRdfStore.fromRdf(data, "turtle", "nope", none, null));
+		assertThrows(IllegalArgumentException.class, () -> VortexRdfStore.fromRdf(data, "turtle", "nope", none));
 		assertThrows(IllegalArgumentException.class, () -> VortexRdfStore.fromRdf(data, "turtle", List.of("nope")));
 		VortexException malformed = assertThrows(VortexException.class,
 				() -> VortexRdfStore.fromRdf(TURTLE + "ex:s ex:p", "turtle", none));
@@ -147,36 +140,6 @@ class FromRdfTest {
 		assertThrows(NullPointerException.class, () -> VortexRdfStore.fromRdf(data, "turtle", null));
 		assertThrows(NullPointerException.class,
 				() -> VortexRdfStore.fromRdf(data, "turtle", Arrays.asList(BY_COPY, null)));
-		assertThrows(NullPointerException.class, () -> VortexRdfStore.fromRdf(data, "turtle", null, none, null));
-	}
-
-	@Test
-	void aCancelledTokenRefusesABuild() {
-		CancelToken token = new CancelToken();
-		token.cancel();
-		assertThrows(CancellationException.class,
-				() -> VortexRdfStore.fromRdf(new byte[0], "ntriples", "dictionary", List.of(), token));
-	}
-
-	/**
-	 * The document is one a build reads for half a second at the least, and the cancel comes a tenth of one after the
-	 * call. The document's end does not parse: a build that read on to it would say so.
-	 */
-	@Test
-	void aCancelStopsABuildUnderWay() throws InterruptedException {
-		byte[] data = (LINE.repeat(1_000_000) + "no RDF").getBytes(StandardCharsets.UTF_8);
-		CancelToken token = new CancelToken();
-		Thread canceller = new Thread(() -> {
-			try {
-				TimeUnit.MILLISECONDS.sleep(100);
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-			}
-			token.cancel();
-		});
-		canceller.start();
-		assertThrows(CancellationException.class,
-				() -> VortexRdfStore.fromRdf(data, "ntriples", "dictionary", List.of(), token));
-		canceller.join();
+		assertThrows(NullPointerException.class, () -> VortexRdfStore.fromRdf(data, "turtle", null, none));
 	}
 }

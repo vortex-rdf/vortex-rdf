@@ -60,8 +60,8 @@ can sort using disk, but the resulting store must still fit in memory.
 
 | Start with | API | Result |
 |---|---|---|
-| RDF file | CLI [serialize command](../cli/src/main.rs#L33 "SerializeArgs"), Python [`serialize_rdf`](../python/src/serialize.rs#L41) or Java `serializeRdf` ([`serialize_rdf`](../java/src/serialize.rs#L32)) | `.vortex` file |
-| RDF text in memory | Python [`from_rdf`](../python/src/serialize.rs#L105) or Java `fromRdf` ([`from_rdf`](../java/src/serialize.rs#L72)) | Resident store |
+| RDF file | CLI [serialize command](../cli/src/main.rs#L33 "SerializeArgs"), Python [`serialize_rdf`](../python/src/serialize.rs#L41) or Java `serializeRdf` ([`serialize_rdf`](../java/src/serialize.rs#L26)) | `.vortex` file |
+| RDF text in memory | Python [`from_rdf`](../python/src/serialize.rs#L105) or Java `fromRdf` ([`from_rdf`](../java/src/serialize.rs#L60)) | Resident store |
 | Rust quad stream | [`quads_stream_to_vortex_file`](../core/src/io/write/file.rs#L70) or [`quads_stream_to_vortex_writer`](../core/src/io/write/file.rs#L34) | File or bytes sent to a `VortexWrite` sink |
 | Rust quads | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L64) | Resident store |
 | JavaScript quads or text | `VortexRdfStore.fromQuads` or [`fromString`](../js/src/store.rs#L259-L260) | Resident store |
@@ -748,9 +748,8 @@ flowchart TD
 - **Open readers:** Unix readers keep their original mapping. On Windows,
   close all mappings before replacing the file.
 - **Failed and dropped writes:** the rename happens in the poll that
-  completes the write, so a write dropped before that, a cancelled build's
-  say, leaves the old file as it was. An I/O error on the way, a full
-  volume's say, names the path.
+  completes the write, so a write dropped before that leaves the old file as
+  it was. An I/O error on the way, a full volume's say, names the path.
 - **Failure limits:** rename is atomic, but the writer does not call
   `fsync`. A power loss can leave an incomplete file. A killed process
   can leave `<store>.write-<uuid>.tmp` behind, and its

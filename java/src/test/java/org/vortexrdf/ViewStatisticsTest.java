@@ -9,7 +9,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.util.List;
-import java.util.concurrent.CancellationException;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.BeforeAll;
@@ -155,15 +154,5 @@ class ViewStatisticsTest {
 				() -> new CountHint(null, -1));
 		assertEquals("a count is never negative: exact null, upper bound -1", negative.getMessage());
 		assertThrows(IllegalArgumentException.class, () -> new CountHint(-1L, 3));
-	}
-
-	@Test
-	void aCancelledTokenStopsTheCall() {
-		CancelToken token = new CancelToken();
-		token.cancel();
-		try (VortexRdfStore store = VortexRdfStoreTest.open("copy", false)) {
-			assertThrows(CancellationException.class,
-					() -> store.viewStatistics(Probe.of(null, null, null, null), token));
-		}
 	}
 }

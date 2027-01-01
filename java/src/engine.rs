@@ -1,17 +1,17 @@
 //! The binding's logic without JNI: a read-only Vortex-RDF store, read by core's [`Probe`]s (patterns whose
 //! positions are free, terms or term codes, with keeps and a window), and its term dictionary.
 //!
-//! A probe read races a cancel token, or none ([`pull`]): it fails with [`VortexRdfError::Cancelled`] once the
-//! token is cancelled at one of its awaits, and a stream it opens races the token at each pull of a chunk.
+//! A call waits on the calling thread until what it reads is done ([`block_on`]).
 //!
 //! As in the Python bindings the default graph is spelled `""`, which is also how a pattern selects it. A term
 //! code is the store's own, starting at 0.
 
 use std::ops::Range;
+use std::pin::pin;
 use std::sync::Arc;
 
 use vortex_buffer::Buffer;
-use vortex_rdf_core::blocking::{Batch, Token, pull, runtime};
+use vortex_rdf_core::blocking::{Batch, block_on};
 use vortex_rdf_core::{
     CodeValues, DictReader, DictSnapshot, FilterRanges, KindRanges, Probe, QuadColumn, Result,
     TermCode, TermPredicate, TypeSectionMap, ValueColumn, VortexRdfError, VortexRdfStore,
@@ -21,8 +21,7 @@ use crate::payload::{Limits, Payload, ROW_BYTES, encode_lookup, write_rows};
 use crate::streams::{CodeStream, TermStream};
 
 pub struct Store {
-    /// Handed to each read by pointer: a read's future owns what it reads ([`pull`] runs it as a task of its own
-    /// when it races a token), and the store's own clone copies its view, a cost every call would pay.
+    /// Shared with the tasks a batch spawns ([`Batch`]), each of which owns what it reads.
     store: Arc<VortexRdfStore>,
     dict: Option<DictReader>,
     /// The dictionary of a store loaded into memory, taken at open. A lookup in it waits on nothing, so it answers on
@@ -36,19 +35,19 @@ pub struct Store {
 impl Store {
     /// Opens a `.vortex` file: memory-mapped and read in place, or with `in_memory` loaded whole.
     pub fn open(path: &str, in_memory: bool) -> Result<Store> {
-        let store = runtime().block_on(async {
+        let store = block_on(pin!(async {
             if in_memory {
                 VortexRdfStore::from_file_in_memory(path).await
             } else {
                 VortexRdfStore::from_file(path).await
             }
-        })?;
+        }))?;
         Store::new(store)
     }
 
     /// `store` as the bindings read it, what they ask of it once taken now.
     pub(crate) fn new(store: VortexRdfStore) -> Result<Store> {
-        let size = runtime().block_on(store.size())? as u64;
+        let size = block_on(pin!(store.size()))? as u64;
         let dict = store.dict_reader();
         let resident = dict.as_ref().and_then(DictReader::snapshot);
         Ok(Store {
@@ -81,101 +80,69 @@ impl Store {
     // ---- probes ----
 
     /// A probe's count: the rows it keeps of its match, within its window, counted without reading terms.
-    pub fn count(&self, probe: Probe, token: Option<&Token>) -> Result<u64> {
-        let store = Arc::clone(&self.store);
-        pull(runtime(), token, async move {
-            Ok(store.count_probe(&probe).await? as u64)
-        })
+    pub fn count(&self, probe: &Probe) -> Result<u64> {
+        Ok(block_on(pin!(self.store.count_probe(probe)))? as u64)
     }
 
     /// Each probe's [`count`](Self::count), in their order: each probe counted as a task of its own, so the probes
     /// spread over the runtime's workers and a file-backed store overlaps their reads, at most `lookahead` (at least
-    /// one) of them running at a time ([`Batch::collect`]). The first probe in their order that fails answers its error, and the
-    /// probes after it are dropped; a cancel drops every probe in flight.
-    pub fn count_many(
-        &self,
-        probes: Vec<Probe>,
-        lookahead: usize,
-        token: Option<&Token>,
-    ) -> Result<Vec<u64>> {
-        Batch::collect(
-            runtime(),
-            token,
-            &self.store,
-            probes,
-            lookahead,
-            |store, probe| async move { Ok(store.count_probe(&probe).await? as u64) },
-        )
-    }
-
-    /// A probe's view statistics, racing `token`: core's [`VortexRdfStore::probe_statistics`], those of the view
-    /// Rust's `match_pattern`, `keep_many` and `window` chain for the probe, so a keep only a pass over the rows
-    /// answers waits and the rows before it bound the count. A view binding a predicate of a Dictionary store written
-    /// since its file counts each predicate holds the distinct-count hints of its subjects and objects.
-    pub fn view_statistics(
-        &self,
-        probe: Probe,
-        token: Option<&Token>,
-    ) -> Result<vortex_rdf_core::ViewStatistics> {
-        let store = Arc::clone(&self.store);
-        pull(runtime(), token, async move {
-            store.probe_statistics(&probe).await
+    /// one) of them running at a time ([`Batch::collect`]). The first probe in their order that fails answers its
+    /// error, and the probes after it are dropped.
+    pub fn count_many(&self, probes: Vec<Probe>, lookahead: usize) -> Result<Vec<u64>> {
+        Batch::collect(&self.store, probes, lookahead, |store, probe| async move {
+            Ok(store.count_probe(&probe).await? as u64)
         })
     }
 
-    /// The least and the greatest code of `column` over a probe's rows, `None` where it keeps none, racing `token`:
-    /// core's [`VortexRdfStore::probe_code_bounds`]. Needs a Dictionary store.
+    /// A probe's view statistics, core's [`VortexRdfStore::probe_statistics`]: those of the view Rust's
+    /// `match_pattern`, `keep_many` and `window` chain for the probe, so a keep only a pass over the rows answers waits
+    /// and the rows before it bound the count. A view binding a predicate of a Dictionary store written since its file
+    /// counts each predicate holds the distinct-count hints of its subjects and objects.
+    pub fn view_statistics(&self, probe: &Probe) -> Result<vortex_rdf_core::ViewStatistics> {
+        block_on(pin!(self.store.probe_statistics(probe)))
+    }
+
+    /// The least and the greatest code of `column` over a probe's rows, `None` where it keeps none: core's
+    /// [`VortexRdfStore::probe_code_bounds`]. Needs a Dictionary store.
     pub fn code_bounds(
         &self,
-        probe: Probe,
+        probe: &Probe,
         column: QuadColumn,
-        token: Option<&Token>,
     ) -> Result<Option<(TermCode, TermCode)>> {
-        let store = Arc::clone(&self.store);
-        pull(runtime(), token, async move {
-            store.probe_code_bounds(&probe, column).await
-        })
+        block_on(pin!(self.store.probe_code_bounds(probe, column)))
     }
 
-    /// The distinct codes of `column` over a probe's rows, ascending, beside the number of rows holding each, racing
-    /// `token`: core's [`VortexRdfStore::probe_value_counts`]. Needs a Dictionary store.
+    /// The distinct codes of `column` over a probe's rows, ascending, beside the number of rows holding each: core's
+    /// [`VortexRdfStore::probe_value_counts`]. Needs a Dictionary store.
     pub fn value_counts(
         &self,
-        probe: Probe,
+        probe: &Probe,
         column: QuadColumn,
-        token: Option<&Token>,
     ) -> Result<(Buffer<TermCode>, Buffer<u64>)> {
-        let store = Arc::clone(&self.store);
-        pull(runtime(), token, async move {
-            store.probe_value_counts(&probe, column).await
-        })
+        block_on(pin!(self.store.probe_value_counts(probe, column)))
     }
 
     /// The rows a probe keeps as a stream, in the match's order (a `secondary-by-copy` index's for a pattern it
     /// serves, else base row order), read in chunks of at most `batch_rows` rows and sent as packed payloads under
     /// `limits` ([`TermStream`]): a Dictionary store's codes spelled through its dictionary, any other store's
-    /// terms. The probe is matched now, racing `token`; the rows are read as the stream is pulled, each pull racing
-    /// it again.
+    /// terms. The probe is matched now; the rows are read as the stream is pulled.
     pub fn term_stream(
         &self,
-        probe: Probe,
+        probe: &Probe,
         batch_rows: usize,
         limits: Limits,
-        token: Option<&Token>,
     ) -> Result<TermStream> {
-        let store = Arc::clone(&self.store);
-        let chunks = pull(runtime(), token, async move {
-            store
-                .probe_row_chunks(&probe, &QuadColumn::ALL, batch_rows)
-                .await
-        })?;
-        Ok(TermStream::pulling(chunks, limits, token.cloned()))
+        let chunks = pin!(
+            self.store
+                .probe_row_chunks(probe, &QuadColumn::ALL, batch_rows)
+        );
+        Ok(TermStream::pulling(block_on(chunks)?, limits))
     }
 
     /// Read all rows in [`term_stream`](Self::term_stream) order. Return
     /// the packed payloads and the total row count.
     pub fn quads(&self, probe: &Probe, limits: Limits) -> Result<(TermStream, usize)> {
-        let rows = runtime().block_on(self.store.probe_rows(probe))?;
+        let rows = block_on(pin!(self.store.probe_rows(probe)))?;
         let len = rows.len();
         Ok((TermStream::whole(rows, limits), len))
     }
@@ -185,39 +152,22 @@ impl Store {
     /// located run's rows are read once, a block at a time, where each `match_codes` window checks a run with other
     /// bound slots again from its start. Empty for a pattern no quad holds (a code past the dictionary, or one in a
     /// position no quad holds it at). Needs a Dictionary store. The probe is matched now and the stream pulled as
-    /// [`term_stream`](Self::term_stream)'s, racing `token`.
-    pub fn code_stream(
-        &self,
-        probe: Probe,
-        batch_rows: usize,
-        token: Option<&Token>,
-    ) -> Result<CodeStream> {
-        let store = Arc::clone(&self.store);
-        let chunks = pull(runtime(), token, async move {
-            store
-                .probe_code_chunks(&probe, &QuadColumn::ALL, batch_rows)
-                .await
-        })?;
-        Ok(CodeStream::pulling(chunks, token.cloned()))
+    /// [`term_stream`](Self::term_stream)'s.
+    pub fn code_stream(&self, probe: &Probe, batch_rows: usize) -> Result<CodeStream> {
+        let chunks = pin!(
+            self.store
+                .probe_code_chunks(probe, &QuadColumn::ALL, batch_rows)
+        );
+        Ok(CodeStream::pulling(block_on(chunks)?))
     }
 
     /// The rows a probe keeps, at most `out.len()` of them, one row of `out` each: the `(s, p, o, g)` codes,
-    /// eight native-endian bytes apiece, read racing `token`. Returns the rows written. Needs a Dictionary store.
-    pub fn match_codes(
-        &self,
-        probe: Probe,
-        out: &mut [[u8; ROW_BYTES]],
-        token: Option<&Token>,
-    ) -> Result<usize> {
+    /// eight native-endian bytes apiece. Returns the rows written. Needs a Dictionary store.
+    pub fn match_codes(&self, probe: Probe, out: &mut [[u8; ROW_BYTES]]) -> Result<usize> {
         let limit = probe.limit.map_or(out.len(), |limit| limit.min(out.len()));
         let offset = probe.offset;
         let probe = probe.window(offset, Some(limit));
-        let store = Arc::clone(&self.store);
-        let columns = pull(
-            runtime(),
-            token,
-            async move { store.probe_codes(&probe).await },
-        )?;
+        let columns = block_on(pin!(self.store.probe_codes(&probe)))?;
         Ok(write_rows(&columns, 0, out))
     }
 
@@ -246,7 +196,7 @@ impl Store {
     pub fn ranges(&self) -> Result<KindRanges> {
         match &self.resident {
             Some(dict) => Ok(dict.kind_ranges()),
-            None => runtime().block_on(self.dict()?.kind_ranges()),
+            None => block_on(pin!(self.dict()?.kind_ranges())),
         }
     }
 
@@ -255,7 +205,7 @@ impl Store {
     pub fn encode(&self, term: &str) -> Result<Option<u64>> {
         match &self.resident {
             Some(dict) => dict.encode(term),
-            None => runtime().block_on(self.dict()?.encode(term)),
+            None => block_on(pin!(self.dict()?.encode(term))),
         }
     }
 
@@ -266,7 +216,7 @@ impl Store {
         let visit = |_, spelling: Option<&str>| term = spelling.map(&mut read);
         match &self.resident {
             Some(dict) => dict.decode_many_with(&[code], visit),
-            None => runtime().block_on(self.dict()?.decode_many_with(&[code], visit))?,
+            None => block_on(pin!(self.dict()?.decode_many_with(&[code], visit)))?,
         }
         Ok(term)
     }
@@ -276,7 +226,7 @@ impl Store {
     pub fn decode_many(&self, codes: &[u64]) -> Result<Vec<Option<String>>> {
         match &self.resident {
             Some(dict) => Ok(dict.decode_many(codes)),
-            None => runtime().block_on(self.dict()?.decode_many(codes)),
+            None => block_on(pin!(self.dict()?.decode_many(codes))),
         }
     }
 
@@ -290,7 +240,7 @@ impl Store {
     ) -> Result<(Buffer<u64>, Buffer<u64>)> {
         match &self.resident {
             Some(dict) => dict.filter_codes(predicate, codes),
-            None => runtime().block_on(self.dict()?.filter_codes(predicate, codes)),
+            None => block_on(pin!(self.dict()?.filter_codes(predicate, codes))),
         }
     }
 
@@ -305,7 +255,7 @@ impl Store {
     pub fn filter_ranges(&self, predicate: &TermPredicate) -> Result<FilterRanges> {
         match &self.resident {
             Some(dict) => dict.filter_ranges(predicate),
-            None => runtime().block_on(self.dict()?.filter_ranges(predicate)),
+            None => block_on(pin!(self.dict()?.filter_ranges(predicate))),
         }
     }
 
@@ -314,7 +264,7 @@ impl Store {
     pub fn values_of_codes(&self, column: ValueColumn, codes: &[u64]) -> Result<CodeValues> {
         match &self.resident {
             Some(dict) => dict.values_of_codes(column, codes),
-            None => runtime().block_on(self.dict()?.values_of_codes(column, codes)),
+            None => block_on(pin!(self.dict()?.values_of_codes(column, codes))),
         }
     }
 
@@ -322,14 +272,14 @@ impl Store {
     pub fn values_of_range(&self, column: ValueColumn, codes: Range<u64>) -> Result<CodeValues> {
         match &self.resident {
             Some(dict) => dict.values_of_range(column, codes),
-            None => runtime().block_on(self.dict()?.values_of_range(column, codes)),
+            None => block_on(pin!(self.dict()?.values_of_range(column, codes))),
         }
     }
 
     /// The terms of `codes` from the first, as one packed chunk under `limits`, and how many codes it holds
     /// (at least one, unless `codes` is empty). A code outside the dictionary holds no term.
     pub fn decode_payload(&self, codes: &[u64], limits: Limits) -> Result<(Payload, usize)> {
-        runtime().block_on(encode_lookup(self.dict()?, codes, limits))
+        block_on(pin!(encode_lookup(self.dict()?, codes, limits)))
     }
 }
 

@@ -142,6 +142,27 @@ class ProbeTest {
 		}
 	}
 
+	/** Probes of different counts, so an answer out of place shows. */
+	@ParameterizedTest
+	@ValueSource(strings = { "dictionary", "copy", "reference", "default", "typed" })
+	void countManyAnswersInOrderWhateverItsLookahead(String name) {
+		List<Probe> probes = new ArrayList<>();
+		for (String[] p : VortexRdfStoreTest.patterns()) {
+			probes.add(Probe.of(p[0], p[1], p[2], p[3]));
+		}
+		long[] counts = VortexRdfStoreTest.patterns().stream().mapToLong(p -> want(p, q -> true).size()).toArray();
+		assertTrue(Arrays.stream(counts).distinct().count() > 3, "counts too alike: " + Arrays.toString(counts));
+		for (boolean inMemory : new boolean[] { false, true }) {
+			try (VortexRdfStore store = VortexRdfStoreTest.open(name, inMemory)) {
+				assertArrayEquals(counts, store.countMany(probes), name + " inMemory=" + inMemory);
+				for (int lookahead : new int[] { 1, 3, 64 }) {
+					assertArrayEquals(counts, store.countMany(probes, lookahead),
+							name + " inMemory=" + inMemory + ", looking " + lookahead + " ahead");
+				}
+			}
+		}
+	}
+
 	@Test
 	void aTermTheStoreLacksIsAbsentNotFree() {
 		try (VortexRdfStore store = VortexRdfStoreTest.open("dictionary", false)) {
@@ -369,6 +390,9 @@ class ProbeTest {
 			assertThrows(NullPointerException.class, () -> store.count((Probe) null));
 			assertThrows(NullPointerException.class, () -> store.countMany(Arrays.asList(all, null)));
 			assertArrayEquals(new long[0], store.countMany(List.of()));
+			assertArrayEquals(new long[0], store.countMany(List.of(), 1));
+			assertThrows(IllegalArgumentException.class, () -> store.countMany(List.of(all), 0));
+			assertThrows(IllegalArgumentException.class, () -> store.countMany(List.of(all), -1));
 			IllegalArgumentException malformed = assertThrows(IllegalArgumentException.class,
 					() -> store.countMany(List.of(all, Probe.of(null, "not a term", null, null))));
 			assertTrue(malformed.getMessage().contains("pattern predicate"), malformed.getMessage());

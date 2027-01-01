@@ -14,7 +14,7 @@ Convert RDF files to [Vortex-RDF](../README.md) stores and query them from Java 
 - [Files, memory and threads](#files-memory-and-threads)
 - [Term codes](#term-codes-low-level)
 - [View statistics](#view-statistics)
-- [Cancelling](#cancelling-reads-and-builds)
+- [Stopping early](#stopping-early)
 - [Native library](#native-library)
 - [Development](#development)
 
@@ -87,11 +87,11 @@ This page covers the main features. The [Javadoc](https://javadoc.io/doc/io.gith
 ## Writing a store
 
 ```java
-VortexRdfStore.serializeRdf(input, output, indexes);                          // the extension's format, the dictionary layout
-VortexRdfStore.serializeRdf(input, output, format, layout, indexes, cancel);  // a null format is the extension's, a null cancel none
+VortexRdfStore.serializeRdf(input, output, indexes);                  // the extension's format, the dictionary layout
+VortexRdfStore.serializeRdf(input, output, format, layout, indexes);  // a null format is the extension's
 ```
 
-`serializeRdf` reads the RDF file `input` and writes it as the store file `output`: the file the CLI and Python's `serialize_rdf` write of the same input and options, byte for byte, unless the input leaves blank nodes unnamed (Turtle's `[]`), which every parse labels anew. The file is written beside `output` and renamed into place once it is whole, so a build that fails or is cancelled leaves no partial file and a store already there as it was. A store file the process cannot write (a read-only file) is never replaced: the call raises `UncheckedIOException`. On Linux and macOS rebuilding a path that an open store has mapped is safe: the open store keeps reading the file it mapped. On Windows the rename is refused while a store has the file mapped, so the rebuild raises `UncheckedIOException` until that store is closed.
+`serializeRdf` reads the RDF file `input` and writes it as the store file `output`: the file the CLI and Python's `serialize_rdf` write of the same input and options, byte for byte, unless the input leaves blank nodes unnamed (Turtle's `[]`), which every parse labels anew. The file is written beside `output` and renamed into place once it is whole, so a build that fails leaves no partial file and a store already there as it was. A store file the process cannot write (a read-only file) is never replaced: the call raises `UncheckedIOException`. On Linux and macOS rebuilding a path that an open store has mapped is safe: the open store keeps reading the file it mapped. On Windows the rename is refused while a store has the file mapped, so the rebuild raises `UncheckedIOException` until that store is closed.
 
 - **`format`**: `"ntriples"`, `"nquads"`, `"turtle"`, `"trig"`, `"n3"`, `"rdfxml"` or `"jsonld"`, or a short alias (`nt`, `nq`, `ttl`, `rdf`, `xml`); detected from the input's extension when `null`.
 - **`layout`**: `"dictionary"`, the default and the fastest to query, with the [term codes](#term-codes-low-level) and what builds on them; `"default"`, all four terms as N-Triples strings; or `"typed-object"`, the object split into kind, value, datatype and language columns.
@@ -102,9 +102,9 @@ A build holds its memory outside the Java heap (`-Xmx` does not bound it), withi
 ## Building a store in memory
 
 ```java
-VortexRdfStore.fromRdf(text, format, indexes);                   // a String, the dictionary layout
-VortexRdfStore.fromRdf(bytes, format, indexes);                  // a byte[] of UTF-8
-VortexRdfStore.fromRdf(bytes, format, layout, indexes, cancel);  // a null cancel is none
+VortexRdfStore.fromRdf(text, format, indexes);           // a String, the dictionary layout
+VortexRdfStore.fromRdf(bytes, format, indexes);          // a byte[] of UTF-8
+VortexRdfStore.fromRdf(bytes, format, layout, indexes);  // another layout
 ```
 
 `fromRdf` builds an open store from an RDF document already in memory, the answer to a `CONSTRUCT` query or a test's data say, with no file in between. Close it like any other store. It answers as the file `serializeRdf` writes of the same input does once `open(file, true)` has loaded it, but for the labels of blank nodes the input leaves unnamed, and takes the same names for its options; there is no extension to go by, so the format is always given.
@@ -117,7 +117,7 @@ try (VortexRdfStore store = VortexRdfStore.fromRdf(response.body(), "turtle", Li
 
 Build only from documents you trust, with either call: a few kilobytes of JSON-LD or RDF/XML made for it can end the JVM. A document's IRIs must be absolute, or relative to a base the document names itself; [docs/serialization.md §3.1](../docs/serialization.md#31-what-a-document-must-be) has what else it must be.
 
-The build reads a `byte[]` where it is, so do not change it before the call returns. A `String` is encoded into a `byte[]` first, a second copy of the document while the build runs: give the bytes where you have them, and for another layout or a token. An array ends at 2 GiB; a longer document has to come from a file.
+The build reads a `byte[]` where it is, so do not change it before the call returns. A `String` is encoded into a `byte[]` first, a second copy of the document while the build runs: give the bytes where you have them, and for another layout. An array ends at 2 GiB; a longer document has to come from a file.
 
 The memory budget is `serializeRdf`'s, with a JSON-LD document that is one object on top of it here too. A document of up to 1,048,576 quads leaves the disk alone, unless its terms outgrow the budget; a larger one is sorted on disk while it is built, inside the system's temporary directory (`TMPDIR`, not `java.io.tmpdir`) or the one `VORTEX_RDF_SPILL_DIR` names. The finished store is held outside the Java heap too, and the budget does not bound it: a `default` or `typed-object` store holds its terms uncompressed, which reads faster and takes many times the memory of the same store loaded from its file. Java has no call to save a built store: to keep one, write its file with `serializeRdf`.
 
@@ -506,31 +506,20 @@ stats.distinctCounts()[0].upperBound();    // 2: at most this many different sub
 
 `distinctCounts()` has one entry per position. An entry is `null` when the store knows nothing without reading. See [what a view promises](../docs/interfaces.md#3-what-a-view-promises-before-it-is-read) for the details.
 
-## Cancelling reads and builds
+## Stopping early
 
-A `CancelToken` stops a read from another thread. This stops a count that takes longer than five seconds:
+A call runs to its end: nothing stops it from another thread. To stop a long read, take it in chunks with `iterateQuads` or `matchCodeChunks` and check between them. Closing the iterator ends its read:
 
 ```java
-import java.util.concurrent.*;
-import org.vortexrdf.CancelToken;
-
-CancelToken token = new CancelToken();
-ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
-timer.schedule(token::cancel, 5, TimeUnit.SECONDS);
-try {
-    System.out.println(store.count(names, token));    // 2
-} catch (CancellationException e) {
-    System.out.println("took too long");
-} finally {
-    timer.shutdownNow();
+long deadline = System.nanoTime() + 5_000_000_000L;    // five seconds
+long rows = 0;
+try (QuadIterator quads = store.iterateQuads(names)) {
+    while (System.nanoTime() - deadline < 0 && quads.hasNext()) {
+        quads.next();
+        rows++;    // 2 in the end
+    }
 }
 ```
-
-One token can stop any number of reads. Every method that reads a probe accepts one as its last argument, except `quads`. Use `iterateQuads(names, 8192, token)` instead.
-
-A cancel of `matchCodeBounds` or `matchValueCounts` lands before the call, while the call waits for data, or, on file, between blocks of 65,536 matching rows of a pass, or of the codes whose searches cost as much (the value counts alone search); on a store in memory the read runs in one step, so a cancel stops it only before it starts.
-
-The longer `serializeRdf` and `fromRdf` take a token too. A cancel stops a build at the next quad while it reads its input, and `serializeRdf` at the next wait while it writes the store. The parse of a JSON-LD document that is one object is finished first, and so is what follows the input: `serializeRdf`'s sort, and all the rest of a `fromRdf`, each a second or two for a few million quads. The call then throws `CancellationException`, with nothing of the build left behind and a store already at `output` as it was.
 
 ## Native library
 

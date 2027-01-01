@@ -5,9 +5,7 @@ import java.nio.ByteBuffer;
 
 /**
  * The native methods of {@code libvortex_rdf_jni}, one JNI function each; the public classes check their
- * arguments and hold the handle. A handle is the address of a native store and is never used after close. A call
- * that takes a {@code token} races the {@link CancelToken} whose handle it is, or none for 0, and throws
- * {@link java.util.concurrent.CancellationException} once that is cancelled.
+ * arguments and hold the handle. A handle is the address of a native store and is never used after close.
  * <p>
  * The library is found, in this order, at the path in the system property {@code vortexrdf.library}, at the path
  * in the environment variable {@code VORTEX_RDF_JNI_LIB}, as the copy the jar carries for this platform, or by
@@ -21,7 +19,7 @@ final class Native {
 		bindExceptions();
 	}
 
-	/** Frees the native objects whose Java owner became unreachable unclosed: streams and cancel tokens. */
+	/** Frees the native streams whose Java owner became unreachable unclosed. */
 	static final Cleaner CLEANER = Cleaner.create();
 
 	private Native() {
@@ -33,8 +31,7 @@ final class Native {
 	 * Writes the RDF file {@code input} as the store file {@code output}, in the layout and with the secondary indexes of
 	 * these names. The input is of the format named, or of the one its extension names for null.
 	 */
-	static native void serializeRdf(String input, String output, String format, String layout, String[] indexes,
-			long token);
+	static native void serializeRdf(String input, String output, String format, String layout, String[] indexes);
 
 	static native long open(String path, boolean inMemory);
 
@@ -43,7 +40,7 @@ final class Native {
 	 * the secondary indexes of these names. The array is read as the build goes, not copied first. Returns the store's
 	 * handle, as {@link #open} does.
 	 */
-	static native long fromRdf(byte[] data, String format, String layout, String[] indexes, long token);
+	static native long fromRdf(byte[] data, String format, String layout, String[] indexes);
 
 	static native void close(long handle);
 
@@ -60,7 +57,7 @@ final class Native {
 	 * probes, then each probe's spec in turn. At most {@code lookahead} probes run at a time, the library's default
 	 * for 0.
 	 */
-	static native long[] countMany(long handle, String[] terms, long[] specs, int lookahead, long token);
+	static native long[] countMany(long handle, String[] terms, long[] specs, int lookahead);
 
 	/**
 	 * One probe's count. A probe a read takes alone crosses as its four terms, as {@link #countMany} takes them (no
@@ -68,15 +65,13 @@ final class Native {
 	 * none) and its narrowing ({@link Probe#narrowing}: offset, limit and keeps, each a set of codes, a range or
 	 * several ranges; no array when it narrows nothing).
 	 */
-	static native long count(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
-			long token);
+	static native long count(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing);
 
 	/**
 	 * One probe's view statistics, the probe crossing as {@link #count} takes it: ten longs, which
 	 * {@link ViewStatistics#of} reads.
 	 */
-	static native long[] viewStatistics(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
-			long token);
+	static native long[] viewStatistics(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing);
 
 	/**
 	 * The least and the greatest code of the position numbered {@code position} ({@link Probe.Position#ordinal}) over one
@@ -84,11 +79,11 @@ final class Native {
 	 * row, which {@link CodeBounds#of} reads.
 	 */
 	static native long[] matchCodeBounds(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
-			int position, long token);
+			int position);
 
 	/** {codes, counts}: the distinct codes of a position over one probe's rows, as for {@link #matchCodeBounds}. */
 	static native long[][] matchValueCounts(long handle, String[] terms, long s, long p, long o, long g,
-			long[] narrowing, int position, long token);
+			long[] narrowing, int position);
 
 	/** The native objects held by handle and not yet freed, in this process: term and code streams. */
 	static native long openHandles();
@@ -99,7 +94,7 @@ final class Native {
 	 * over {@code largeTerm} bytes crossing on their own; its handle.
 	 */
 	static native long termStreamOpen(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
-			int batchRows, int chunkRows, int chunkBytes, int largeTerm, long token);
+			int batchRows, int chunkRows, int chunkBytes, int largeTerm);
 
 	/**
 	 * The rows of {@link #termStreamOpen} read whole now, sent as it sends them, as their first chunk; its last slot is
@@ -117,7 +112,7 @@ final class Native {
 	 * time; its handle.
 	 */
 	static native long codeStreamOpen(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
-			int batchRows, long token);
+			int batchRows);
 
 	/** Writes a code stream's next rows, up to {@code maxRows}, as {@link #matchCodes} does; 0 at the end. */
 	static native int codeStreamNext(long stream, ByteBuffer out, int maxRows);
@@ -224,17 +219,5 @@ final class Native {
 	 * from the start of the direct buffer; the rows written.
 	 */
 	static native int matchCodes(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
-			ByteBuffer out, int maxRows, long token);
-
-	/** A new native cancel token; its handle, which {@link #tokenClose} frees once. */
-	static native long tokenOpen();
-
-	/** Cancels a token: the reads racing it stop at their next await, and a read given it later refuses to start. */
-	static native void tokenCancel(long token);
-
-	/** Whether a token was cancelled. */
-	static native boolean tokenCancelled(long token);
-
-	/** Frees a token's handle; the reads and streams that took the token keep it. */
-	static native void tokenClose(long token);
+			ByteBuffer out, int maxRows);
 }

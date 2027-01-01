@@ -12,9 +12,9 @@ publish = false
 # The compiled module is imported as `vortex_rdf._native` (see
 # `[tool.maturin] module-name` in pyproject.toml). `test = false` keeps
 # `cargo test --workspace` from producing a test binary that would need to
-# link libpython — the crate's behavior is covered by the pytest suite. The
-# bounded batch driver and the cancellable pull it waits through are
-# core's `blocking` module's, tested there.
+# link libpython — the crate's behavior is covered by the pytest suite. How a
+# call waits for a read, a stream's next item or a batch of probes is core's
+# `blocking` module's, tested there.
 [lib]
 name = "_native"
 crate-type = ["cdylib"]
