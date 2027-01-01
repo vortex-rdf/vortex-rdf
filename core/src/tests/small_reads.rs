@@ -383,12 +383,12 @@ fn a_probe_of_a_few_rows_asks_for_no_zeroed_memory() {
     }
 }
 
-/// A probe of a few rows that a located run answers resizes no block, by
-/// codes or by terms, whose strings are written into room made at once:
-/// glibc's `realloc` takes a lock for a block of any size, where its
-/// `malloc` and `free` of a small one take none, so probes on several
-/// threads would wait for each other. On every backend, by copy and by
-/// reference.
+/// A probe of a few rows that a located run answers resizes no block,
+/// whatever it checks at the rows and by codes or by terms, whose strings
+/// are written into room made at once: glibc's `realloc` takes a lock for a
+/// block of any size, where its `malloc` and `free` of a small one take
+/// none, so probes on several threads would wait for each other. On every
+/// backend, by copy and by reference.
 #[test]
 fn a_probe_of_a_few_rows_resizes_no_block() {
     use crate::tests::heap::resized_blocks;
@@ -401,6 +401,7 @@ fn a_probe_of_a_few_rows_resizes_no_block() {
         "<http://example.org/s0123>",
         "<http://example.org/p3>",
         "\"object 236\"",
+        "", // the default graph
     ];
     for config in IndexConfig::ALL {
         let (_dir, path) = runtime.block_on(write_store_file(
@@ -408,28 +409,37 @@ fn a_probe_of_a_few_rows_resizes_no_block() {
             LayoutStrategy::Dictionary,
             config.types(),
         ));
-        // Each pattern by the slots it binds, beside its rows.
-        let mut patterns = vec![([0].as_slice(), 10), (&[0, 1], 1), (&[0, 1, 2], 1)];
+        // Each pattern by the slots it binds, beside its rows, which are all
+        // in the default graph: binding it too leaves none out.
+        let mut patterns = vec![
+            (vec![0], 10),
+            (vec![0, 1], 1),
+            (vec![0, 2], 1),
+            (vec![0, 1, 2], 1),
+        ];
         if config != IndexConfig::NoIndex {
-            patterns.extend([([2].as_slice(), 20), (&[1, 2], 2)]);
+            patterns.extend([(vec![2], 20), (vec![1, 2], 2)]);
+        }
+        for (bound, rows) in patterns.clone() {
+            patterns.push(([bound, vec![3]].concat(), rows));
         }
         for open in Open::FILE {
             let store = runtime.block_on(open.open(&path)).unwrap();
             let coded = runtime.block_on(codes(&store, &terms.map(String::from)));
-            for &(bound, rows) in &patterns {
+            for (bound, rows) in &patterns {
                 let term = |slot| bound.contains(&slot).then(|| terms[slot]);
                 let code = |slot| bound.contains(&slot).then(|| coded[slot]);
-                let by_terms = Probe::parse(term(0), term(1), term(2), None).unwrap();
-                let by_codes = CodePattern::new(code(0), code(1), code(2), None);
+                let by_terms = Probe::parse(term(0), term(1), term(2), term(3)).unwrap();
+                let by_codes = CodePattern::new(code(0), code(1), code(2), code(3));
                 for probe in [by_terms, Probe::from(by_codes)] {
                     let tag = format!("{} {open} {probe:?}", config.name());
                     let count = || runtime.block_on(store.count_probe(&probe)).unwrap();
                     let read = || runtime.block_on(store.probe_codes(&probe)).unwrap();
                     // The first read resolves the probes the columns keep.
                     read();
-                    assert_eq!(resized_blocks(count), (rows, 0), "{tag}: count");
+                    assert_eq!(resized_blocks(count), (*rows, 0), "{tag}: count");
                     let (codes, resized) = resized_blocks(read);
-                    assert_eq!((codes[0].len(), resized), (rows, 0), "{tag}: codes");
+                    assert_eq!((codes[0].len(), resized), (*rows, 0), "{tag}: codes");
                 }
             }
         }

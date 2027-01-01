@@ -438,19 +438,13 @@ impl<'a> LocatedRun<'a> {
         let values = column.read(span.clone()).await?;
         let start = span.start;
         if let (Some(ids), [_]) = (&ids, checks.as_slice()) {
-            return Ok(Rows::Ids(
-                ids.iter()
-                    .zip(values.iter())
-                    .filter(|&(_, &value)| value == first.code)
-                    .map(|(&id, _)| id)
-                    .collect(),
-            ));
+            return Ok(Rows::Ids(rows_holding(
+                first.code,
+                &values,
+                ids.iter().copied(),
+            )));
         }
-        let mut kept: Vec<u64> = span
-            .zip(values.iter())
-            .filter(|&(_, &value)| value == first.code)
-            .map(|(position, _)| position)
-            .collect();
+        let mut kept = rows_holding(first.code, &values, span);
         for &(check, column) in &checks[1..] {
             if kept.is_empty() {
                 break;
@@ -585,6 +579,24 @@ impl<'a> LocatedRun<'a> {
 fn repeated(code: TermCode, rows: &Rows) -> Buffer<TermCode> {
     Buffer::from(filled(code, rows.len() as usize))
 }
+
+/// Of a span's `rows`, those whose value in `values`, one a row, is `code`.
+fn rows_holding(
+    code: TermCode,
+    values: &Buffer<TermCode>,
+    rows: impl Iterator<Item = u64>,
+) -> Vec<u64> {
+    // A short span's list is never grown: collected, it would be as it
+    // fills, by `realloc`, which glibc serves under a lock.
+    let mut held = Vec::with_capacity(values.len().min(SPAN_ROOM));
+    let holding = rows.zip(values.iter()).filter(|&(_, &value)| value == code);
+    held.extend(holding.map(|(row, _)| row));
+    held
+}
+
+/// Rows of a span that [`rows_holding`] makes room for at once at most:
+/// 32 KiB of ids, where a whole block's would be half a mebibyte.
+const SPAN_ROOM: usize = 1 << 12;
 
 /// `column`'s values at `rows` (ascending), read for `check` (counted as
 /// `check_read`).

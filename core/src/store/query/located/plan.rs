@@ -442,17 +442,17 @@ pub(super) fn by_reference<'a>(
         .filter_map(|i| Some((i, runs[i].clone()?)))
         .min_by_key(|(_, run)| run.end - run.start)?;
     let (_, key) = REFERENCES[index];
+    // Room for every slot but the key at once, so no check after the first
+    // grows the list.
+    let mut checks = Vec::with_capacity(codes.len() - 1);
     // The graph in place, on the child's own `g`, first.
     let own_graph = codes[GRAPH_SLOT].filter(|_| tables.reference_graph(index).is_some());
     let in_place = own_graph.is_some();
-    let mut checks: Vec<Check> = own_graph
-        .map(|code| Check {
-            slot: GRAPH_SLOT,
-            code,
-            kind: CheckKind::Positional,
-        })
-        .into_iter()
-        .collect();
+    checks.extend(own_graph.map(|code| Check {
+        slot: GRAPH_SLOT,
+        code,
+        kind: CheckKind::Positional,
+    }));
     for (slot, code) in codes.into_iter().enumerate() {
         let Some(code) = code else {
             continue;
