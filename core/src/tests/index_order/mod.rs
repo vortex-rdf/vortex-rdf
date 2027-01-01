@@ -3,8 +3,9 @@
 //! a served view carries, which count and narrow a run without sorting its
 //! ids into base order; [`reads`] a served view's streams, one-shot reads and
 //! export; [`windows`] its windows and partitions; [`keeps`] its keeps;
-//! [`runs`] the reads of the runs a keep's searches found; and [`chained`]
-//! a pattern matched on a narrowed one. Most cases run over the
+//! [`runs`] the reads of the runs a keep's searches found; [`wide_runs`] the
+//! code reads of a range on file past a point read; and [`chained`] a
+//! pattern matched on a narrowed one. Most cases run over the
 //! same store in memory and on file ([`served_stores`]).
 
 use super::*;
@@ -14,6 +15,7 @@ mod ids;
 mod keeps;
 mod reads;
 mod runs;
+mod wide_runs;
 mod windows;
 
 /// How many times `rec` saw a pending selection's ids sorted into base order.
@@ -154,6 +156,15 @@ fn slice_of<T: Clone>(rows: &[T], offset: usize, limit: usize) -> Vec<T> {
 fn objects_of(rows: &[[TermCode; 4]]) -> Vec<TermCode> {
     let objects: std::collections::BTreeSet<TermCode> = rows.iter().map(|r| r[2]).collect();
     objects.into_iter().collect()
+}
+
+/// The copy's columns each read of a served view's codes took off it, in
+/// order: those asked that the view's terms leave free.
+fn served_codes_read(rec: &Recorder) -> Vec<Vec<&'static str>> {
+    rec.picked(|e| match e {
+        Event::ServedCodesRead(columns) => Some(columns.clone()),
+        _ => None,
+    })
 }
 
 /// How many served streams `rec` saw read off their plans.

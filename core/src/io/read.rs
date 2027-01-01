@@ -71,10 +71,10 @@ pub(crate) async fn collect_whole_scan(scan: ScanBuilder<ArrayRef>) -> Result<Ar
 /// the session's runtime as the stream is polled, `window` of them in flight,
 /// their results in split order as [`inline_splits`] yields them. Dropping
 /// the stream aborts the spawned splits it still holds. Spawning needs a
-/// tokio runtime on the polling thread: [`ScanDriver::for_splits`] picks
-/// this driver only where there is one.
+/// tokio runtime on the polling thread: [`ScanDriver`] picks this driver
+/// only where there is one.
 ///
-/// [`ScanDriver::for_splits`]: crate::store::scan::file_scans::ScanDriver::for_splits
+/// [`ScanDriver`]: crate::store::scan::file_scans::ScanDriver
 #[cfg(feature = "file-io")]
 pub(crate) fn spawned_splits<F, T>(
     tasks: Vec<F>,
@@ -93,6 +93,54 @@ where
             handle.spawn(task)
         })
         .buffered(window)
+}
+
+/// Per-split futures driven in split order as the stream is polled, their
+/// results in that order, for a reader that may stop at its first results:
+/// one at a time on the calling task until `hand_over` accepts a result, and
+/// from then on spawned as [`spawned_splits`] spawns them, `window` in
+/// flight, unless a single one is left, which no other could overlap. A
+/// stream dropped at the result that hands over has so started no split past
+/// it. Dropping it later aborts the spawned splits it still holds. Spawning
+/// needs a tokio runtime on the polling thread.
+#[cfg(feature = "file-io")]
+pub(crate) fn inline_then_spawned_splits<F, T>(
+    tasks: Vec<F>,
+    window: usize,
+    hand_over: impl Fn(&T) -> bool + Send + 'static,
+) -> futures::stream::BoxStream<'static, T>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    /// The splits a stream has left.
+    enum Left<F, H, T> {
+        /// To run on the calling task, until a result hands over.
+        Inline(std::vec::IntoIter<F>, H),
+        /// Handed over: the results of the spawned ones.
+        Spawned(futures::stream::BoxStream<'static, T>),
+    }
+
+    let left = Left::Inline(tasks.into_iter(), hand_over);
+    futures::stream::unfold(left, move |left| async move {
+        match left {
+            Left::Inline(mut tasks, hand_over) => {
+                let result = tasks.next()?.await;
+                let left = if tasks.len() > 1 && hand_over(&result) {
+                    Left::Spawned(spawned_splits(tasks.collect(), window).boxed())
+                } else {
+                    Left::Inline(tasks, hand_over)
+                };
+                Some((result, left))
+            }
+            Left::Spawned(mut results) => {
+                let result = results.next().await?;
+                Some((result, Left::Spawned(results)))
+            }
+        }
+    })
+    .fuse()
+    .boxed()
 }
 
 /// Per-split futures driven in split order as the stream is polled, their
@@ -473,5 +521,165 @@ mod tests {
             splits,
             "the dropped scan left its splits running"
         );
+    }
+
+    /// A split that waits `waits` times and then answers `i`.
+    async fn split(i: u64, waits: usize) -> u64 {
+        for _ in 0..waits {
+            tokio::task::yield_now().await;
+        }
+        i
+    }
+
+    /// Splits that never wait run on the calling task up to the result that
+    /// hands over, itself included, and every one after it is spawned, those
+    /// the stream held by then too; the results keep split order.
+    #[tokio::test]
+    async fn splits_are_spawned_from_the_hand_over_on() {
+        let mut rec = Recorder::start();
+        let tasks = (0..8).map(|i| split(i, 0)).collect();
+        let mut results = inline_then_spawned_splits(tasks, 4, |&i| i == 2);
+        for want in 0..3 {
+            assert_eq!(results.next().await, Some(want));
+        }
+        assert_eq!(rec.take_count(&Event::SplitSpawned), 0, "up to it");
+        let rest: Vec<u64> = results.collect().await;
+        assert_eq!(rest, [3, 4, 5, 6, 7]);
+        assert_eq!(rec.take_count(&Event::SplitSpawned), 5, "after it");
+
+        let tasks = (0..8).map(|i| split(i, 0)).collect();
+        let all: Vec<u64> = inline_then_spawned_splits(tasks, 4, |_| false)
+            .collect()
+            .await;
+        assert_eq!(all, (0..8).collect::<Vec<_>>());
+        assert_eq!(rec.take_count(&Event::SplitSpawned), 0, "no hand-over");
+    }
+
+    /// One split left at the hand-over runs on the calling task too: there is
+    /// no other for it to overlap.
+    #[tokio::test]
+    async fn a_last_split_is_not_spawned() {
+        let mut rec = Recorder::start();
+        for (splits, spawned) in [(2, 0), (3, 2)] {
+            let tasks = (0..splits).map(|i| split(i, 0)).collect();
+            let results = inline_then_spawned_splits(tasks, 4, |_| true);
+            let all: Vec<u64> = results.collect().await;
+            assert_eq!(all, (0..splits).collect::<Vec<_>>());
+            assert_eq!(
+                rec.take_count(&Event::SplitSpawned),
+                spawned,
+                "{splits} splits, handed over at the first"
+            );
+        }
+    }
+
+    /// A stream polled past its end answers its end again, handed over or
+    /// not.
+    #[tokio::test]
+    async fn a_stream_read_past_its_end_stays_ended() {
+        for handed_over in [false, true] {
+            let tasks = (0..3).map(|i| split(i, 0)).collect();
+            let mut results = inline_then_spawned_splits(tasks, 4, move |_| handed_over);
+            while results.next().await.is_some() {}
+            assert_eq!(results.next().await, None, "handed over: {handed_over}");
+        }
+    }
+
+    /// After the hand-over the stream keeps `window` splits spawned: each
+    /// result taken makes room for one more, which is spawned at once, not
+    /// when the results already at hand are used up.
+    #[tokio::test]
+    async fn a_handed_over_stream_keeps_its_window_spawned() {
+        let mut rec = Recorder::start();
+        let tasks = (0..8).map(|i| split(i, 0)).collect();
+        let mut results = inline_then_spawned_splits(tasks, 4, |_| true);
+        for (want, spawned) in [0, 4, 1, 1, 1, 0, 0, 0].into_iter().enumerate() {
+            assert_eq!(results.next().await, Some(want as u64));
+            assert_eq!(
+                rec.take_count(&Event::SplitSpawned),
+                spawned,
+                "at result {want}"
+            );
+        }
+        assert_eq!(results.next().await, None);
+    }
+
+    /// No split starts on the calling task before the one ahead of it has
+    /// answered, waiting splits included: a stream dropped at the result that
+    /// hands over has started none past it.
+    #[tokio::test]
+    async fn splits_before_the_hand_over_run_one_at_a_time() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let started = Arc::new(AtomicU64::new(0));
+        let tasks: Vec<_> = (0..8)
+            .map(|i| {
+                let started = Arc::clone(&started);
+                async move {
+                    started.fetch_add(1, Ordering::Relaxed);
+                    split(i, 1).await
+                }
+            })
+            .collect();
+        let mut results = inline_then_spawned_splits(tasks, 4, |&i| i == 2);
+        for want in 0..3 {
+            assert_eq!(results.next().await, Some(want));
+            assert_eq!(started.load(Ordering::Relaxed), want + 1);
+        }
+    }
+
+    /// Dropping the stream after the hand-over aborts the splits it spawned,
+    /// and drops those it never reached.
+    #[tokio::test]
+    async fn dropping_a_handed_over_stream_cancels_its_splits() {
+        let held = std::sync::Arc::new(());
+        let tasks: Vec<_> = (0..8)
+            .map(|i| {
+                let held = std::sync::Arc::clone(&held);
+                async move {
+                    let _held = held;
+                    if i > 0 {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            })
+            .collect();
+        let mut rec = Recorder::start();
+        let mut results = inline_then_spawned_splits(tasks, 4, |_| true);
+        results.next().await.expect("the first split answers");
+        tokio::time::timeout(std::time::Duration::from_millis(50), results.next())
+            .await
+            .expect_err("the second split never answers");
+        assert_eq!(rec.take_count(&Event::SplitSpawned), 4);
+        drop(results);
+        for _ in 0..100 {
+            if std::sync::Arc::strong_count(&held) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(std::sync::Arc::strong_count(&held), 1, "splits left");
+    }
+
+    /// A panic of a split spawned after the hand-over reaches the task that
+    /// polls the stream.
+    #[tokio::test]
+    async fn a_handed_over_split_re_raises_its_panic() {
+        use futures::FutureExt as _;
+
+        let tasks = (0..4)
+            .map(|i| async move {
+                assert!(i != 2, "split 2 panicked");
+                i
+            })
+            .collect();
+        let rec = Recorder::start();
+        let all = inline_then_spawned_splits(tasks, 4, |_| true).collect::<Vec<u64>>();
+        std::panic::AssertUnwindSafe(all)
+            .catch_unwind()
+            .await
+            .expect_err("the panic reaches the stream's reader");
+        assert!(rec.count(&Event::SplitSpawned) > 0, "it ran spawned");
     }
 }

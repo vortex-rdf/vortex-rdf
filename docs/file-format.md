@@ -915,9 +915,17 @@ can be processed independently. A split can cover several zones.
 
 | Operation | With a Tokio runtime |
 |---|---|
-| Read index row ids | Run on the calling task. |
-| Collect a row scan, count a filter or apply a keep | Run [one split](../core/src/store/scan/file_scans.rs#L52 "MAX_INLINE_SPLITS") inline. Use workers for two or more. |
-| Stream a quad scan | Schedule split tasks ahead of the consumer, up to four per unit of available parallelism. |
+| Read index row ids, or rows without a filter | Run on the calling task. Without a filter a split only slices its columns, and the reader decodes them. |
+| Read every row a filter keeps | Run a few splits on the calling task and use workers for more. The [limit](../core/src/store/scan/file_scans.rs#L89 "most_inline") is 32 splits for a filter on the predicate or the graph alone, 8 for one on the subject, the object or several columns, and 42 for one on a string layout's text. |
+| Count a filter, apply a keep, or decode the quads a filter keeps | Run one split on the calling task. Use workers for two or more. |
+| Find a filter's first matches, for a window, a capped count or an existence check | Run up to 42 splits on the calling task. Use workers for more. |
+| Stream a filter's rows or quads | Start on the calling task whatever the limit. Above it, use workers after the first split with a match, or after the first split of more than 42. |
+| Scan quads, without a filter or with one on a string layout's text | Schedule split tasks ahead of the consumer, up to four per unit of available parallelism. |
+
+Waking the workers takes as long as comparing the codes of several
+splits. A small store's reads and a stream's first rows therefore don't
+wait for them, and a stream dropped after its first rows leaves no work
+behind.
 
 Without a runtime these operations run on the calling task. For code
 equalities the reader can [evaluate masks first](matching.md#11-what-the-derived-view-costs-at-read-time),
@@ -926,7 +934,7 @@ projecting any result columns.
 
 With a file-backed dictionary, a quad scan keeps codes rather than
 decoded strings in the queue. At most
-[two chunks](../core/src/store/read/quads/file.rs#L305 "STREAM_DECODE_AHEAD")
+[two chunks](../core/src/store/read/quads/file.rs#L297 "STREAM_DECODE_AHEAD")
 decode ahead of the consumer. For small masked reads (fewer than 1,024
 rows), the consumer can decode the terms itself.
 
@@ -1051,8 +1059,8 @@ open rather than being read around.
 | `POINT_KEEP_MAX_ROWS` | 4,096 rows — a keep tests a selection at most this wide, and sparse as `POINT_READ_ROWS` asks, by point reads at its rows rather than a pass over the splits they touch ([matching.md §15](matching.md#15-narrowing-beyond-a-pattern)) | [`rates.rs`](../core/src/store/query/planner/rates.rs#L99) |
 | `POINT_IDS_PER_SPLIT` | 16 ids — exact ids at most this many per split they touch are read point by point, where a take through the chunk probes pays a fixed cost per leaf ([matching.md §11](matching.md#11-what-the-derived-view-costs-at-read-time)) | [`read_plan.rs`](../core/src/store/scan/read_plan.rs#L34) |
 | `TAKE_ROWS` | 16 rows — exact ids at most one per this many rows of their splits are taken at their rows rather than scanned | [`read_plan.rs`](../core/src/store/scan/read_plan.rs#L29) |
-| `PIN_POINT_MIN_ROWS` | 64 rows — a point read of rows that passed a filter of code equalities (the rows its masks keep, the ids a window resolved it into) leaves out the columns the filter pins, as a take or a projection always does, only from this many rows ([matching.md §11](matching.md#11-what-the-derived-view-costs-at-read-time)) | [`file_exprs.rs`](../core/src/store/scan/file_exprs.rs#L98) |
-| `MAX_INLINE_SPLITS` | 1 split — a split loop (a row scan, a filter's evaluation) of this many runs inline, a larger one is spawned ([§8](#8-reading-a-file)) | [`file_scans.rs`](../core/src/store/scan/file_scans.rs#L52) |
+| `PIN_POINT_MIN_ROWS` | 64 rows — a point read of rows that passed a filter of code equalities (the rows its masks keep, the ids a window resolved it into) leaves out the columns the filter pins, as a take or a projection always does, only from this many rows ([matching.md §11](matching.md#11-what-the-derived-view-costs-at-read-time)) | [`file_exprs.rs`](../core/src/store/scan/file_exprs.rs#L107) |
+| `SplitWork` | 1, 8, 32 or 42 splits — the most a loop over a filter's splits runs on its calling task, by what it does in each, before it spreads them over the runtime's workers ([§8](#8-reading-a-file)) | [`file_scans.rs`](../core/src/store/scan/file_scans.rs#L58) |
 | `DEFAULT_CHUNK_ROWS` | 100,000 rows per builder chunk: an emitted chunk's size, an index child chunk's size (a producer batch size; the writer re-blocks at 8,192) | [`builders/mod.rs`](../core/src/store/builders/mod.rs#L52) |
 | `DEFAULT_RUN_ROWS` | 1,048,576 entries per out-of-core spill run: quads per quad run, entries per index-family run (whose `u32` row offsets this bounds) | [`builders/mod.rs`](../core/src/store/builders/mod.rs#L60) |
 | `DEFAULT_FAN_IN` | 128 runs — the most spill runs one out-of-core merge reads at once; a build of more pre-merges its oldest until 128 remain ([serialization.md §6](serialization.md#6-pipeline-b--sorted-out-of-core)) | [`builders/mod.rs`](../core/src/store/builders/mod.rs#L68) |

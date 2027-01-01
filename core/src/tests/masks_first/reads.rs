@@ -211,13 +211,15 @@ async fn test_masks_first_reads_each_kind() {
 
 /// A filtered no-index file view's `quads_vec` and `shared_quads_vec` read
 /// the filter's masks first: the quads, in order, are the `quads()` stream's,
-/// for each read kind, under a file-backed and a resident dictionary, with the
-/// masks spawned, as the production split limit and one forced to zero spawn
-/// sixteen splits, and evaluated inline under a limit forced past every split
-/// count. Rows read point by point are read inline; a take or a projection
-/// reads each split with a match in a task of its own, spawned under the same
-/// limits since there is more than one, inline under the forced inline one,
-/// and polled inline, one after another, where no tokio runtime is current.
+/// for each read kind, under a file-backed and a resident dictionary. Over
+/// sixteen splits the masks that compare the object's codes are spawned and
+/// those that compare the predicate's or the graph's alone are evaluated
+/// inline; a limit forced to zero spawns them all, one forced past every
+/// split count none. Rows read point by point are read inline; a take or a
+/// projection reads and decodes each split with a match in a task of its own,
+/// spawned whatever the filter compares since there is more than one, inline
+/// under the forced inline limit, and polled inline, one after another, where
+/// no tokio runtime is current.
 #[tokio::test]
 async fn test_quads_vec_over_a_filtered_file_matches_quads() {
     let (_file_backed_dir, file_backed) = masks_file().await;
@@ -232,7 +234,7 @@ async fn test_quads_vec_over_a_filtered_file_matches_quads() {
             file_backed,
             "{dictionary}"
         );
-        for (forced, spread) in [(None, true), (Some(0), true), (Some(usize::MAX), false)] {
+        for forced in [None, Some(0), Some(usize::MAX)] {
             let _limit = forced.map(ForcedLimit::set);
             for MasksProbe {
                 shape, probe, read, ..
@@ -246,13 +248,16 @@ async fn test_quads_vec_over_a_filtered_file_matches_quads() {
                 let spawned = rec.count(&Event::SplitSpawned);
                 assert_eq!(masked_reads(&mut rec), [read], "{label}: read as {read:?}");
                 assert_eq!(quads, streamed, "{label}: the stream's quads, in order");
-                // Spread, the masks spawn every split, and a take or a
-                // projection each split with a match.
+                let masks = match (forced, shape) {
+                    (None, "P" | "G") => 0,
+                    _ => MASKS_SPLITS,
+                };
                 let reads = match read {
                     MaskedRead::Points => 0,
                     MaskedRead::Take | MaskedRead::Project => MASKS_SPLITS - 1,
                 };
-                let expected = if spread { MASKS_SPLITS + reads } else { 0 };
+                let inline = forced == Some(usize::MAX);
+                let expected = if inline { 0 } else { masks + reads };
                 assert_eq!(spawned, expected, "{label}: spawned splits");
                 let shared = view.shared_quads_vec().await.unwrap();
                 assert_eq!(
@@ -416,20 +421,17 @@ async fn test_cutting_window_over_a_filter_stops_early() {
     }
 }
 
-/// The masks of a one-shot read, and a capped count, evaluate their splits
-/// under the split driver: with the split limit forced below the file's
-/// sixteen splits every split is spawned, at sixteen none. A projection's own
-/// split reads follow the same rule over the fifteen splits with a match:
-/// inline at fifteen, every one spawned at zero. The rows and counts agree
-/// under every limit.
+/// The masks of a one-shot read, and an unbounded count, evaluate their
+/// splits under the split driver: with the split limit forced below the
+/// file's sixteen splits every split is spawned, at sixteen none. A
+/// projection's own reads, of the fifteen splits with a match, evaluate
+/// nothing and stay on the calling task even at a limit of zero. The rows
+/// and counts agree under every limit.
 #[tokio::test]
-async fn test_masks_driver_follows_the_row_scan_rule() {
+async fn test_only_the_masks_of_a_read_follow_the_split_limit() {
     let (_dir, path) = masks_file().await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
-    for MasksProbe {
-        shape, probe, read, ..
-    } in masks_probes()
-    {
+    for MasksProbe { shape, probe, .. } in masks_probes() {
         let view = store.run_probe(&probe).await.unwrap();
         let mut answers = Vec::new();
         for limit in [MASKS_SPLITS - 1, MASKS_SPLITS, 0] {
@@ -439,24 +441,19 @@ async fn test_masks_driver_follows_the_row_scan_rule() {
             } else {
                 0
             };
-            let projection = if read == MaskedRead::Project && limit < MASKS_SPLITS - 1 {
-                MASKS_SPLITS - 1
-            } else {
-                0
-            };
             let _limit = ForcedLimit::set(limit);
             let mut rec = Recorder::start();
             let rows = row_list(&view).await;
             assert_eq!(
                 rec.take_count(&Event::SplitSpawned),
-                masks + projection,
-                "{label}: the read's masks and split reads"
+                masks,
+                "{label}: the read's masks, and no other split"
             );
             let count = view.size_capped(usize::MAX).await.unwrap();
             assert_eq!(
                 rec.take_count(&Event::SplitSpawned),
                 masks,
-                "{label}: the capped count's masks"
+                "{label}: the count's masks"
             );
             answers.push((rows, count));
         }
@@ -467,40 +464,50 @@ async fn test_masks_driver_follows_the_row_scan_rule() {
     }
 }
 
-/// Dropping a capped count whose masks are spawned (the split limit forced to
-/// zero) aborts the split evaluations in flight: its first poll spawns a
-/// lookahead of splits, which on this single-threaded runtime have not run
-/// yet, and once the count is dropped they never run.
+/// Dropping a capped count whose splits are spawned (the split limit forced
+/// to zero) aborts the evaluations in flight: its first poll spawns the
+/// splits it keeps in flight, a whole read's window of them where the cap
+/// cannot stop it, a few where it can, which on this single-threaded runtime
+/// have not run yet, and once the count is dropped they never run.
 #[tokio::test]
 async fn test_dropping_a_spawned_capped_count_aborts_its_splits() {
     use crate::io::read::available_parallelism;
+    use crate::store::scan::file_scans::split_window;
 
     let (_dir, path) = many_splits_file().await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let p0 = iri("p0");
     let view = matched_view(&store, None, Some(&p0), None, None).await;
     let _limit = ForcedLimit::set(0);
-    let rec = Recorder::start();
-    {
-        let mut count = std::pin::pin!(view.size_capped(usize::MAX));
-        assert!(
-            futures::poll!(count.as_mut()).is_pending(),
-            "the spawned splits have not run"
-        );
+    for (cap, in_flight) in [
+        (usize::MAX, split_window()),
+        (
+            MANY_SPLITS * MANY_SPLIT_ROWS - 1,
+            available_parallelism().max(2),
+        ),
+    ] {
+        let rec = Recorder::start();
+        {
+            let mut count = std::pin::pin!(view.size_capped(cap));
+            assert!(
+                futures::poll!(count.as_mut()).is_pending(),
+                "cap {cap}: the spawned splits have not run"
+            );
+            assert_eq!(
+                rec.count(&Event::SplitSpawned),
+                in_flight.min(MANY_SPLITS),
+                "cap {cap}: the splits in flight"
+            );
+        }
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(
-            rec.count(&Event::SplitSpawned),
-            available_parallelism().clamp(2, MANY_SPLITS),
-            "a lookahead of splits spawned"
+            rec.count(&Event::SplitEvaluated),
+            0,
+            "cap {cap}: the dropped count's splits never ran"
         );
     }
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(
-        rec.count(&Event::SplitEvaluated),
-        0,
-        "the dropped count's splits never ran"
-    );
 }
 
 /// A read of the rows a filter's masks keep reads only the columns the

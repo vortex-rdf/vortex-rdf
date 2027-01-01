@@ -14,18 +14,20 @@
 //! file or adopted from bytes, which every take decodes again), read off the
 //! index component: rows read point by point a window per chunk, and a wider
 //! run ahead, in pieces of whole chunks growing from one chunk to an
-//! in-memory chunk's rows, each decoded once and cut into its chunks; a
-//! served file view's are the index child's own chunks (its located range,
-//! its kept rows, or its filtered scan), except TypedObject's rows, taken
-//! from the base a window of ids at a time. Nothing is read until the first
-//! poll. In memory an unserved contiguous selection is sliced from the base,
-//! and an id list is cut into windows of ids, each gathered when its chunk is
-//! pulled. On file a selection `ExactRead` takes by id is taken a window of
-//! ids per pull; a pending filter it leaves to the masks is evaluated a split
-//! at a time as the stream reaches it, only the requested columns read at the
-//! rows its mask keeps; any other read goes through the base-row seam
-//! (`base_read`): all of `ExactRead`'s few point reads on the first pull, or
-//! the scan's chunks, through the row-scan driver. Codes of one run of base
+//! in-memory chunk's rows, each decoded once and cut into its chunks. A
+//! served file view's codes are read off its index child the same way,
+//! through the child's chunk probes, and its rows are the child's own chunks
+//! (its located range or its kept rows), except TypedObject's, taken from
+//! the base a window of ids at a time; where only a filtered scan of the
+//! child finds the rows, both are that scan's chunks. Nothing is read until
+//! the first poll. In memory an unserved contiguous selection is sliced from
+//! the base, and an id list is cut into windows of ids, each gathered when
+//! its chunk is pulled. On file a selection `ExactRead` takes by id is taken
+//! a window of ids per pull; a pending filter it leaves to the masks is
+//! evaluated a split at a time as the stream reaches it, only the requested
+//! columns read at the rows its mask keeps; any other read goes through the
+//! base-row seam (`base_read`): all of `ExactRead`'s few point reads on the
+//! first pull, or the scan's chunks (`RowScan`). Codes of one run of base
 //! rows no filter waits on are read as a located run (`located/view.rs`).
 
 use std::ops::Range;
@@ -102,14 +104,13 @@ impl VortexRdfStore {
     /// and in memory other rows point by point straight into code buffers where
     /// the rows are few (the view's, or a window's), and as row chunks, their
     /// codes read chunk by chunk, where they are many. A served view read
-    /// point by point (its kept rows, the runs a keep's searches found, or a
-    /// run of at most 1,024 rows) on either backend, or a wider run of one
-    /// read off an in-memory index component, reads only the columns of
-    /// `columns` its terms leave free, and fills each one they pin with its
-    /// code; the component's wider run is read ahead, in pieces of whole
-    /// chunks growing fourfold from the first chunk to 65,536 rows, each
-    /// decoded once and cut to the cap. On file a served view's
-    /// codes are its index child's chunks, cut to the cap; any other
+    /// off its index (its kept rows, the runs a keep's searches found, or one
+    /// run) on either backend reads only the columns of `columns` its terms
+    /// leave free, and fills each one they pin with its code; a run of more
+    /// than 1,024 rows is read ahead, in pieces of whole chunks growing
+    /// fourfold from the first chunk to 65,536 rows, each decoded once and
+    /// cut to the cap. On file a served view whose rows only a scan of its
+    /// index child finds has that scan's chunks, cut to the cap; any other
     /// selection taken by id is taken one chunk's ids per pull, and a pending
     /// filter the reads by id leave to the scan is read by its masks first, a
     /// split at a time as the stream reaches it; rows read point by point (a

@@ -161,6 +161,9 @@ pub(crate) enum Event {
     /// (where no probe reads the child's columns), bounded to these child
     /// rows: the splits Vortex plans for it lie inside them.
     ServedPositionsScanned(Range<u64>),
+    /// Such a scan's rows listed one by one, so many of them: kept rows' and
+    /// several runs', where one run is scanned by its range.
+    ServedPositionsListed(usize),
     /// A served in-memory view's rows read off its index component by one
     /// Vortex read (a slice of its run, a stream's piece of whole chunks of
     /// it read ahead, or a take at its rows where a column has no probe),
@@ -441,7 +444,7 @@ pub(crate) enum Event {
     /// A located run's checked slots put to its file's statistics, footer
     /// and zone maps.
     StatisticsAsked,
-    /// A row scan run (`read_all_rows`, `stream_rows`).
+    /// A row scan run (`RowScan`, and a quad read of one).
     RowScan,
     /// A restricted file scan built with a filter pushed down.
     FilteredScan,

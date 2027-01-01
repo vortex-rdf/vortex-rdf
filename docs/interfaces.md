@@ -31,7 +31,7 @@ sequenceDiagram
 | What the engine needs | What it calls |
 |---|---|
 | A result it can narrow again, count or read | `match_pattern`, `run_probe` |
-| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L78), [`code_chunks`](../core/src/store/read/chunks.rs#L125) |
+| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L80), [`code_chunks`](../core/src/store/read/chunks.rs#L126) |
 | Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L202), [`index_components`](../core/src/store/read/metadata.rs#L315), [`partitions`](../core/src/store/query/partitions.rs#L29) |
 | Term ↔ code, term predicates, the order of the codes (kind ranges, type sections), a value column's values by code, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L336) (from [`dict_reader`](../core/src/store/mod.rs#L182)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
@@ -73,8 +73,8 @@ requested columns.
 the reader gathers base rows by id. If the Dictionary base stays encoded,
 it reads the index directly, using point reads for short runs and decoding
 larger runs in blocks of up to 65,536 rows. On disk it reads the index
-child directly, except for TypedObject `row_chunks`, which gather base rows
-by id.
+child directly, codes in the same blocks through its chunk probes, except
+for TypedObject `row_chunks`, which gather base rows by id.
 
 **Whole results.** Use `code_columns_gathered` for all four columns at
 once. Contiguous selections share canonical code buffers. For unfiltered
@@ -101,7 +101,7 @@ entire run. Other probes use the view's `code_chunks`.
 [`probe_row_chunks`](../core/src/store/query/batch.rs#L459) works on every
 layout. It returns `QuadRows`: code columns with a `DictReader` if all
 rows use the dictionary, or `SharedQuad`s otherwise.
-[`decode_row_chunk`](../core/src/store/read/chunks.rs#L155) decodes each
+[`decode_row_chunk`](../core/src/store/read/chunks.rs#L156) decodes each
 distinct term once per chunk.
 
 | Read | Python | Java | JavaScript |
@@ -198,18 +198,22 @@ answers sections, each of which has its `index`.
 In-memory chunk streams run on the polling task. File streams can also
 run without Tokio. If a read starts spawning tasks, **keep polling it
 inside a Tokio runtime until it finishes**. Vortex looks up the current
-runtime at each spawn, not just when you create the stream.
+runtime at each spawn, not just when you create the stream. A stream can
+spawn its first task after it has returned its first rows.
 
 | File operation | With a current Tokio runtime | Without Tokio |
 |---|---|---|
 | Point reads, reads by id and located code runs | Inline | Inline |
-| Row scans and filter evaluation | Inline for one split, workers for multiple splits | Inline |
-| Scans that decode quads, including N-Triples and N-Quads export | Workers even for one split; file-backed dictionary decoding can run separately | Inline |
+| Row scans without a filter | Inline | Inline |
+| Filter evaluation | Inline for a few splits, workers for more | Inline |
+| Streams over a filter | Inline for the first splits, then workers | Inline |
+| Scans that decode quads, including N-Triples and N-Quads export and a text layout's filtered quads | Workers even for one split; file-backed dictionary decoding can run separately | Inline |
 
-The first poll chooses the [scan driver](../core/src/store/scan/file_scans.rs#L27 "ScanDriver").
-[`MAX_INLINE_SPLITS`](../core/src/store/scan/file_scans.rs#L52) sets the
-single-split cutoff. See [file reads](file-format.md#8-reading-a-file)
-for read-ahead and decoding limits.
+How many splits are a few [depends on the work in each](file-format.md#scans).
+The [scan driver](../core/src/store/scan/file_scans.rs#L30 "ScanDriver")
+looks for a runtime at the first poll. See
+[file reads](file-format.md#8-reading-a-file) for read-ahead and decoding
+limits.
 
 ## 3. What a view promises before it is read
 

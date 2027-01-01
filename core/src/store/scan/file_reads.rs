@@ -6,6 +6,7 @@
 //! no store state.
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 
 use futures::{StreamExt, stream};
@@ -20,6 +21,7 @@ use crate::io::read::available_parallelism;
 use crate::observe::observe;
 use crate::store::array::named_struct;
 use crate::store::persist::native_file::NativeStoreFile;
+use crate::store::scan::column_reads::read_codes;
 use crate::store::scan::file_exprs::{CodeEqs, PushedFilter, QUAD_SCOPE};
 use crate::store::scan::gather::primitive_from_u64_reads;
 use crate::store::scan::read_plan::{Footprint, POINT_READ_ROWS, ids_by_split};
@@ -441,15 +443,14 @@ fn u64_struct(
     Ok(Some(named_struct(columns, children, len)?.into_array()))
 }
 
-/// The rows of a serving `component` at its child rows `rows`, every
-/// column of `columns` read, under no filter: what the component's point
-/// reads take. `None` for a column the file holds no chunk probes of.
-fn component_points<'a>(
+/// The cached chunk probes of a serving `component`'s `columns`, in their
+/// order: what the reads of its rows and codes below read through. `None`
+/// for a column the file holds none of.
+fn component_handles(
     file: &NativeStoreFile,
     component: &str,
     columns: &[&'static str],
-    rows: ReadRows<'a>,
-) -> Option<PointRows<'a>> {
+) -> Option<Vec<Arc<vortex_rdf_encoded_search::ColumnChunks>>> {
     #[cfg(test)]
     if crate::store::test_hooks::forced_point_reads_decline() == Some(true) {
         return None;
@@ -460,16 +461,51 @@ fn component_points<'a>(
     for column in columns {
         handles.push(file.component_column_chunks(component, column)?);
     }
+    Some(handles)
+}
+
+/// The rows of a serving `component` at its child rows `rows`, every
+/// column of `columns` read, under no filter: what the component's point
+/// reads take. `None` for a column the file holds no chunk probes of.
+fn component_points<'a>(
+    file: &NativeStoreFile,
+    component: &str,
+    columns: &[&'static str],
+    rows: ReadRows<'a>,
+) -> Option<PointRows<'a>> {
     Some(PointRows {
-        handles,
+        handles: component_handles(file, component, columns)?,
         eqs: CodeEqs::default(),
         rows,
     })
 }
 
+/// The codes of the component's `columns` over its child rows `run`, of any
+/// number, one buffer a column in that order: each read whole through its
+/// cached chunk probes ([`read_codes`]). `Ok(None)` declines where a column
+/// has none; a chunk without one is taken on its own.
+pub(crate) async fn component_run_codes(
+    file: &NativeStoreFile,
+    component: &str,
+    columns: &[&'static str],
+    run: Range<u64>,
+) -> Result<Option<Vec<Buffer<TermCode>>>> {
+    let Some(handles) = component_handles(file, component, columns) else {
+        return Ok(None);
+    };
+    let (source, session) = (file.segment_source(), file.session());
+    let mut codes = Vec::with_capacity(handles.len());
+    for handle in &handles {
+        codes.push(read_codes(handle, run.clone(), &source, session).await?);
+    }
+    Ok(Some(codes))
+}
+
 /// [`component_point_rows`] as one value column per column of `columns`, in
-/// that order, without building the chunk: the values a code read of a
-/// served run takes. `Ok(None)` declines as [`component_point_rows`] does.
+/// that order, without building the chunk: the values a code read of kept
+/// rows or of several runs takes, where one run's is
+/// [`component_run_codes`]. `Ok(None)` declines as [`component_point_rows`]
+/// does.
 pub(crate) async fn component_point_values(
     file: &NativeStoreFile,
     component: &str,

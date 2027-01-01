@@ -1,7 +1,8 @@
 //! What a served view covers of its index: the view's span
 //! ([`ServedSpan`]: a range, the runs a keep's searches found, or the rows a
 //! narrowing kept, [`ServedRows`]), and the read each window of it takes
-//! ([`ServedSpan::read`]).
+//! ([`ServedSpan::read`], and for a file view's codes
+//! [`ServedSpan::points`]).
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -208,10 +209,44 @@ impl ServedSpan {
         })
     }
 
+    /// The span's rows as a file view's code read takes them, however many:
+    /// a range or runs as runs and kept rows at their positions, each
+    /// column's codes read through its probes alone, where a Vortex read of
+    /// a wide range would decode every column of it.
+    #[cfg(feature = "file-io")]
+    pub(crate) fn points(&self) -> PointRead {
+        match self {
+            ServedSpan::Range(range) => PointRead::Run(range.clone()),
+            ServedSpan::Runs(runs) => PointRead::Runs(runs.runs.to_vec()),
+            ServedSpan::Kept(rows) => PointRead::At(rows.positions.clone()),
+        }
+    }
+
+    /// The reads ([`points`](Self::points)) a stream of `window`-row windows
+    /// of a file view's codes takes the span in, in order: a span read ahead
+    /// a piece at a time ([`pieces`](Self::pieces)), any other a window at a
+    /// time, its runs cut in one walk over them ([`PointRead::batches`]).
+    #[cfg(feature = "file-io")]
+    pub(crate) fn point_batches(
+        &self,
+        window: usize,
+        ahead: usize,
+    ) -> Box<dyn Iterator<Item = PointRead> + Send> {
+        match self {
+            ServedSpan::Range(range) if self.reads_ahead() => {
+                let from = range.start;
+                Box::new(self.pieces(window, ahead).map(move |piece| {
+                    PointRead::Run(from + piece.start as u64..from + piece.end as u64)
+                }))
+            }
+            _ => self.points().batches(window),
+        }
+    }
+
     /// Whether a stream reads the span ahead of its windows: a range past
-    /// the point-read cap, which a Vortex read takes ([`read`](Self::read)).
-    /// Rows read point by point are read a window at a time, as each window
-    /// reads them alone.
+    /// the point-read cap, a read of which costs about the same for a window
+    /// as for several. Kept rows, runs and a shorter range are read a window
+    /// at a time.
     pub(crate) fn reads_ahead(&self) -> bool {
         matches!(self, ServedSpan::Range(range) if !point_sized(range.end - range.start))
     }
@@ -220,8 +255,8 @@ impl ServedSpan {
     /// order (positions in it), each read at once and cut into the windows it
     /// holds: a span read ahead ([`reads_ahead`](Self::reads_ahead)) in
     /// pieces of whole windows growing from one window to at most `ahead`
-    /// rows ([`window_pieces`]), each decoded once for all its windows, as a
-    /// file stream's scan decodes ahead; any other a window a piece.
+    /// rows ([`window_pieces`]), each decoded once for all its windows; any
+    /// other a window a piece.
     pub(crate) fn pieces(
         &self,
         window: usize,

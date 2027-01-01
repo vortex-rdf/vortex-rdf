@@ -17,6 +17,7 @@ use vortex_expr::{Expression, and_collect, eq, get_item, lit, root};
 use crate::error::{Result, VortexRdfError};
 use crate::store::array::named_struct;
 use crate::store::layouts::{Constraints, PatternCodes, QuadPattern};
+use crate::store::scan::file_scans::SplitWork;
 use crate::store::schema::TermCode;
 
 /// The bind-memo scope tag for expressions over the quad table's schema
@@ -90,6 +91,14 @@ impl PushedFilter {
     /// which the reads by id cannot check per row.
     pub(crate) fn eqs(&self) -> Option<&CodeEqs> {
         self.eqs.as_ref()
+    }
+
+    /// What evaluating the filter has each split of the file do.
+    pub(crate) fn split_work(&self) -> SplitWork {
+        match &self.eqs {
+            Some(eqs) => SplitWork::of_codes(eqs.iter().map(|(column, _)| column.as_ref())),
+            None => SplitWork::Light,
+        }
     }
 }
 
@@ -317,6 +326,33 @@ mod tests {
         );
         assert!(pushed.eqs().is_none(), "a term is not a code");
         assert!(PushedFilter::new(lit(false)).terms().is_none());
+    }
+
+    /// What a filter has a split do follows the code columns it compares: the
+    /// predicate's or the graph's alone, or any other or more than one. A
+    /// filter of no code equalities, a string layout's or `lit(false)`, is
+    /// the lightest.
+    #[test]
+    fn a_filters_work_follows_the_columns_it_compares() {
+        let work = |columns: &[&'static str]| {
+            let eqs = columns.iter().map(|&column| (column, Scalar::from(3u32)));
+            PushedFilter::new(eq_conjunction(eqs).unwrap()).split_work()
+        };
+        for columns in [["p"], ["g"]] {
+            assert_eq!(work(&columns), SplitWork::NarrowCodes, "{columns:?}");
+        }
+        for columns in [
+            &["s"][..],
+            &["o"],
+            &["p", "o"],
+            &["p", "g"],
+            &["p", "o", "g"],
+        ] {
+            assert_eq!(work(columns), SplitWork::WideCodes, "{columns:?}");
+        }
+        for filter in [eq(get_item("p", root()), lit("x")), lit(false)] {
+            assert_eq!(PushedFilter::new(filter).split_work(), SplitWork::Light);
+        }
     }
 
     /// A point read fills the equalities from `PIN_POINT_MIN_ROWS` rows.

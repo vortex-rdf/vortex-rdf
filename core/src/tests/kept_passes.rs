@@ -344,6 +344,25 @@ async fn a_kept_window_on_file_widens_its_evaluations_in_flight_until_it_fills()
     );
 }
 
+/// A kept pass over one split runs on the calling task, whatever number of
+/// pieces a window or a capped count cuts it into.
+#[tokio::test]
+async fn a_kept_window_over_one_split_spawns_none_of_its_pieces() {
+    let (_dir, path) = write_chunked_store_file(&kept_quads(), ROWS).await;
+    assert_eq!(open_mapped(&path).await.splits().unwrap().len(), 1);
+    let stores = vec![("on file", VortexRdfStore::from_file(&path).await.unwrap())];
+    let (store, probe, whole) = kept_case(&stores, "on file", "b:").await;
+    let mut rec = Recorder::start();
+    let past = probe.window(0, Some(whole.len() + 1));
+    assert_eq!(probe_rows(store, &past).await, whole);
+    let events = rec.take();
+    let pieces = events
+        .iter()
+        .filter(|event| matches!(event, Event::SplitConsumed(_)));
+    assert!(pieces.count() > 1, "read in pieces");
+    assert!(!events.contains(&Event::SplitSpawned));
+}
+
 /// The rows of each residual piece `rec` saw compared since its last take,
 /// and those of each part a probe's keep pass tested, in order.
 pub(super) fn pieces_and_parts(rec: &mut Recorder) -> (Vec<usize>, Vec<usize>) {

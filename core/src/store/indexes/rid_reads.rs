@@ -271,7 +271,6 @@ async fn read_scanned_row_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::scan::file_scans::read_all_rows;
     use vortex_array::arrays::PrimitiveArray;
 
     /// No run holds no row id: the ids of an empty list of runs are empty,
@@ -380,8 +379,12 @@ mod tests {
         use crate::io::read::scan_all_reader;
         use crate::observe::{Event, Recorder};
         use crate::store::array::{field_as, into_struct_array};
+        use crate::store::scan::file_exprs::QUAD_SCOPE;
+        use crate::store::scan::file_scans::{RowScan, SplitWork};
+        use crate::store::schema::COL_S;
         use crate::store::test_hooks::ForcedLimit;
         use crate::{IndexType, LayoutStrategy};
+        use vortex_expr::{get_item, gt_eq, lit, root};
 
         let rows = 50;
         let quads = crate::tests::modular_quads(rows, 3, 4);
@@ -430,11 +433,16 @@ mod tests {
         // The rid projection both scans share, and the equality filter.
         assert_eq!(file.debug_bound_exprs(), 2);
 
-        // Control: a row scan of the same file goes to the workers, every
-        // split of it.
+        // Control: a filtered row scan of the same file goes to the
+        // workers, every split of it.
+        let scan = file.scan().unwrap();
+        let every_row = gt_eq(get_item(COL_S, root()), lit(0u64));
+        let scope = scan.dtype().unwrap();
+        let every_row = file.bound_exprs().bind(QUAD_SCOPE, &every_row, &scope);
         let splits = file.scan().unwrap().build().unwrap().len();
         assert!(splits > 0);
-        read_all_rows(file.scan().unwrap()).await.unwrap();
+        let scan = RowScan::filtered(scan, every_row.unwrap(), SplitWork::Light);
+        scan.read_all().await.unwrap();
         assert_eq!(spawned.take_count(&Event::SplitSpawned), splits);
     }
 }
