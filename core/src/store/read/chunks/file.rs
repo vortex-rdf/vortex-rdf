@@ -35,9 +35,9 @@ impl VortexRdfStore {
     ) -> Result<CodeChunkStream> {
         let names: Arc<[&'static str]> = Arc::from(names);
         let (scope, read) = match self.streamed_plan::<KeptRows>(base, &names).await? {
-            StreamedPlan::SplitReads(reads) => {
+            StreamedPlan::SplitReads { reads, work } => {
                 let names = Arc::clone(&names);
-                return Ok(cut_each(stream_split_reads(reads), move |kept| {
+                return Ok(cut_each(stream_split_reads(work, reads), move |kept| {
                     let chunks: Box<dyn Iterator<Item = _> + Send> = match kept {
                         KeptRows::Codes(codes) => Box::new(code_batches(codes, batch_rows)),
                         KeptRows::Rows(rows) => {
@@ -76,8 +76,8 @@ impl VortexRdfStore {
         batch_rows: usize,
     ) -> Result<RowChunkStream> {
         match self.streamed_plan::<ArrayRef>(base, columns).await? {
-            StreamedPlan::SplitReads(reads) => {
-                Ok(cut_each(stream_split_reads(reads), move |rows| {
+            StreamedPlan::SplitReads { reads, work } => {
+                Ok(cut_each(stream_split_reads(work, reads), move |rows| {
                     rechunk(rows, batch_rows)
                 }))
             }

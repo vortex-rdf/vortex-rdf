@@ -61,7 +61,7 @@ pub(super) enum MemoryRead<'a> {
 pub(super) enum ServedRead<'a> {
     /// In memory, as a chunk read takes the rows ([`MemoryRead`]).
     Memory(MemoryRead<'a>),
-    /// On file, the plan's rows as it reads them ([`FileServePlan::read`]).
+    /// On file, the plan's rows off its index child.
     #[cfg(feature = "file-io")]
     File {
         file: &'a Arc<NativeStoreFile>,
@@ -72,7 +72,7 @@ pub(super) enum ServedRead<'a> {
 impl VortexRdfStore {
     /// How this view's chunk streams read it in its index's order: the one
     /// place a stream asks whether and how a plan serves the view. On file
-    /// the plan reads its own rows ([`FileServePlan::read`]); in memory, as
+    /// the plan reads its own rows; in memory, as
     /// [`memory_read`](Self::memory_read) decides for a chunk read. `None`
     /// for a view no plan serves.
     pub(super) fn served_read(&self) -> Result<Option<ServedRead<'_>>> {
@@ -123,8 +123,9 @@ impl ServedRead<'_> {
     /// The view's code chunks of `columns`, `batch_rows` rows each, in its
     /// index's order: in memory the base's code columns gathered at each
     /// window of its ids, or its rows read off the component
-    /// ([`component_chunks`]); on file each batch of points read
-    /// straight into code buffers, or each scanned chunk's codes.
+    /// ([`component_chunks`]); on file its rows read through the index's
+    /// probes straight into code buffers, or each chunk's codes of a scan
+    /// under the plan's filter.
     pub(super) fn code_chunks(
         self,
         store: &VortexRdfStore,

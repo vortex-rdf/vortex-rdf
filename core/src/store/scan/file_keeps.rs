@@ -22,7 +22,7 @@ use crate::store::scan::file_filter::{
     SplitFilter, SplitTask, cut_into_pieces, push_kept_ids, selection_split_ranges, split_slices,
     split_starts,
 };
-use crate::store::scan::file_scans::{ScanDriver, split_window};
+use crate::store::scan::file_scans::{ScanDriver, SplitWork, split_window};
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
 use crate::store::schema::RowId;
 use crate::store::view::selection::RowSelection;
@@ -83,6 +83,7 @@ pub(crate) async fn kept_file_rows(
     }
     let bounded = reach != usize::MAX;
     let (mask_selection, ranges) = selection_split_ranges(file, selection)?;
+    let spawn = ScanDriver::for_splits(SplitWork::Heavy, ranges.len()) == ScanDriver::Spawned;
     let ranges: Vec<Range<u64>> = if bounded && cut_into_pieces(reach) {
         growing_pieces(ranges, FIRST_PIECE_ROWS as u64)
             .map(|(_, piece)| piece)
@@ -110,7 +111,6 @@ pub(crate) async fn kept_file_rows(
     let starts = split_starts(&mask_selection, ranges);
     #[cfg(test)]
     file.note(FileCounter::ColumnStreams, tests.len());
-    let spawn = ScanDriver::for_splits(starts.len()) == ScanDriver::Spawned;
     // A split's zones are classed by each tested column's zone checks as
     // the driver takes the split: with a filter, its rows in the zones they
     // rule out are cleared, and a split left with none is dropped unspawned.

@@ -10,10 +10,9 @@ use futures::{FutureExt as _, StreamExt, TryFutureExt as _};
 use vortex_array::ArrayRef;
 use vortex_buffer::Buffer;
 use vortex_error::VortexError;
-use vortex_layout::scan::scan_builder::ScanBuilder;
 
 use crate::error::{Result, VortexRdfError};
-use crate::io::read::{available_parallelism, inline_splits, spawned_splits};
+use crate::io::read::{inline_splits, spawned_splits};
 use crate::observe::observe;
 use crate::store::indexes::PlanRead;
 use crate::store::indexes::serve::{ServeDecode, all_four};
@@ -21,7 +20,9 @@ use crate::store::layouts::{ChunkDecode, ResolvedLayout};
 use crate::store::read::file_plan::{CollectedPlan, FileReadScope, StreamedPlan};
 use crate::store::read::rows::{BaseRead, quad_codes};
 use crate::store::scan::file_reads::{self, KeptRows, MaskedRows};
-use crate::store::scan::file_scans::{ScanDriver, split_window};
+use crate::store::scan::file_scans::{
+    RowScan, SplitWork, collected_splits, split_window, streamed_splits,
+};
 use crate::store::scan::read_plan::ExactRead;
 use crate::store::schema::{QuadColumn, TermCode};
 use crate::store::{FileBase, VortexRdfStore};
@@ -98,12 +99,8 @@ impl VortexRdfStore {
             };
         }
         match self.streamed_plan::<KeptRows>(base, primary).await? {
-            // Each split's mask evaluated as the stream reaches it, under the
-            // split driver.
-            StreamedPlan::SplitReads(reads) => {
-                let spawn = ScanDriver::for_splits(reads.len()) == ScanDriver::Spawned;
-                Ok(self.decoded_split_reads(reads, spawn))
-            }
+            // Each split's mask evaluated as the stream reaches it.
+            StreamedPlan::SplitReads { reads, .. } => Ok(self.decoded_split_reads(reads, mode)),
             StreamedPlan::Exact(scope, read) => self.exact_chunks(scope, read).await,
         }
     }
@@ -145,13 +142,8 @@ impl VortexRdfStore {
     /// masks): point by point as one chunk, read inline (a Dictionary view's
     /// straight into its code buffers, as the bindings' code read reads
     /// them), or else one chunk per split with a match
-    /// ([`MaskedRows::split_reads`]). Those split reads run as every split
-    /// loop does ([`ScanDriver::for_splits`]): spawned onto the tokio runtime
-    /// when there is more than one and a runtime is current, so many splits'
-    /// reads overlap their decodes, where a single split, read inline,
-    /// spares a spawn's latency. Each chunk decodes inside its split's
-    /// read ([`decoded_split_reads`](Self::decoded_split_reads)), whichever
-    /// way the splits run.
+    /// ([`MaskedRows::split_reads`]), decoded inside its split's read
+    /// ([`decoded_split_reads`](Self::decoded_split_reads)).
     async fn masked_chunks<T: ChunkDecode>(&self, masked: &MaskedRows<'_>) -> Result<Chunks<T>> {
         let points = if self.layout.holds_codes() {
             match masked.point_codes().await? {
@@ -170,24 +162,24 @@ impl VortexRdfStore {
         let reads: Vec<_> = (masked.split_reads()?.into_iter())
             .map(|read| read.map_ok(|rows| rows.map(KeptRows::Rows)).boxed())
             .collect();
-        let spawn = ScanDriver::for_splits(reads.len()) == ScanDriver::Spawned;
-        Ok(self.decoded_split_reads(reads, spawn))
+        Ok(self.decoded_split_reads(reads, QuadRead::Collected))
     }
 
     /// The rows of split `reads` (one per split, in split order) decoded into
-    /// chunks of `T`: the reads spawned onto the runtime when `spawn`,
-    /// [`split_window`] in flight, or polled inline. Each chunk decodes
-    /// inside its split's read, from its code buffers where the read read
-    /// them point by point, else from its rows, so spawned splits decode on
-    /// the runtime's workers, a file-backed dictionary's awaiting its window
-    /// reads there; a file-backed chunk of fewer than
+    /// chunks of `T`. A collected read's run spread over the workers from the
+    /// start ([`collected_splits`]); a stream's start on the calling task, so
+    /// that its first chunk waits for its own terms' decode alone, and go on
+    /// over the workers ([`streamed_splits`]). Each chunk
+    /// decodes inside its split's read, from its code buffers where the read
+    /// read them point by point, else from its rows, so spawned splits decode
+    /// on the runtime's workers, a file-backed dictionary's awaiting its
+    /// window reads there; a file-backed chunk of fewer than
     /// [`TASK_DECODE_MIN_ROWS`] rows decodes on the stream.
     fn decoded_split_reads<T: ChunkDecode>(
         &self,
         tasks: Vec<file_reads::SplitRead<KeptRows>>,
-        spawn: bool,
+        mode: QuadRead,
     ) -> Chunks<T> {
-        let window = split_window();
         let file_backed_dictionary =
             matches!(&self.layout, ResolvedLayout::Dictionary(access) if access.is_file_backed());
         let decoding: Vec<_> = tasks
@@ -221,13 +213,13 @@ impl VortexRdfStore {
                 }
             })
             .collect();
-        let rows = if spawn {
-            spawned_splits(decoding, window).left_stream()
-        } else {
-            inline_splits(decoding).right_stream()
+        let splits = match mode {
+            QuadRead::Collected => collected_splits(SplitWork::Heavy, decoding),
+            QuadRead::Streamed => streamed_splits(SplitWork::Heavy, decoding),
         };
         let layout = self.layout.clone();
-        rows.filter_map(|split| future::ready(split.transpose()))
+        splits
+            .filter_map(|split| future::ready(split.transpose()))
             .then(move |chunk| finished_on_stream(&layout, chunk))
             .boxed()
     }
@@ -237,11 +229,11 @@ impl VortexRdfStore {
     /// preparing the scan is the stream's only item, as the masks-first split
     /// reads do. The scan's split futures are driven here
     /// ([`ScanBuilder::build`]): where a tokio runtime is current, every
-    /// split is spawned onto it ([`spawned_splits`]), up to the window
+    /// split is spawned onto it ([`spawned_splits`]), a filter's too (a string
+    /// layout's, or an unlocated served run's), up to the window
     /// Vortex's own scan stream keeps, its concurrency per core; with none
     /// there is nothing to spawn onto, and the splits are polled
-    /// inline ([`inline_splits`]), as the other file reads run
-    /// ([`ScanDriver::for_splits`]). Without a file-backed dictionary the
+    /// inline ([`inline_splits`]). Without a file-backed dictionary the
     /// decode runs inside the split futures (the scan's map function). Under
     /// a file-backed dictionary every chunk passes on undecoded, its compact
     /// code columns, and decodes as the stream reaches it: with a runtime,
@@ -251,11 +243,11 @@ impl VortexRdfStore {
     /// none, on the stream itself, a chunk at a time.
     fn scan_chunks<T: ChunkDecode>(
         &self,
-        scan: ScanBuilder<ArrayRef>,
+        scan: RowScan,
         decoder: impl ChunkDecoder<T>,
     ) -> Result<Chunks<T>> {
         observe!(RowScan);
-        let window = scan.concurrency() * available_parallelism();
+        let scan = scan.into_scan();
         let file_backed_dictionary =
             matches!(&self.layout, ResolvedLayout::Dictionary(access) if access.is_file_backed());
         let in_task = decoder.clone();
@@ -270,7 +262,7 @@ impl VortexRdfStore {
             .build()?;
         let runtime = tokio::runtime::Handle::try_current().is_ok();
         let splits = if runtime {
-            spawned_splits(splits, window).left_stream()
+            spawned_splits(splits, split_window()).left_stream()
         } else {
             inline_splits(splits).right_stream()
         };

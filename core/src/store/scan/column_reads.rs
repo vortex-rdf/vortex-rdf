@@ -3,15 +3,17 @@
 //! ([`read_codes`]) or a piece at a time ([`read_code_pieces`]), ascending
 //! positions ([`take_codes`]), the leaves those span ([`leaves_holding`]),
 //! and which of a set of ids a sorted run of the column lists
-//! ([`listed_in`]); and the pacing of a read made of many of those, over a
-//! stream of code chunks ([`paced`]) or a loop of searches ([`Yields`]). They
-//! know nothing of patterns: a located run reads its tables' columns through
-//! them. A mapped file's segments never keep a read waiting, so the reads of
-//! a long run yield to the runtime every [`YIELD_ROWS`] rows they decode.
+//! ([`listed_in`]); and the pacing of a read made of many, over a stream of
+//! chunks ([`paced`]) or a loop of searches ([`Yields`]). They know nothing
+//! of patterns: a located run reads its tables' columns through them, and a
+//! served view its index's. A mapped file's segments never keep a read
+//! waiting, so the read of a long run yields to the runtime every
+//! [`YIELD_ROWS`] rows it decodes.
 
 use std::ops::Range;
 use std::sync::Arc;
 
+use futures::stream::BoxStream;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use vortex_array::VortexSessionExecute as _;
 use vortex_array::arrays::PrimitiveArray;
@@ -75,12 +77,13 @@ pub(crate) async fn listed_in(
     Ok(Some(kept))
 }
 
-/// Rows of one column a located read decodes between its yields to the
-/// runtime, at most, or the rows one leaf's take decodes when more: a read
-/// of a mapped file's segments never waits, so without them a long run's
-/// read would hold its worker throughout and a cancel raced with it (the
-/// bindings' `blocking::pull`) could land only once it ended. A yield costs
-/// well under a microsecond; decoding this many rows, tens of microseconds.
+/// Rows of one column a run's read decodes between its yields to the
+/// runtime, at most, or the rows one leaf's take decodes when more, and the
+/// rows a [`paced`] stream hands on between its own: a read of a mapped
+/// file's segments never waits, so without them a long run's read would hold
+/// its worker throughout and a cancel raced with it (the bindings'
+/// `blocking::pull`) could land only once it ended. A yield costs well under
+/// a microsecond; decoding this many rows, tens of microseconds.
 const YIELD_ROWS: u64 = 65_536;
 
 /// The rows a located read decodes before it yields: [`YIELD_ROWS`], or what
@@ -124,24 +127,33 @@ impl Yields {
     }
 }
 
-/// `chunks`, which read a file, for a caller that passes over them all: a
-/// chunk is handed on after one yield to the runtime where the rows handed
-/// on since the last reach [`YIELD_ROWS`], so none follows the last chunk.
-/// The read of each chunk counts its own rows from none, so without this a
-/// pass over chunks of a block or less may never yield.
-pub(crate) fn paced(chunks: CodeChunkStream) -> CodeChunkStream {
+/// `chunks`, which read a file on the task that polls them, each of the rows
+/// `rows_of` counts in it, for a reader that may take them all: a chunk is
+/// handed on after one yield to the runtime where the rows handed on since
+/// the last reach [`YIELD_ROWS`], so none follows the last chunk. The read of
+/// each chunk counts its own rows from none, if any, so without this a pass
+/// over chunks of a block or less may never yield.
+pub(crate) fn paced<T: Send + 'static>(
+    chunks: BoxStream<'static, Result<T>>,
+    rows_of: impl Fn(&T) -> usize + Send + 'static,
+) -> BoxStream<'static, Result<T>> {
     stream::try_unfold(
-        (chunks, Yields::new()),
-        |(mut chunks, mut yields)| async move {
-            let Some(columns) = chunks.try_next().await? else {
+        (chunks, Yields::new(), rows_of),
+        |(mut chunks, mut yields, rows_of)| async move {
+            let Some(chunk) = chunks.try_next().await? else {
                 return Ok(None);
             };
             yields.pace().await;
-            yields.count(columns.first().map_or(0, Buffer::len) as u64);
-            Ok(Some((columns, (chunks, yields))))
+            yields.count(rows_of(&chunk) as u64);
+            Ok(Some((chunk, (chunks, yields, rows_of))))
         },
     )
     .boxed()
+}
+
+/// [`paced`] over chunks of code columns, a buffer a column.
+pub(crate) fn paced_codes(chunks: CodeChunkStream) -> CodeChunkStream {
+    paced(chunks, |columns| columns.first().map_or(0, Buffer::len))
 }
 
 /// The codes of `column` at `rows`, a run of any length: each leaf it spans

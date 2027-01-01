@@ -148,15 +148,18 @@ override_hook! {
     /// would be.
     ROW_ID_BASE: RowId, row_id_base, RowIdBase;
 
-    /// While alive, this thread's split loops, row scans and filter
-    /// evaluations alike, run inline up to `limit` splits and spawn above it,
-    /// in place of the production limit.
+    /// While alive, this thread's loops over a filter's splits run inline up
+    /// to `limit` splits, in place of the most that each work is run inline
+    /// for (`SplitWork`), and spawn above it: a stream from its second split
+    /// on, unless that is the last, any other loop from the first. A row
+    /// scan without a filter spawns none whatever the limit.
     SPLIT_LIMIT: usize, forced_split_limit, ForcedLimit;
 
     /// While alive, this thread's in-memory chunk streams (`quads`,
     /// `shared_quad_chunks`, the N-Triples/N-Quads export) hold at most
-    /// `rows` rows a chunk, and its in-memory served code and row streams
-    /// read at most `rows` rows ahead, in place of the production cap.
+    /// `rows` rows a chunk, and its served streams that read their index
+    /// ahead (code and row streams in memory, code streams on file) read at
+    /// most `rows` rows ahead, in place of the production cap.
     CHUNK_ROWS: usize, forced_chunk_rows, ForcedChunkRows;
 
     /// While alive, this thread's reads of located rows read at most `rows`

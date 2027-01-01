@@ -21,11 +21,9 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use vortex_array::ArrayRef;
 use vortex_buffer::Buffer;
 use vortex_expr::root;
 use vortex_functions::expr::select;
-use vortex_layout::scan::scan_builder::ScanBuilder;
 
 use crate::error::Result;
 use crate::observe::observe;
@@ -35,6 +33,7 @@ use crate::store::read::rows::{BaseRead, quad_codes};
 use crate::store::scan::file_exprs::{self, CodeEqs, PushedFilter};
 use crate::store::scan::file_filter;
 use crate::store::scan::file_reads::{self, KeptRead, MaskedRows, SplitRead};
+use crate::store::scan::file_scans::{RowScan, SplitWork};
 use crate::store::scan::read_plan::ExactRead;
 use crate::store::schema::TermCode;
 use crate::store::view::selection::RowSelection;
@@ -55,7 +54,11 @@ pub(in crate::store) enum CollectedPlan<'a> {
 pub(in crate::store) enum StreamedPlan<'a, R> {
     /// A pending filter's masks evaluated a split at a time as the stream
     /// reaches the split, each split's kept rows read after its mask.
-    SplitReads(Vec<SplitRead<R>>),
+    SplitReads {
+        reads: Vec<SplitRead<R>>,
+        /// What the filter has each of them do.
+        work: SplitWork,
+    },
     /// Rows by id (a window's kept masks read by their ids), or the
     /// restricted scan.
     Exact(FileReadScope<'a>, ExactRead),
@@ -103,7 +106,8 @@ impl VortexRdfStore {
             observe!(MasksFirstStream);
             let reads =
                 file_reads::masks_first_split_reads(scope.file, filter, &scope.selection, columns)?;
-            return Ok(StreamedPlan::SplitReads(reads));
+            let work = filter.split_work();
+            return Ok(StreamedPlan::SplitReads { reads, work });
         }
         Ok(StreamedPlan::Exact(scope, read))
     }
@@ -246,7 +250,7 @@ impl FileReadScope<'_> {
     /// filter for the pattern components no index resolved, and its row
     /// selection for those one did. The scan decodes the projected columns
     /// and the columns the filter references.
-    pub(in crate::store) fn scan(&self) -> Result<ScanBuilder<ArrayRef>> {
+    pub(in crate::store) fn scan(&self) -> Result<RowScan> {
         let mut scan = self.file.scan()?;
         // Filters and projections bind against the scan's scope (the root
         // dtype), so it is read before the projection replaces it. Binding
@@ -259,11 +263,15 @@ impl FileReadScope<'_> {
             &select(self.columns, root()),
             &scope,
         )?);
-        if let Some(f) = self.filter {
-            observe!(FilteredScan);
-            scan = scan.with_filter(memo.bind(file_exprs::QUAD_SCOPE, f.expr(), &scope)?);
-        }
-        Ok(self.selection.restrict_scan(scan))
+        let scan = self.selection.restrict_scan(scan);
+        Ok(match self.filter {
+            Some(filter) => {
+                observe!(FilteredScan);
+                let bound = memo.bind(file_exprs::QUAD_SCOPE, filter.expr(), &scope)?;
+                RowScan::filtered(scan, bound, filter.split_work())
+            }
+            None => RowScan::plain(scan),
+        })
     }
 }
 

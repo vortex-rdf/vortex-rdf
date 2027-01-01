@@ -1,6 +1,7 @@
 //! [`FileServePlan`]: a resolved file view's quads read out of the serving
-//! index child's own columns, its located run by row range (or point by
-//! point when small), else under the pushed-down term-equality filter.
+//! index child's own columns, its located run through the child's chunk
+//! probes (its codes at any width, its rows when few) or by row range, else
+//! under the pushed-down term-equality filter.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -23,8 +24,10 @@ use crate::store::SortOrder;
 use crate::store::indexes::{COL_RID, LazyRowIds, base_rows};
 use crate::store::persist::native_file::{ChildReader, NativeStoreFile};
 use crate::store::read::chunks::extract_codes;
-use crate::store::scan::file_reads::{ReadRows, component_point_rows, component_point_values};
-use crate::store::scan::file_scans::read_all_rows;
+use crate::store::scan::file_reads::{
+    ReadRows, component_point_rows, component_point_values, component_run_codes,
+};
+use crate::store::scan::file_scans::RowScan;
 use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, TermCode};
 
 mod keep;
@@ -36,10 +39,10 @@ pub(crate) use scan::PlanRead;
 
 /// An index's serving plan for a file-backed view: the matched rows are those
 /// where every `(column, value)` term equality holds, a contiguous run of
-/// the index child that its sort order clusters, read by a scan of that run
-/// when the resolution located it, else by a scan pushing the equalities
-/// down as a zone-prunable filter, instead of scattering row-id reads across
-/// the primary columns.
+/// the index child that its sort order clusters, read there when the
+/// resolution located it, else by a scan pushing the equalities down as a
+/// zone-prunable filter, instead of scattering row-id reads across the
+/// primary columns.
 ///
 /// The file-backed half of the serving path (see the `serve` module docs;
 /// [`InMemoryServePlan`] is the in-memory half). `FileBase` carries only this
@@ -67,9 +70,10 @@ pub(crate) struct FileServePlan {
     /// reader's work serves them all ([`PlanCells`]): one allocation a plan.
     cells: Arc<PlanCells>,
     /// The child rows of the match's run, when the resolution located them
-    /// by chunk probes: exactly the constrained rows, letting a small run be
-    /// point-read and a wide one scanned by range ([`Self::read`]) instead of
-    /// filtered. `None` when unlocated, or when a constraint the location did
+    /// by chunk probes: exactly the constrained rows, letting their codes and
+    /// a small run's rows be read through the probes and a wide run's rows
+    /// be scanned by range ([`Self::read`]) instead of filtered. `None` when
+    /// unlocated, or when a constraint the location did
     /// not cover would make the range over-approximate.
     run: Option<Range<u64>>,
     /// The keys' run an unlocated run lies in, when the resolution located
@@ -110,11 +114,10 @@ impl FileServePlan {
     /// rows where every `constraints` equality holds: its `searched` leading
     /// keys, whose run of child rows the resolution `located` unless it
     /// declined, then its residual terms. A located run no residual term
-    /// filters is exactly the plan's rows, read by point reads (a small run)
-    /// or a range-restricted scan split across the workers (a wide one; see
-    /// [`Self::read`]); any other run is unlocated, read by a pushed-down
-    /// scan filtered to the equalities, over the keys' run when located
-    /// ([`RunBound`]).
+    /// filters is exactly the plan's rows, read through the child's probes
+    /// ([`Self::code_columns`]) or as [`Self::read`] has it; any other run
+    /// is unlocated, read by a pushed-down scan filtered to the equalities,
+    /// over the keys' run when located ([`RunBound`]).
     pub(in crate::store::indexes) fn new(
         decode: ServeDecode,
         child: ChildReader,
@@ -229,8 +232,9 @@ impl FileServePlan {
     /// order: point by point through the child's cached chunk probes, kept
     /// rows at their positions and runs as runs (a long one whole, short
     /// ones at their rows), or, where a probe declines (a string column), by
-    /// a scan of those rows (Vortex's row-indices selection), which reads
-    /// only the child's chunks that hold them.
+    /// a scan of those rows, one run by its row range and any others selected
+    /// (Vortex's row indices), which reads only the child's chunks that hold
+    /// them.
     pub(crate) async fn columns_at(
         &self,
         file: &NativeStoreFile,
@@ -243,23 +247,28 @@ impl FileServePlan {
             rows.observe_runs();
             return Ok(read);
         }
+        let scan = self.child.scan(columns)?;
+        // One run, which may be a wide one, needs no list of its positions.
+        if let Some([run]) = rows.runs() {
+            observe!(ServedPositionsScanned(run.clone()));
+            return RowScan::plain(scan.with_row_range(run.clone()))
+                .read_all()
+                .await;
+        }
         // The scan is bounded to the positions' span as well as selected at
         // them: without a row range, Vortex plans the splits of dense
         // positions over the whole child, every chunk of every column read.
         let positions = rows.positions();
+        observe!(ServedPositionsListed(positions.len()));
         let span = match (positions.first(), positions.last()) {
             (Some(&first), Some(&last)) => first..last + 1,
             _ => 0..0,
         };
         observe!(ServedPositionsScanned(span.clone()));
         let positions = vortex_scan::strict_sorted_buffer::StrictSortedBuffer::try_new(positions)?;
-        read_all_rows(
-            self.child
-                .scan(columns)?
-                .with_row_range(span)
-                .with_row_indices(positions),
-        )
-        .await
+        RowScan::plain(scan.with_row_range(span).with_row_indices(positions))
+            .read_all()
+            .await
     }
 
     /// The child's rows `rows` (not none), in their order: the quad's
@@ -285,7 +294,8 @@ impl FileServePlan {
         match read {
             RowsRead::Points(rows) => self.columns_at(file, columns, &rows).await,
             RowsRead::VortexRange(range) => {
-                read_all_rows(self.child.scan(columns)?.with_row_range(range)).await
+                let scan = self.child.scan(columns)?.with_row_range(range);
+                RowScan::plain(scan).read_all().await
             }
         }
     }
@@ -389,11 +399,13 @@ impl FileServePlan {
 
     /// The served rows' four [`TermCode`] columns, read off the index child's
     /// own columns: the file counterpart of
-    /// [`InMemoryServePlan::code_columns`], read as the plan reads its rows
-    /// ([`read`](Self::read)): rows taken point by point straight into code
-    /// buffers ([`point_codes`](Self::point_codes)), else their chunk, or
-    /// the plan's scan read whole. Rows come back in the index's order, as
-    /// the served streams read them.
+    /// [`InMemoryServePlan::code_columns`]. Rows known without reading
+    /// ([`span`](Self::span)) are read however many they are as
+    /// [`codes_at`](Self::codes_at) reads them, where the scan
+    /// [`read`](Self::read) plans for the quads of a wide run would decode
+    /// every column of it; an unlocated run's by the plan's scan under its
+    /// filter. Rows come back in the index's order, as the served streams
+    /// read them.
     ///
     /// Under a Dictionary decode layout only ([`ServeDecode::decodes_codes`]):
     /// the string layouts' copies hold terms, not codes.
@@ -403,19 +415,23 @@ impl FileServePlan {
         &self,
         file: &NativeStoreFile,
     ) -> Result<[Buffer<TermCode>; 4]> {
-        match self.read()? {
-            PlanRead::Points(rows) => {
+        match self.span() {
+            Some(span) => {
+                let rows = span.points();
                 let codes = self.codes_at(file, &rows, &QuadColumn::ALL).await?;
                 Ok(all_four(codes))
             }
-            PlanRead::Scan(scan) => self.decode.chunk_code_columns(&read_all_rows(scan).await?),
+            None => {
+                let rows = self.filtered_scan()?.read_all().await?;
+                self.decode.chunk_code_columns(&rows)
+            }
         }
     }
 
     /// The code columns `columns` of the child rows `rows` (rows of the
-    /// view's run, not none), in their order: point by point straight into
-    /// code buffers ([`point_codes`](Self::point_codes)), else off the rows'
-    /// chunk.
+    /// view's run, not none), in their order: through the child's chunk
+    /// probes straight into code buffers
+    /// ([`point_codes`](Self::point_codes)), else off the rows' chunk.
     pub(crate) async fn codes_at(
         &self,
         file: &NativeStoreFile,
@@ -429,14 +445,16 @@ impl FileServePlan {
     }
 
     /// The code columns `columns` of the child rows `rows` (rows of the
-    /// view's run), in their order, read point by point through the child's
-    /// chunk probes straight into code buffers, kept rows at their positions
-    /// and runs by their lengths
+    /// view's run), in their order, read through the child's chunk probes
+    /// straight into code buffers, with no chunk built: one run whole,
+    /// whatever its length ([`component_run_codes`]), several by their
+    /// lengths
     /// ([`ColumnChunks::values_in`](vortex_rdf_encoded_search::ColumnChunks::values_in)),
-    /// with no chunk built: only the columns the plan's terms do not pin are
-    /// read, and the pinned ones filled with their codes
-    /// ([`ServedKeys::fill_pinned`]). `None` declines (a column or chunk
-    /// without a probe): the caller reads the rows' chunk.
+    /// and kept rows at their positions. Only the columns the plan's terms do
+    /// not pin are read, and the pinned ones filled with their codes
+    /// ([`ServedKeys::fill_pinned`]). `None` declines (a column without
+    /// probes, or a chunk without one under several runs or kept rows): the
+    /// caller reads the rows' chunk.
     async fn point_codes(
         &self,
         file: &NativeStoreFile,
@@ -446,11 +464,22 @@ impl FileServePlan {
         let read: Vec<&'static str> = (self.keys.unpinned(columns).into_iter())
             .map(QuadColumn::name)
             .collect();
-        // The rows as the reads take them, counted by their plan.
-        let planned = read_rows(rows);
-        let len = planned.len();
-        let Some(values) = component_point_values(file, self.child.name, &read, planned).await?
-        else {
+        let component = self.child.name;
+        let (codes, len) = match rows.runs() {
+            Some([run]) => (
+                component_run_codes(file, component, &read, run.clone()).await?,
+                (run.end - run.start) as usize,
+            ),
+            _ => {
+                // The rows as the reads take them, counted by their plan.
+                let planned = read_rows(rows);
+                let len = planned.len();
+                let values = component_point_values(file, component, &read, planned).await?;
+                let codes = values.map(|values| values.into_iter().map(Buffer::from).collect());
+                (codes, len)
+            }
+        };
+        let Some(codes) = codes else {
             return Ok(None);
         };
         if !read.is_empty() {
@@ -458,7 +487,7 @@ impl FileServePlan {
         }
         observe!(ServedCodesRead(read));
         observe!(PointCodesRead(len));
-        Ok(Some(self.keys.fill_pinned(columns, values, len)))
+        Ok(Some(self.keys.fill_pinned(columns, codes, len)))
     }
 }
 

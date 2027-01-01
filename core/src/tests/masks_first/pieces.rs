@@ -143,6 +143,28 @@ async fn a_window_stops_at_the_piece_that_fills_it() {
     }
 }
 
+/// Whether a fold that may stop early spreads over the workers goes by the
+/// splits its rows make, whatever number of pieces it cuts them into.
+#[tokio::test]
+async fn a_fold_of_pieces_spreads_by_its_splits() {
+    use crate::store::test_hooks::ForcedLimit;
+
+    let (_dir, store) = pieces_store().await;
+    let view = matched_view(&store, None, Some(&iri("pm")), None, None).await;
+    let n = view.size().await.unwrap();
+    // The first split in two pieces, the second whole.
+    let pieces = 3;
+    let splits = PIECES_SPLITS as usize;
+    for (limit, spawned) in [(splits, 0), (splits - 1, pieces)] {
+        let _limit = ForcedLimit::set(limit);
+        let mut rec = Recorder::start();
+        assert_eq!(view.size_capped(n + 1).await.unwrap(), n);
+        let tag = format!("up to {limit} splits inline");
+        assert_eq!(rec.count(&Event::SplitSpawned), spawned, "{tag}");
+        assert_eq!(consumed_ranges(&mut rec).len(), pieces, "{tag}");
+    }
+}
+
 /// A window of fewer rows than a zone that finds fewer matches than its
 /// limit has evaluated every split, the first in pieces. It keeps the masks,
 /// one a split, the pieces of the first joined, and reads the plain view's

@@ -6,8 +6,8 @@ use std::borrow::Borrow;
 use std::ops::{BitAnd, Range};
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
-use futures::{FutureExt as _, StreamExt, stream};
+use futures::future::{self, BoxFuture};
+use futures::{FutureExt as _, StreamExt, TryStreamExt as _, stream};
 use vortex_buffer::Buffer;
 use vortex_expr::forms::conjuncts;
 use vortex_expr::{BoundExpression, Expression};
@@ -20,7 +20,9 @@ use crate::io::read::{available_parallelism, spawned_splits};
 use crate::observe::observe;
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::scan::file_exprs::{PushedFilter, QUAD_SCOPE};
-use crate::store::scan::file_scans::{ScanDriver, split_window, strict_ids};
+use crate::store::scan::file_scans::{
+    ScanDriver, SplitWork, collected_splits, split_window, strict_ids,
+};
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
 use crate::store::scan::read_plan::ids_by_split;
 use crate::store::schema::RowId;
@@ -200,21 +202,26 @@ pub(super) fn selection_split_ranges(
 /// its count, [`split_count`]) fed to `step` with the split's index among
 /// the ranges, until it answers `false`: the early-exit twin of
 /// [`count_matching_rows`]' loop, behind [`split_masks_until`],
-/// [`first_matching_rows`] and [`count_matching_rows_capped`]. A fold that
-/// stops at `want` matches, fewer than one piece holds
-/// ([`cut_into_pieces`]), evaluates the splits in [`growing_pieces`], so
-/// matches found in the first rows do not wait for the rest of their split;
-/// `step` then gets each piece. The splits' pieces run as every split
-/// loop's do ([`ScanDriver::for_splits`]): spawned onto the runtime from two
-/// splits up, inline for one. Either way a few (the available
-/// parallelism, at least two) run ahead of the consumer, so the I/O
-/// overlaps; whatever is in flight past the exit is dropped unread, a
-/// spawned piece aborted with its task.
+/// [`first_matching_rows`] and [`count_matching_rows_capped`].
+///
+/// A fold that may stop at `want` matches runs on the calling task over as
+/// many splits as the lightest work does ([`SplitWork::Light`]), and spawned
+/// over more, a few splits (the available parallelism, at least two) ahead
+/// of the consumer, so the I/O overlaps; whatever is in flight past the exit
+/// is dropped unread, a spawned evaluation aborted with its task. Where it
+/// wants fewer matches than one piece holds ([`cut_into_pieces`]), it
+/// evaluates the splits in [`growing_pieces`], so matches found in the first
+/// rows do not wait for the rest of their split; `step` then gets each
+/// piece, and the splits alone, not their pieces, count for where they run.
+/// A fold that wants as many matches as there are rows to evaluate cannot
+/// stop before the last of them: it runs as the loops that need every split
+/// do, by the `work` its `answer` has for each ([`ScanDriver::for_splits`]),
+/// [`split_window`] in flight.
 async fn fold_filter_splits_ordered<T, A, AFut, F>(
     filter: &Arc<SplitFilter>,
     (mask_selection, ranges): (Selection, Vec<Range<u64>>),
     want: usize,
-    answer: A,
+    (work, answer): (SplitWork, A),
     mut step: F,
 ) -> Result<()>
 where
@@ -225,15 +232,20 @@ where
 {
     let splits = ranges.len();
     let pieces: Vec<(usize, Range<u64>)> = if cut_into_pieces(want) {
-        growing_pieces(ranges.iter().cloned(), FIRST_PIECE_ROWS as u64).collect()
+        growing_pieces(ranges, FIRST_PIECE_ROWS as u64).collect()
     } else {
         ranges.into_iter().enumerate().collect()
     };
     let (split_of, ranges): (Vec<usize>, Vec<Range<u64>>) = pieces.into_iter().unzip();
     let starts = split_starts(&mask_selection, ranges);
+    let rows: usize = starts.iter().map(|(start, _)| start.true_count()).sum();
+    let (work, lookahead) = if want >= rows {
+        (work, split_window())
+    } else {
+        (SplitWork::Light, available_parallelism().max(2))
+    };
     let tasks = filter_split_tasks(filter, starts, answer);
-    let lookahead = available_parallelism().max(2);
-    let mut results = match ScanDriver::for_splits(splits) {
+    let mut results = match ScanDriver::for_splits(work, splits) {
         ScanDriver::Inline => stream::iter(tasks).buffered(lookahead).left_stream(),
         ScanDriver::Spawned => spawned_splits(tasks, lookahead).right_stream(),
     };
@@ -328,9 +340,10 @@ pub(crate) async fn split_masks_until(
     }
     let mut found = 0usize;
     let mut last_split = None;
+    let answer = (filter.split_work(), split_mask);
     let filter = SplitFilter::new(file, filter, selection)?;
     let ranges = selection_split_ranges(file, selection)?;
-    fold_filter_splits_ordered(&filter, ranges, want, split_mask, |mask, range, split| {
+    fold_filter_splits_ordered(&filter, ranges, want, answer, |mask, range, split| {
         found = found.saturating_add(mask.true_count());
         match masks.last_mut() {
             // The next piece of the split the last mask holds.
@@ -374,9 +387,10 @@ pub(crate) async fn first_matching_rows(
     if want == 0 {
         return Ok(Buffer::from(ids));
     }
+    let answer = (filter.split_work(), split_mask);
     let filter = SplitFilter::new(file, filter, selection)?;
     let ranges = selection_split_ranges(file, selection)?;
-    fold_filter_splits_ordered(&filter, ranges, want, split_mask, |mask, range, _| {
+    fold_filter_splits_ordered(&filter, ranges, want, answer, |mask, range, _| {
         push_kept_ids(&mut ids, &mask, range);
         ids.len() < want
     })
@@ -399,7 +413,8 @@ pub(crate) async fn count_matching_rows_capped(
     }
     let filter = SplitFilter::new(file, filter, selection)?;
     let ranges = filter.count_ranges(file, selection).await?;
-    fold_filter_splits_ordered(&filter, ranges, cap, split_count, |matched, _, _| {
+    let answer = (SplitWork::Heavy, split_count);
+    fold_filter_splits_ordered(&filter, ranges, cap, answer, |matched, _, _| {
         count += matched;
         count < cap
     })
@@ -412,10 +427,8 @@ pub(crate) async fn count_matching_rows_capped(
 /// only the filter's columns are read, no column is projected, and a zone
 /// its size or record counts is not read, the splits cut at zone starts so
 /// that none cuts a zone a record counts ([`SplitFilter::count_ranges`]).
-/// Up to [`split_window`] splits are
-/// in flight, spawned onto the runtime's workers from two splits up
-/// ([`ScanDriver::for_splits`]), so the evaluations run on as
-/// many cores.
+/// From two splits up they are spawned onto the runtime's workers
+/// ([`collected_splits`]), so the evaluations run on as many cores.
 pub(crate) async fn count_matching_rows(
     file: &NativeStoreFile,
     filter: &PushedFilter,
@@ -423,21 +436,11 @@ pub(crate) async fn count_matching_rows(
 ) -> Result<usize> {
     let filter = SplitFilter::new(file, filter, selection)?;
     let (mask_selection, ranges) = filter.count_ranges(file, selection).await?;
-    let splits = ranges.len();
     let starts = split_starts(&mask_selection, ranges);
     let tasks = filter_split_tasks(&filter, starts, split_count);
-    let concurrency = split_window();
-    let mut results = match ScanDriver::for_splits(splits) {
-        ScanDriver::Inline => stream::iter(tasks)
-            .buffer_unordered(concurrency)
-            .left_stream(),
-        ScanDriver::Spawned => spawned_splits(tasks, concurrency).right_stream(),
-    };
-    let mut count = 0;
-    while let Some(r) = results.next().await {
-        count += r?.0;
-    }
-    Ok(count)
+    collected_splits(SplitWork::Heavy, tasks)
+        .try_fold(0, |count, (matched, _)| future::ready(Ok(count + matched)))
+        .await
 }
 
 /// The zone-map envelope of `filter`: the contiguous row range outside which

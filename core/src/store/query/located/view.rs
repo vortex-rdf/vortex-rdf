@@ -4,8 +4,8 @@
 //! whole store), reads them as a probe reads its located run, through the
 //! quad table's chunk probes, only the columns asked (`column.rs`): a stream
 //! a block of rows a pull, the one-shot read the whole run at once. On file
-//! the reads run on the polling task, yielding to the runtime between blocks
-//! of a long run's rows (`scan/column_reads.rs`); in memory they read
+//! they run on the polling task, the one-shot read of a long run yielding to
+//! the runtime as it goes (`scan/column_reads.rs`); in memory they read
 //! columns that stay encoded. Every position of the run is the view's, so
 //! the run checks nothing and its blocks are cut from its positions unread.
 

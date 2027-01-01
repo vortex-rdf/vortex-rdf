@@ -419,13 +419,13 @@ impl VortexRdfStore {
 
     /// `chunks` of this store's codes for a pass over them all: on file they
     /// yield to the runtime between blocks of rows
-    /// ([`paced`](crate::store::scan::column_reads::paced)); in memory they
-    /// are as they come, and a read of them never suspends.
+    /// ([`paced_codes`](crate::store::scan::column_reads::paced_codes)); in
+    /// memory they are as they come, and a read of them never suspends.
     fn paced(&self, chunks: CodeChunkStream) -> CodeChunkStream {
         match &self.quads.backend {
             Backend::InMemory(_) => chunks,
             #[cfg(feature = "file-io")]
-            Backend::File(_) => crate::store::scan::column_reads::paced(chunks),
+            Backend::File(_) => crate::store::scan::column_reads::paced_codes(chunks),
         }
     }
 

@@ -9,11 +9,12 @@
 //! The plans are typed by backend, as only the acquisition of the matched
 //! columns differs: [`InMemoryServePlan`] slices the matched run of an
 //! in-memory component, and [`FileServePlan`] (in `file.rs`, its scans in
-//! `file/scan.rs`) scans the index child, its located run by row range, else
-//! under a pushed-down term-equality filter. Each backend's base
-//! (`MemoryBase`, `FileBase`) carries only its own plan type, and both plans
-//! decode through [`ServeDecode`] and read as [`RowsRead`] decides, so the
-//! choice between point reads and one Vortex read is shared.
+//! `file/scan.rs`) reads the index child, its located run through the child's
+//! probes or by row range, else under a pushed-down term-equality filter.
+//! Each backend's base (`MemoryBase`, `FileBase`) carries only its own plan
+//! type. Both plans decode through [`ServeDecode`] and choose between point
+//! reads and one Vortex read as [`RowsRead`] decides, but for the codes of a
+//! file's located run, which the probes read whatever its length.
 //!
 //! A plan reproduces exactly the view's rows: the run the resolution's row
 //! ids name, or the part of it a window, keep, partition or chained match

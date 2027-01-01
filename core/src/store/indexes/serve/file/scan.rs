@@ -1,7 +1,8 @@
-//! How a [`FileServePlan`] reads its rows ([`PlanRead`]): point by point,
-//! or by one Vortex scan of the child under the plan's projection, bound on
-//! first use with its filter: a located range's scan split across the
-//! workers, or an unlocated run's scan under the filter.
+//! How a [`FileServePlan`] reads its rows ([`PlanRead`]), for its quads and
+//! its row chunks: point by point, or by one Vortex scan of the child under
+//! the plan's projection, bound on first use with its filter: a located
+//! range's scan cut into splits, or an unlocated run's scan under the
+//! filter, which its codes are read by too.
 
 use std::ops::Range;
 
@@ -17,6 +18,7 @@ use crate::session::VORTEX_SESSION;
 use crate::store::indexes::get_or_try_init;
 use crate::store::indexes::serve::{PointRead, RowsRead};
 use crate::store::scan::file_exprs::eq_conjunction;
+use crate::store::scan::file_scans::{RowScan, SplitWork};
 use crate::store::schema::PRIMARY_COLUMNS;
 
 /// How a [`FileServePlan`] reads the view's rows, decided once from what it
@@ -29,9 +31,10 @@ pub(crate) enum PlanRead {
     /// or the runs a keep's searches found, or a located range a point read
     /// takes, each run whole ([`PointRead`]).
     Points(PointRead),
-    /// A wider located range by row range, split across the workers, or an
-    /// unlocated run under the plan's filter.
-    Scan(ScanBuilder<ArrayRef>),
+    /// A wider located range by row range, in splits a decode of its quads
+    /// spreads over the workers, or an unlocated run under the plan's
+    /// filter.
+    Scan(RowScan),
 }
 
 /// The fewest rows a located run's scan split carries: below this the
@@ -65,7 +68,7 @@ impl FileServePlan {
     /// [`projection`](Self::projection) is. A serve plan always carries at
     /// least one constraint (the resolved lead component), and a bound at
     /// least one residual term, so the conjunction is never empty.
-    pub(super) fn filter(&self) -> Result<BoundExpression> {
+    fn filter(&self) -> Result<BoundExpression> {
         get_or_try_init(&self.cells.filter, || {
             let filter = eq_conjunction(self.tested().iter().cloned())
                 .expect("a serve plan tests at least one column");
@@ -73,28 +76,45 @@ impl FileServePlan {
         })
     }
 
-    /// How the plan reads the view's rows, decided once from what it covers
-    /// ([`RowsRead`]): the kept rows, or a located range a point read takes,
-    /// point by point; a wider located range by row range, split across the
-    /// workers (`run_split_rows`); an unlocated run under the plan's filter.
-    /// A scan's plan is bound before the read starts, so a bind failure fails
-    /// this call rather than the read; rows read point by point bind nothing
-    /// of the plan's.
+    /// What evaluating the plan's filter has each split of the child do: a
+    /// Dictionary copy's compares codes, a string copy's terms in splits of
+    /// fewer rows.
+    fn split_work(&self) -> SplitWork {
+        if self.decode.decodes_codes() {
+            SplitWork::of_codes(self.tested().iter().map(|&(column, _)| column))
+        } else {
+            SplitWork::Light
+        }
+    }
+
+    /// `scan` of the child under the plan's [`filter`](Self::filter).
+    pub(super) fn under_filter(&self, scan: ScanBuilder<ArrayRef>) -> Result<RowScan> {
+        Ok(RowScan::filtered(scan, self.filter()?, self.split_work()))
+    }
+
+    /// How the plan reads the view's rows for its quads and its row chunks,
+    /// decided once from what it covers ([`RowsRead`]): the kept rows, or a
+    /// located range a point read takes, point by point; a wider located
+    /// range by row range, in splits of `run_split_rows`; an unlocated run
+    /// under the plan's filter. Its codes need no scan of a located range,
+    /// however wide ([`code_columns`](Self::code_columns)). A scan's plan is
+    /// bound before the read starts, so a bind failure fails this call
+    /// rather than the read; rows read point by point bind nothing of the
+    /// plan's.
     ///
     /// The range is split by row count, about two splits per worker
     /// (`run_split_rows`): the child's natural splits are its leaf chunks,
     /// which cluster a run into one split however wide it is, where row
-    /// splits spread the run's reads over the workers. A stream of the
-    /// view's quads (`quads()`, through Vortex's own scan stream) spawns its
-    /// splits where a runtime runs, and decodes inside each split's task
-    /// under every layout but a file-backed dictionary's: there the chunks
-    /// leave their tasks as codes and decode two at a time ahead of the
-    /// consumer (`scan_chunks`). A code read drives the splits as
-    /// `ScanDriver::for_splits` says: spawned onto the runtime from two
-    /// splits up, so a wide run's reads spread over the workers, and inline
-    /// for one. No filter rides along a located run: its range is exactly
-    /// the constrained rows (the same fact `size` and the point reads rely
-    /// on).
+    /// splits spread the decode of the run's quads over the workers, its
+    /// first quads waiting for the first split's alone. A read of the view's
+    /// quads spawns its splits where a runtime runs, and decodes inside each
+    /// split's task under every layout but a file-backed dictionary's: there
+    /// the chunks leave their tasks as codes and decode two at a time ahead
+    /// of the consumer (`scan_chunks`). A stream of its row chunks, which
+    /// decodes nothing in the splits, runs them on the calling task
+    /// ([`RowScan`]). No filter rides along a located run: its range is
+    /// exactly the constrained rows (the same fact `size` and the point
+    /// reads rely on).
     pub(crate) fn read(&self) -> Result<PlanRead> {
         let Some(span) = self.span() else {
             return Ok(PlanRead::Scan(self.filtered_scan()?));
@@ -110,7 +130,7 @@ impl FileServePlan {
                     .with_projection(projection)
                     .with_row_range(range)
                     .with_split_by(SplitBy::RowCount(split_rows));
-                PlanRead::Scan(scan)
+                PlanRead::Scan(RowScan::plain(scan))
             }
         })
     }
@@ -127,18 +147,49 @@ impl FileServePlan {
     /// within a [`RunBound`] filters on its residual terms alone.
     ///
     /// [`RunBound`]: super::RunBound
-    fn filtered_scan(&self) -> Result<ScanBuilder<ArrayRef>> {
-        Ok(self
-            .child_scan()
+    pub(crate) fn filtered_scan(&self) -> Result<RowScan> {
+        let scan = (self.child_scan())
             .with_projection(self.projection()?)
-            .with_filter(self.filter()?)
-            .with_row_range(self.run_bound()))
+            .with_row_range(self.run_bound());
+        self.under_filter(scan)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The filter an unlocated run is scanned under compares the codes of
+    /// its residual graph in a Dictionary copy, and terms in a string copy,
+    /// whose splits hold fewer rows.
+    #[tokio::test]
+    async fn an_unlocated_runs_filter_weighs_what_it_compares() {
+        use oxrdf::{GraphName, NamedNode};
+
+        use crate::store::{IndexType, LayoutStrategy, VortexRdfStore};
+        use crate::tests::{modular_quads, write_store_file};
+
+        let p2 = NamedNode::new("http://example.org/p2").unwrap();
+        let mut quads = modular_quads(700, 7, 11);
+        for quad in quads.iter_mut().step_by(3) {
+            quad.graph_name = p2.clone().into();
+        }
+        for (layout, work) in [
+            (LayoutStrategy::Dictionary, SplitWork::NarrowCodes),
+            (LayoutStrategy::Default, SplitWork::Light),
+        ] {
+            let index = vec![IndexType::SecondaryByCopy];
+            let (_dir, path) = write_store_file(quads.clone(), layout, index).await;
+            let store = VortexRdfStore::from_file(&path).await.unwrap();
+            let view = store
+                .match_pattern(None, Some(&p2), None, Some(&GraphName::DefaultGraph))
+                .await
+                .unwrap();
+            let plan = view.quads.file_plan().expect("an index serves it");
+            assert!(plan.span().is_none(), "{layout:?}: unlocated");
+            assert_eq!(plan.split_work(), work, "{layout:?}");
+        }
+    }
 
     #[test]
     fn run_split_rows_floor_and_arithmetic() {

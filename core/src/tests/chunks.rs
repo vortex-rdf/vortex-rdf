@@ -561,7 +561,6 @@ async fn test_chunks_choose_a_file_read_once() {
         ),
         ("dense ids, scanned", &dense, false, true),
     ];
-    let _limit = ForcedLimit::set(0);
     let chosen = |e: &Event| *e == Event::ExactRead;
     for (tag, view, taken, scanned) in reads {
         let rec = Recorder::start();
@@ -587,11 +586,7 @@ async fn test_chunks_choose_a_file_read_once() {
             taken,
             "{tag}: taken by id"
         );
-        assert_eq!(
-            rec.count(&Event::SplitSpawned) > 0,
-            scanned,
-            "{tag}: scanned"
-        );
+        assert_eq!(rec.count(&Event::RowScan) > 0, scanned, "{tag}: scanned");
     }
     let rec = Recorder::start();
     let codes = file.code_chunks(&QuadColumn::ALL, 256).unwrap();
@@ -622,7 +617,7 @@ async fn test_chunks_choose_a_file_read_once() {
         "unrestricted view: row_chunks chooses its read once"
     );
     assert!(
-        rec.count(&Event::SplitSpawned) > 0,
+        rec.count(&Event::RowScan) > 0,
         "unrestricted view: row_chunks scanned"
     );
 }
@@ -630,9 +625,9 @@ async fn test_chunks_choose_a_file_read_once() {
 /// A subject run on a sorted file whose bound role past a gap in the
 /// `(s, p, o, g)` order stays a pending filter — `<s> ?p "plain"`, and
 /// `GRAPH <g> { <s> <p2> ?o }` — is point-sized, so its code chunks read it
-/// by id even when they project only an unbound role. With the split limit
-/// forced to zero a scan would spawn its splits; nothing spawns, and the
-/// chunks are the view's base-ordered codes.
+/// by id even when they project only an unbound role: no split's filter is
+/// evaluated and nothing scanned, and the chunks are the view's base-ordered
+/// codes.
 #[tokio::test]
 async fn test_chunks_read_filtered_file_runs_by_id() {
     let (_dir, path) =
@@ -663,12 +658,14 @@ async fn test_chunks_read_filtered_file_runs_by_id() {
             .map(|row| [row[column.index()]])
             .collect();
         assert_eq!(expected.len(), rows, "{tag}");
-        let _limit = ForcedLimit::set(0);
         let rec = Recorder::start();
         let (codes, _) = collect_code_chunks(&view, &[column], 256).await;
         assert_eq!(
-            rec.count(&Event::SplitSpawned),
-            0,
+            (
+                rec.count(&Event::SplitEvaluated),
+                rec.count(&Event::RowScan)
+            ),
+            (0, 0),
             "{tag}: read by id, not scanned"
         );
         assert_eq!(codes, expected, "{tag}");
@@ -833,9 +830,9 @@ async fn pull_and_drain<S: futures::Stream + Unpin>(
 /// `row_chunks` and `quads()`) stay lazy and read the filter's masks first:
 /// nothing is evaluated or scanned before the first poll, each drained
 /// stream evaluates every split once and reads each split's rows at its
-/// mask, with no row scan, and with the split limit forced to zero a first
-/// pull has a window of splits spawned, four per unit of available
-/// parallelism, on a file of more splits than that.
+/// mask, with no row scan. The first split, which holds a match, answers a
+/// first pull on the calling task, with nothing spawned for it, and a stream
+/// drained has spawned every other.
 #[tokio::test]
 async fn test_chunk_stream_over_filtered_file_stays_lazy() {
     let (_dir, path) = many_splits_file().await;
@@ -844,8 +841,6 @@ async fn test_chunk_stream_over_filtered_file_stays_lazy() {
     let view = matched_view(&store, None, Some(&p0), None, None).await;
     assert!(view.view_statistics().pending_filter);
     let n = view.size().await.unwrap();
-    let window = crate::store::scan::file_scans::split_window();
-    let _limit = ForcedLimit::set(0);
     for read in ["code_chunks", "row_chunks", "quads"] {
         let rec = Recorder::start();
         let lazy = || {
@@ -878,10 +873,11 @@ async fn test_chunk_stream_over_filtered_file_stays_lazy() {
             }
         };
         assert_eq!(rows, n, "{read}: every row");
+        assert_eq!(spawned, 0, "{read}: no split spawned by a first pull");
         assert_eq!(
-            spawned,
-            window.min(MANY_SPLITS),
-            "{read}: a window of splits spawned by a first pull"
+            rec.count(&Event::SplitSpawned),
+            MANY_SPLITS - 1,
+            "{read}: every split but the first spawned"
         );
         assert_eq!(rec.count(&Event::RowScan), 0, "{read}: no row scan");
         assert_eq!(
@@ -898,25 +894,22 @@ async fn test_chunk_stream_over_filtered_file_stays_lazy() {
 }
 
 /// A chunk stream over a filtered no-index file view (`code_chunks`,
-/// `row_chunks` and `quads()`) dropped after its first item has evaluated
-/// only the splits its driver reached, not the file's [`MANY_SPLITS`]: the
-/// first split, whose matches the item holds, and at most the rest of the
-/// inline driver's window (the host's available parallelism). A query
-/// engine's `LIMIT` stops a stream this way.
+/// `row_chunks` and `quads()`) dropped after its first item has evaluated the
+/// one split whose matches the item holds, whether the splits after it would
+/// have gone to the workers or stayed on the calling task. A query engine's
+/// `LIMIT` stops a stream this way.
 #[tokio::test]
-async fn test_chunk_stream_stopped_early_evaluates_only_the_splits_it_reached() {
-    use crate::io::read::available_parallelism;
-
+async fn test_chunk_stream_stopped_early_evaluates_only_the_split_it_reached() {
     let (_dir, path) = many_splits_file().await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let p0 = iri("p0");
     let view = matched_view(&store, None, Some(&p0), None, None).await;
     assert!(view.view_statistics().pending_filter);
-    let reach = available_parallelism().min(MANY_SPLITS);
-    // Inline whatever the split count, so the window a first pull fills is
-    // the host's parallelism.
-    let _limit = ForcedLimit::set(usize::MAX);
-    for read in ["code_chunks", "row_chunks", "quads"] {
+    for (forced, read) in [None, Some(usize::MAX)]
+        .into_iter()
+        .flat_map(|limit| ["code_chunks", "row_chunks", "quads"].map(|read| (limit, read)))
+    {
+        let _limit = forced.map(ForcedLimit::set);
         let rec = Recorder::start();
         let rows = match read {
             "code_chunks" => {
@@ -932,11 +925,16 @@ async fn test_chunk_stream_stopped_early_evaluates_only_the_splits_it_reached() 
                 1
             }
         };
-        assert!(rows > 0, "{read}: a first item with rows");
-        let evaluated = rec.count(&Event::SplitEvaluated);
-        assert!(
-            (1..=reach).contains(&evaluated),
-            "{read}: {evaluated} splits evaluated for a first item, at most {reach}"
+        assert!(rows > 0, "{read}, limit {forced:?}: a first item with rows");
+        assert_eq!(
+            rec.count(&Event::SplitEvaluated),
+            1,
+            "{read}, limit {forced:?}: splits evaluated for a first item"
+        );
+        assert_eq!(
+            rec.count(&Event::SplitSpawned),
+            0,
+            "{read}, limit {forced:?}: none spawned"
         );
     }
 }
