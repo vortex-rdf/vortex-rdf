@@ -11,7 +11,7 @@ use crate::store::{Keep, QuadColumn};
 
 /// The rows of each compare on a component's graph column a recorder saw,
 /// in order.
-fn component_checks(rec: &Recorder) -> Vec<u64> {
+pub(super) fn component_checks(rec: &Recorder) -> Vec<u64> {
     rec.picked(|e| match e {
         Event::ComponentChecked(rows) => Some(*rows),
         _ => None,

@@ -10,14 +10,15 @@
 //! map of its graph column, a one-check [`ZoneSet`]. A mixed zone is counted
 //! from its recorded graphs when the run holds the whole zone, else on the
 //! graph column's encoding (`count_eq`), else by comparing its graphs; its
-//! matching rows are found on the encoding (`eq_offsets`). A string graph
-//! column's (the `Default` and `TypedObject` layouts') zones are decided by
-//! its string zone map, and its mixed zones compared. A window of a run
+//! matching rows are found on the encoding too. A string graph column's
+//! (the `Default` and `TypedObject` layouts') zones are decided by its
+//! string zone map, and its mixed zones compared. A window of a run
 //! whose ids ascend, or of a served run, read in the component's order,
 //! skips the zones before it by their counts, then reads the zones from the
-//! one holding its first match in runs that grow in the rows they read,
-//! until it fills. The matches' positions map to row ids through the run's
-//! slice of the `rid` column, each zone holding matches decoded once.
+//! one holding its first match on until it fills: one at a time, or a string
+//! column's in runs that grow in the rows they read. The matches' positions
+//! map to row ids through the run's slice of the `rid` column, each zone
+//! holding matches decoded once.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -113,11 +114,10 @@ impl GraphCheck {
         self.compare().count(Some(limit))
     }
 
-    /// The run's matches part by part, in run order, each handed to `take`
-    /// as component rows until it answers `false`: the zones in runs that
-    /// grow in the rows they read ([`ResidualCompare::walk`]), so a pass
-    /// that stops early checks only the zones it reached. `want` is how many
-    /// matches the walk is for.
+    /// The run's matches zone by zone, in run order, each zone's handed to
+    /// `take` as component rows until it answers `false`
+    /// ([`ResidualCompare::walk`]), so a pass that stops early checks only
+    /// the zones it reached. `want` is how many matches the walk is for.
     pub(crate) fn walk(
         &self,
         want: usize,
@@ -206,9 +206,8 @@ impl GraphCheck {
 
     /// The ids of the run's matches `offset..offset + limit`, in run order,
     /// `rids` being the run's slice of the rid column: the zones before the
-    /// window skipped by their counts, the rest read in growing runs only
-    /// until it fills ([`ResidualCompare::window`]); a window of no rows
-    /// reads nothing.
+    /// window skipped by their counts, the rest read only until it fills
+    /// ([`ResidualCompare::window`]); a window of no rows reads nothing.
     pub(crate) fn window(
         &self,
         rids: &ArrayRef,

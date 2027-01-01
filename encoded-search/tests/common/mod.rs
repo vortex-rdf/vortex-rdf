@@ -263,6 +263,9 @@ pub fn assert_bulk_reads<T: Copy + Into<u64>>(
         .map(at)
         .chain([u64::MAX])
         .collect();
+    let mut kept: Vec<_> = (needles.iter())
+        .map(|&needle| (needle, probe.eq_search(needle)))
+        .collect();
     for width in widths {
         let Some(last) = data.len().checked_sub(width) else {
             continue;
@@ -281,16 +284,16 @@ pub fn assert_bulk_reads<T: Copy + Into<u64>>(
             assert_appended(&want, &format!("extend_into({start}..+{width})"), |out| {
                 probe.extend_into(start, width, out);
             });
-            for &needle in &needles {
-                assert_eq_search(probe, &at, start, width, needle);
+            for (needle, kept) in &mut kept {
+                assert_eq_search(probe, kept, &at, start, width, *needle);
             }
             if want.is_sorted() {
                 assert_window_bounds(probe, start, &want, &needles);
             }
         }
     }
-    for &needle in &needles {
-        assert_eq_search(probe, &at, 0, data.len(), needle);
+    for (needle, kept) in &mut kept {
+        assert_eq_search(probe, kept, &at, 0, data.len(), *needle);
     }
     let lists: [Vec<usize>; 3] = [
         (0..data.len()).filter(|i| i % 5 < 3).collect(),
@@ -383,10 +386,13 @@ fn assert_window_bounds(
     }
 }
 
-/// `count_eq` and `eq_offsets` over `start..start + width` against a plain
-/// scan of `at`, the offsets appended after what the buffer already holds.
+/// `count_eq`, `eq_offsets` and an `eq_search`, one of its own and the one
+/// `kept` from the windows before, over `start..start + width` against a
+/// plain scan of `at`, the offsets appended after what the buffer already
+/// holds and the bits set beside those already set.
 fn assert_eq_search(
     probe: &vortex_rdf_encoded_search::SortedProbe,
+    kept: &mut vortex_rdf_encoded_search::EqSearch<'_>,
     at: &impl Fn(usize) -> u64,
     start: usize,
     width: usize,
@@ -404,4 +410,18 @@ fn assert_eq_search(
         .chain((0..width).filter(|&k| at(start + k) == needle))
         .collect();
     assert_eq!(offsets, want, "eq_offsets({start}..+{width}, {needle})");
+    // A word more than the window fills, its last bit set.
+    let mut before = vec![0; width.div_ceil(64) + 1];
+    *before.last_mut().unwrap() = 1 << 63;
+    let mut want = before.clone();
+    for &k in &offsets[1..] {
+        want[k / 64] |= 1 << (k % 64);
+    }
+    let finds = |search: &mut vortex_rdf_encoded_search::EqSearch<'_>, which: &str| {
+        let mut bits = before.clone();
+        search.set_bits(start, width, &mut bits);
+        assert_eq!(bits, want, "{which} eq_search({start}..+{width}, {needle})");
+    };
+    finds(&mut probe.eq_search(needle), "new");
+    finds(kept, "kept");
 }

@@ -4,8 +4,8 @@
 //! fold after a piece of about their size, and a fold that runs to the end
 //! takes a handful of pieces. A file filter's early-exit fold evaluates its
 //! splits in them (`file_filter`), a residual compare left pending compares
-//! its selection in them (`view::pending`), or in runs of its zones that grow
-//! alike in the rows they read ([`growing_runs`]), and a window of an
+//! its selection in them (`view::pending`), or the zones it can't search in
+//! runs whose rows grow alike ([`growing_runs`]), and a window of an
 //! unlocated served file run's first rows reads the run in them
 //! (`serve::file`). A stream that may stop at its first windows reads an
 //! in-memory served run in pieces that grow alike, each a whole number of its

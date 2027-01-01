@@ -406,6 +406,10 @@ pub(crate) enum Event {
     /// run's rows of a mixed zone counted on the checked column's encoding,
     /// this many rows.
     ZoneCounted(u64),
+    /// An in-memory residual's or a checked in-memory index run's rows of a
+    /// mixed zone searched for its matches on the checked columns' encodings,
+    /// this many rows.
+    ZoneSearched(u64),
     /// A located run's, an in-memory residual's, a checked in-memory index
     /// run's or a file filter's count's mixed zone of this many rows counted
     /// from the checked column's recorded values, unread.

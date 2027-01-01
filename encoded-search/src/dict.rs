@@ -107,11 +107,11 @@ impl<'a> DictNode<'a> {
 
     /// The values at `start..start + len` equal to `needle`, into `sink` as
     /// [`Node::eq_into`] finds them, by searching the codes for the needle's
-    /// code: found once by the same search over the values, when they number
-    /// no more than the window. `false` when the window must be read
-    /// instead: a larger dictionary would search more values than the window
-    /// holds, and a needle under several codes would interleave its codes'
-    /// offsets.
+    /// code, looked for among the values or kept from an earlier window
+    /// ([`EqSink::code_in`]). `false` when the window must be read instead:
+    /// where the sink holds the look through the values to cost more than the
+    /// read, and for a needle under several codes, whose codes' offsets would
+    /// interleave.
     pub(crate) fn eq_by_code<S: EqSink>(
         &self,
         start: usize,
@@ -120,12 +120,9 @@ impl<'a> DictNode<'a> {
         base: usize,
         sink: &mut S,
     ) -> bool {
-        if self.values.len() > len {
+        let Some(code) = sink.code_in(self, needle, len) else {
             return false;
-        }
-        let mut code = CodeOf::None;
-        self.values
-            .eq_into(0, self.values.len(), needle, 0, &mut code);
+        };
         match code {
             CodeOf::None => true,
             CodeOf::One(code) => {
@@ -134,6 +131,20 @@ impl<'a> DictNode<'a> {
             }
             CodeOf::Several => false,
         }
+    }
+
+    /// How many values the dictionary has.
+    pub(crate) fn values_len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// The code the values hold `needle` under, found by an equality search
+    /// over every one of them.
+    pub(crate) fn code_of(&self, needle: u64) -> CodeOf {
+        let mut code = CodeOf::None;
+        self.values
+            .eq_into(0, self.values.len(), needle, 0, &mut code);
+        code
     }
 
     /// The codes as runs, with the dictionary value each code names: a
@@ -186,7 +197,8 @@ impl<'a> DictNode<'a> {
 
 /// The codes a dictionary holds a needle under, as an equality search over
 /// its values finds them: none, one, or several.
-enum CodeOf {
+#[derive(Clone, Copy)]
+pub(crate) enum CodeOf {
     None,
     One(usize),
     Several,

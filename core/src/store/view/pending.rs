@@ -2,19 +2,23 @@
 //! [`ViewSelection::Residual`]): in memory, the equalities no prefix search or
 //! index answered, over more rows than one piece holds, compared only when a
 //! read needs them ([`residual_selection`], [`ResidualCompare`]). A read of
-//! rows compares the whole selection once and keeps the matches; a count or
-//! a window compares only as far as it reaches, as does a probe's keep pass
-//! under a window or a capped count, which tests each part as it is compared
-//! ([`walk`](PendingResidual::walk)). Where the base keeps zone maps, a count
-//! goes zone by zone, from the zones' counts where they settle them, and a
-//! window or a pass reads the zones in runs that grow alike in the rows they
-//! read, past the zones a window's offset skips by their counts; with zones
-//! off, or without zone maps, the selection is compared in pieces, a zone's
-//! rows first and four times as many each after. The bindings' ASK
-//! (`count_probe` at a limit of one) and `LIMIT` (`run_probe` with a limit)
-//! over a pattern no index serves stop at the first zone, run or piece that
-//! holds their rows, instead of comparing every row the pattern's other
-//! roles leave.
+//! rows compares the whole selection once and keeps the matches. A count, a
+//! window, and a probe's keep pass under a window or a capped count, which
+//! tests each part as it is compared ([`walk`](PendingResidual::walk)),
+//! compare only as far as they reach:
+//! - by zones, where the base keeps zone maps: a count takes a zone's matches
+//!   from the map where it settles them, as a window does for the zones its
+//!   offset skips, and the matches of the others are found on the columns'
+//!   encodings;
+//! - by runs of zones, a zone's rows first and four times as many each after,
+//!   in a window or a pass that can't search the columns so (string columns,
+//!   rows listed by id);
+//! - in pieces that grow alike, with zones off or without zone maps.
+//!
+//! So the bindings' ASK (`count_probe` at a limit of one) and `LIMIT`
+//! (`run_probe` with a limit) over a pattern no index serves stop at the
+//! first zone, run or piece that holds their rows, instead of comparing every
+//! row the pattern's other roles leave.
 //!
 //! [`ViewSelection::Residual`]: super::selection::ViewSelection::Residual
 

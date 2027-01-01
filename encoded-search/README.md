@@ -49,6 +49,8 @@ assert_eq!(out, [9, 3, 7]);
   and `extend_into` append to a vector instead of filling a slice.
 - `count_eq` counts matches in an unsorted or sorted range. `eq_offsets`
   appends matching offsets relative to the start of that range.
+- `eq_search` looks for one value in range after range, and sets a bit for
+  each match. It finds the value's dictionary code once for all of them.
 
 Use `OwnedSortedProbe` to cache an array and its probe together. Call
 `probe()` to access the same query methods.

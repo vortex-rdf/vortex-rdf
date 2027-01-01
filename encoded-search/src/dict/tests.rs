@@ -409,3 +409,160 @@ fn a_code_past_the_values_panics_rather_than_read_past_their_words() {
     ));
     let _ = dict.value_at(1);
 }
+
+/// A count and a list of offsets look for their needle's code where a
+/// window has as many rows as the dictionary has values, and read a shorter
+/// one through the dictionary.
+#[test]
+fn a_count_looks_for_its_needles_code_among_no_more_values_than_rows() {
+    use crate::bitpacked::packed_16;
+    const VALUES: usize = 2 * FL_CHUNK;
+    let values: Vec<u32> = (0..VALUES as u32).collect();
+    // Each code on a hundred rows running, so a read unpacks few values.
+    let codes: Vec<u16> = (0..3_000).map(|i| i / 100).collect();
+    let words = &mut Vec::new();
+    let root = Node::Dict(DictNode::new(
+        Node::Primitive(Words::U16(&codes)),
+        Node::BitPacked(packed_16(&values, words)),
+    ));
+    let probe = crate::SortedProbe { root };
+    for (len, looks) in [(VALUES - 1, false), (VALUES, true)] {
+        let mut offsets = Vec::new();
+        let counted = unpacked_by(|| assert_eq!(probe.count_eq(0, len, 7), 100));
+        let listed = unpacked_by(|| probe.eq_offsets(0, len, 7, &mut offsets));
+        assert_eq!(offsets, Vec::from_iter(700..800), "{len} rows");
+        let every_value = [counted, listed].map(|unpacked| unpacked >= VALUES);
+        assert_eq!(every_value, [looks; 2], "{len} rows: {counted}, {listed}");
+    }
+}
+
+/// Searches `probe` for `needle` in each window `(start, len, unpacks)` in
+/// turn, all with one search: it finds the values a plain scan does, and
+/// unpacks a number of packed values within `unpacks`.
+fn assert_searches(
+    probe: &crate::SortedProbe<'_>,
+    needle: u64,
+    windows: &[(usize, usize, std::ops::RangeInclusive<usize>)],
+) {
+    let mut search = probe.eq_search(needle);
+    for (start, len, unpacks) in windows.iter().cloned() {
+        let mut bits = vec![0; len.div_ceil(64)];
+        let unpacked = unpacked_by(|| search.set_bits(start, len, &mut bits));
+        let set = |k: usize| bits[k / 64] >> (k % 64) & 1 == 1;
+        let found: Vec<usize> = (0..len).filter(|&k| set(k)).collect();
+        let want: Vec<usize> = (0..len)
+            .filter(|k| probe.value_at(start + k) == needle)
+            .collect();
+        assert_eq!(found, want, "{needle} in {start}..+{len}");
+        assert!(
+            unpacks.contains(&unpacked),
+            "{needle} in {start}..+{len}: {unpacked} values, not {unpacks:?}"
+        );
+    }
+}
+
+/// A search looks for its needle's code among a dictionary's values once: at
+/// the first window with a row for every [`CODE_SEARCH_VALUES`] of them. A
+/// shorter one before it is read through the dictionary, and every later one,
+/// however short, searches the codes alone.
+#[test]
+fn a_search_looks_for_its_needles_code_once() {
+    use crate::bitpacked::packed_16;
+    use crate::search::CODE_SEARCH_VALUES;
+    const VALUES: usize = 20 * FL_CHUNK;
+    // Every value once, in no order, one of them held by every 97th row.
+    let values: Vec<u32> = (0..VALUES as u32).map(|c| c * 7 % VALUES as u32).collect();
+    let codes: Vec<u16> = (0..9_000)
+        .map(|i| if i % 97 == 5 { 5_000 } else { i * 7 % 1_000 })
+        .collect();
+    let words = &mut Vec::new();
+    let root = Node::Dict(DictNode::new(
+        Node::Primitive(Words::U16(&codes)),
+        Node::BitPacked(packed_16(&values, words)),
+    ));
+    let probe = crate::SortedProbe { root };
+    let enough = VALUES / CODE_SEARCH_VALUES;
+    for needle in [values[5_000], VALUES as u32] {
+        let windows = [
+            (0, enough - 1, 1..=VALUES - 1),
+            (enough - 1, enough, VALUES..=VALUES),
+            (1_000, 1, 0..=0),
+            (1_001, enough - 1, 0..=0),
+            (2_000, 7_000, 0..=0),
+        ];
+        assert_searches(&probe, u64::from(needle), &windows);
+    }
+}
+
+/// A search keeps the code each dictionary of a column of several holds its
+/// needle under, whatever order the column's chunks are searched in: here
+/// one code, another, none, and two, where the rows are read instead, the
+/// dictionary not looked through again.
+#[test]
+fn a_search_keeps_the_code_of_every_chunks_dictionary() {
+    use crate::bitpacked::packed_16;
+    const VALUES: usize = 4 * FL_CHUNK;
+    let held: [&[usize]; 4] = [&[100], &[200], &[], &[100, 300]];
+    let values = held.map(|held| {
+        let value = |code| {
+            if held.contains(&code) {
+                9_999
+            } else {
+                code as u32
+            }
+        };
+        (0..VALUES).map(value).collect::<Vec<_>>()
+    });
+    let codes: Vec<u16> = (0..2_000).map(|i| 100 * (i % 4)).collect();
+    let mut words = [const { Vec::new() }; 4];
+    let chunks = values.iter().zip(&mut words).enumerate();
+    let root = Node::Chunked {
+        chunks: chunks
+            .map(|(chunk, (values, words))| {
+                let codes = Node::Primitive(Words::U16(&codes));
+                let values = Node::BitPacked(packed_16(values, words));
+                Chunk::new(2_000 * chunk, Node::Dict(DictNode::new(codes, values)))
+            })
+            .collect(),
+        len: 8_000,
+    };
+    let probe = crate::SortedProbe { root };
+    let windows = [
+        (4_000, 1_000, VALUES..=VALUES),
+        (0, 1_000, VALUES..=VALUES),
+        (1_500, 1_000, VALUES..=VALUES),
+        (3_000, 2_000, 0..=0),
+        (0, 2_000, 0..=0),
+        (6_000, 500, VALUES + 1..=2 * VALUES - 1),
+        (6_500, 1_500, 1..=VALUES - 1),
+    ];
+    assert_searches(&probe, 9_999, &windows);
+}
+
+/// A search keeps the codes of a dictionary and of the one its codes are
+/// stored through.
+#[test]
+fn a_search_keeps_the_codes_of_a_dictionary_within_another() {
+    use crate::bitpacked::packed_16;
+    const VALUES: usize = 4 * FL_CHUNK;
+    let apart = |by: usize| -> Vec<u32> {
+        (0..VALUES)
+            .map(|code| ((code + by) % VALUES) as u32)
+            .collect()
+    };
+    let codes: Vec<u16> = (0..2_000).map(|i| 100 * (i % 4)).collect();
+    let (inner, outer) = (&mut Vec::new(), &mut Vec::new());
+    let codes = Node::Dict(DictNode::new(
+        Node::Primitive(Words::U16(&codes)),
+        Node::BitPacked(packed_16(&apart(1_000), inner)),
+    ));
+    let values = Node::BitPacked(packed_16(&apart(50), outer));
+    let root = Node::Dict(DictNode::new(codes, values));
+    let probe = crate::SortedProbe { root };
+    let windows = [
+        (0, 1_000, 2 * VALUES..=2 * VALUES),
+        (1_000, 1_000, 0..=0),
+        (500, 10, 0..=0),
+    ];
+    assert_searches(&probe, probe.value_at(2), &windows);
+}
