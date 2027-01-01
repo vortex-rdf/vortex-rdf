@@ -418,12 +418,12 @@ fn mixed_runs(count: usize) -> (Vec<u32>, Vec<u64>) {
     });
     (
         ends.collect(),
-        (0..count as u64).map(|run| run / 2).collect(),
+        (0..count as u64).map(|run| 10 + run / 2).collect(),
     )
 }
 
-/// How many runs a window's walk has read as each of its steps ends: every
-/// run read one by one, then every block.
+/// How many runs a window's walk has read as each of its steps ends, while it
+/// reads them at their positions: every run read one by one, then every block.
 fn steps() -> impl Iterator<Item = usize> {
     let blocks = std::iter::successors(Some(FIRST_BLOCK), |size| {
         Some((2 * size).min(LARGEST_BLOCK))
@@ -448,37 +448,88 @@ fn walked(ends: &[u32], values: &[u64], window: Range<usize>) -> Vec<u64> {
     rows
 }
 
+/// What [`framed_patched_window`] stores: packed words, and the patches'
+/// positions and values.
+#[derive(Default)]
+struct Stored {
+    words: Vec<u32>,
+    patched: Vec<u32>,
+    patches: Vec<u32>,
+}
+
+/// `values` as a run-end column's child may hold them, all at once: bit-packed
+/// from inside a FastLanes chunk on, one in a hundred a patch, in a window that
+/// starts past the packed values' first, under a frame of reference.
+fn framed_patched_window<'a>(values: &[u32], stored: &'a mut Stored) -> Node<'a> {
+    use crate::bitpacked::{PackedNode, packed_16};
+    use crate::node::PatchProbe;
+    let (offset, ahead, len) = (300, 40, values.len());
+    let reference = *values.iter().min().expect("values");
+    let mut packed = vec![7; offset + ahead];
+    packed.extend(values.iter().map(|value| value - reference));
+    for at in (ahead..ahead + len).step_by(100) {
+        stored.patched.push(at as u32);
+        stored
+            .patches
+            .push(std::mem::take(&mut packed[offset + at]));
+    }
+    packed_16(&packed, &mut stored.words);
+    let stored = &*stored;
+    let patches = PatchProbe::new(
+        Node::Primitive(Words::U32(&stored.patched)),
+        Node::Primitive(Words::U32(&stored.patches)),
+        0,
+    );
+    let words = Words::U32(&stored.words);
+    let packed = PackedNode::new(words, 16, offset, ahead + len, Some(patches));
+    Node::FoR {
+        reference: reference.into(),
+        child: Box::new(Node::Slice {
+            child: Box::new(Node::BitPacked(packed.expect("16-bit words"))),
+            start: ahead,
+            len,
+        }),
+    }
+}
+
 /// A window's reads and its equality search give each row its run's value,
 /// whether the window ends with a step of its walk, a run short of it or a run
-/// past it, and wherever its edges cut its first and last runs:
-/// over ends stored plain and bit-packed, at an offset, appended after what
-/// the buffer held.
+/// past it, and wherever its edges cut its first and last runs: over ends and
+/// values stored plain, and bit-packed in every way that a column's may be
+/// ([`framed_patched_window`]), at an offset, appended after what the buffer
+/// held.
 #[test]
 fn windows_of_any_run_count_read_each_runs_value() {
     use crate::bitpacked::packed_16;
     let (ends, values) = mixed_runs(4 * FL_CHUNK);
     let rows = ends[ends.len() - 1] as usize;
     let offset = 7;
-    let mut words = Vec::new();
+    let narrow: Vec<u32> = values.iter().map(|&value| value as u32).collect();
+    let (mut words, mut stored_ends, mut stored_values) = Default::default();
     let nodes = [
-        Node::Primitive(Words::U32(&ends)),
-        Node::BitPacked(packed_16(&ends, &mut words)),
-    ]
-    .map(|ends| {
-        run_end(
-            ends,
+        (
+            Node::Primitive(Words::U32(&ends)),
             Node::Primitive(Words::U64(&values)),
-            offset,
-            rows - offset,
-        )
-    });
+        ),
+        (
+            Node::BitPacked(packed_16(&ends, &mut words)),
+            Node::Primitive(Words::U64(&values)),
+        ),
+        (
+            framed_patched_window(&ends, &mut stored_ends),
+            framed_patched_window(&narrow, &mut stored_values),
+        ),
+    ]
+    .map(|(ends, values)| run_end(ends, values, offset, rows - offset));
     // The row, in the node's own positions, that run `run` starts at.
     let row_of = |run: usize| ends[run - 1] as usize - offset;
     let mut windows = vec![0..0, 0..1, 0..rows - offset];
     for first in [10, FL_CHUNK - 5, FL_CHUNK + 950] {
         for runs in steps()
             .take(8)
+            // Many enough to be read by the chunk, up to the end of one too.
             .chain([FL_CHUNK, 2 * FL_CHUNK + 9])
+            .chain([2 * FL_CHUNK - first % FL_CHUNK])
             .flat_map(|runs| [runs - 1, runs, runs + 1])
         {
             let (start, end) = (row_of(first), row_of(first + runs));
@@ -506,6 +557,39 @@ fn windows_of_any_run_count_read_each_runs_value() {
             node.eq_into(start, len, needle, 0, &mut hits);
             let matching = want.iter().filter(|&&value| value == needle).count();
             assert_eq!(hits.0, matching, "eq_into {window:?}");
+        }
+    }
+}
+
+/// Runs of any length fill their own rows and none past the window's end,
+/// where a few rows are left for a run: every run length from one row to
+/// twenty, in windows that end on each row of a run, read over a buffer, and
+/// appended to one with room for the window alone, which stays as it is.
+#[test]
+fn runs_of_any_length_stop_at_the_windows_end() {
+    for rows in 1..=20 {
+        let runs = 30;
+        let ends: Vec<u32> = (1..=runs).map(|run| run * rows).collect();
+        let values: Vec<u64> = (0..u64::from(runs)).map(|run| 100 + run).collect();
+        let node = run_end(
+            Node::Primitive(Words::U32(&ends)),
+            Node::Primitive(Words::U64(&values)),
+            0,
+            (runs * rows) as usize,
+        );
+        let start = rows as usize / 2;
+        for len in 0..=node.len() - start {
+            let want = walked(&ends, &values, start..start + len);
+            let mut read = vec![0; len];
+            node.read_into(start, &mut read);
+            assert_eq!(read, want, "read_into {len} rows of runs of {rows}");
+            let mut appended = Vec::with_capacity(2 + len);
+            appended.extend([7, 8]);
+            let room = appended.capacity();
+            node.extend_into(start, len, &mut appended);
+            assert_eq!(appended[..2], [7, 8], "{len} rows of runs of {rows}");
+            assert_eq!(appended[2..], want, "{len} rows of runs of {rows}");
+            assert_eq!(appended.capacity(), room, "{len} rows of runs of {rows}");
         }
     }
 }
@@ -553,14 +637,124 @@ fn a_window_reads_its_runs_and_the_ends_of_their_last_block() {
     }
 }
 
+/// A window of many runs reads most of their ends and values by the FastLanes
+/// chunk, and no chunk twice: an unpack for each run read one by one and for
+/// each block up to the largest, then one for the rest of their chunk and one
+/// for each chunk after it, where blocks of 64 runs would take well over a
+/// hundred. So wherever packed values lie in the column: as its ends or its
+/// values, under frames of reference, in a window, as a dictionary's codes.
+#[test]
+fn a_window_of_many_runs_unpacks_them_by_the_chunk() {
+    use crate::bitpacked::{packed_16, unpacks_by};
+    use crate::dict::DictNode;
+    // From run 100 on, so that the first chunk is read in part.
+    let (runs, first) = (8 * FL_CHUNK, 100);
+    let ends: Vec<u32> = (1..=runs as u32).map(|run| 3 * run).collect();
+    let values: Vec<u32> = (0..runs as u32).collect();
+    let mut words: [Vec<u32>; 4] = Default::default();
+    let [end_words, in_window, by_chunk, codes] = &mut words;
+    let plain_ends = || Node::Primitive(Words::U32(&ends));
+    let plain_values = || Node::Primitive(Words::U32(&values));
+    let start = 3 * first;
+    let want: Vec<u64> = (start as u64..3 * runs as u64).map(|row| row / 3).collect();
+    for (column, ends, values) in [
+        (
+            "packed ends",
+            Node::BitPacked(packed_16(&ends, end_words)),
+            plain_values(),
+        ),
+        (
+            "a frame over a window of packed values",
+            plain_ends(),
+            Node::FoR {
+                reference: 0,
+                child: Box::new(Node::Slice {
+                    child: Box::new(Node::BitPacked(packed_16(&values, in_window))),
+                    start: 0,
+                    len: runs,
+                }),
+            },
+        ),
+        (
+            "a frame a chunk over packed values",
+            plain_ends(),
+            Node::ChunkedFoR {
+                references: Box::new(Node::Constant { value: 0, len: 8 }),
+                offset: 0,
+                child: Box::new(Node::BitPacked(packed_16(&values, by_chunk))),
+            },
+        ),
+        (
+            "packed codes",
+            plain_ends(),
+            Node::Dict(DictNode::new(
+                Node::BitPacked(packed_16(&values, codes)),
+                plain_values(),
+            )),
+        ),
+    ] {
+        let node = RunEndNode::new(ends, values, 0, 3 * runs);
+        let mut read = vec![0; want.len()];
+        let search = unpacks_by(|| {
+            run_from(&node.ends, 0, start as u64);
+        });
+        let unpacks = unpacks_by(|| node.read_into(start, &mut read)) - search;
+        assert_eq!(read, want, "{column}");
+        // Blocks of 8, 16, 32 and 64 runs, then eight chunks.
+        assert_eq!(unpacks, WALKED_RUNS + 4 + 8, "unpacks of {column}");
+    }
+}
+
+/// A window goes on by the chunk from four of its largest blocks left on, by
+/// the rows that the block before them held: for fewer runs, a chunk and the
+/// buffers for it cost more than they save. Runs that no read unpacks it reads
+/// in blocks to the end: by the chunk, it would read ends past its own for
+/// nothing.
+#[test]
+fn a_window_reads_by_the_chunk_from_four_blocks_left() {
+    use crate::bitpacked::{packed_16, unpacked_by};
+    use crate::dict::DictNode;
+    let (runs, rows) = (2_000, 20);
+    let ends: Vec<u32> = (1..=runs).map(|run| run * rows).collect();
+    let values: Vec<u32> = (0..runs).collect();
+    let (mut words, mut behind) = (Vec::new(), Vec::new());
+    let node = |ends| {
+        let values = Node::Primitive(Words::U32(&values));
+        RunEndNode::new(ends, values, 0, (runs * rows) as usize)
+    };
+    let packed = node(Node::BitPacked(packed_16(&ends, &mut words)));
+    // Plain codes: the packed ends they stand for show how many are read.
+    let plain = node(Node::Dict(DictNode::new(
+        Node::Primitive(Words::U32(&values)),
+        Node::BitPacked(packed_16(&ends, &mut behind)),
+    )));
+    // The runs read one by one, then the blocks up to the first largest one.
+    let read = steps().nth(WALKED_RUNS + 3).expect("the steps");
+    let blocks = 4 * LARGEST_BLOCK;
+    for (stored, node, left, ends_read) in [
+        ("packed", &packed, blocks - 1, blocks),
+        ("packed", &packed, blocks, FL_CHUNK),
+        ("plain", &plain, blocks, blocks),
+        ("plain", &plain, 2 * blocks, 2 * blocks),
+    ] {
+        let search = unpacked_by(|| {
+            run_from(&node.ends, 0, 0);
+        });
+        let len = (read + left) * rows as usize;
+        let unpacked = unpacked_by(|| node.read_into(0, &mut vec![0; len])) - search;
+        assert_eq!(unpacked, read + ends_read, "{stored}: {left} runs left");
+    }
+}
+
 /// Ends out of order, which only a corrupt file holds, read in blocks as they
 /// do one by one: a run whose end does not pass the walk's position adds no
 /// rows, and the first to reach the window's end is its last. Every order of
-/// five ends, one to four rows on, after the runs of each step in order or
-/// after one run fewer.
+/// five ends, one to four rows on, after the runs of each step in order, or of
+/// a chunk, or after one run fewer.
 #[test]
 fn blocks_of_runs_out_of_order_read_as_a_walk_does() {
-    for ordered in steps().take(6).flat_map(|runs| [runs - 1, runs]) {
+    let ends_of_steps = steps().take(6).chain([FL_CHUNK]);
+    for ordered in ends_of_steps.flat_map(|runs| [runs - 1, runs]) {
         for order in 0..4_u32.pow(5) {
             let disordered = (0..5).map(|run| 1 + order / 4_u32.pow(run) % 4);
             let ends: Vec<u32> = (1..=ordered as u32)
@@ -589,10 +783,11 @@ fn blocks_of_runs_out_of_order_read_as_a_walk_does() {
 }
 
 /// Run ends that stop short of the window fail the walk, whether they stop
-/// within a step of it or as one ends.
+/// within a step of it or as one ends, or with a chunk of runs.
 #[test]
 fn runs_short_of_the_window_panic() {
-    for count in steps().take(7).flat_map(|runs| [runs, runs + 1]) {
+    let ends_of_steps = steps().take(7).chain([FL_CHUNK, 2 * FL_CHUNK]);
+    for count in ends_of_steps.flat_map(|runs| [runs, runs + 1]) {
         let (ends, values) = mixed_runs(count);
         let rows = ends[ends.len() - 1] as usize;
         let node = run_end(

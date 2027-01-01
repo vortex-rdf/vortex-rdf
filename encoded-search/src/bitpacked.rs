@@ -16,13 +16,19 @@ thread_local! {
     /// The values this thread's unpacks unpacked: what the read rule costs,
     /// for its tests.
     static UNPACKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many unpacks took them.
+    static UNPACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Adds `values` to [`UNPACKED`] in tests; nothing otherwise.
+/// Notes one unpack of `values` values ([`UNPACKED`], [`UNPACKS`]) in tests;
+/// nothing otherwise.
 #[inline(always)]
 fn unpacked(values: usize) {
     #[cfg(test)]
-    UNPACKED.with(|unpacked| unpacked.set(unpacked.get() + values));
+    {
+        UNPACKED.with(|unpacked| unpacked.set(unpacked.get() + values));
+        UNPACKS.with(|unpacks| unpacks.set(unpacks.get() + 1));
+    }
     #[cfg(not(test))]
     let _ = values;
 }
@@ -33,6 +39,14 @@ pub(crate) fn unpacked_by(f: impl FnOnce()) -> usize {
     let before = UNPACKED.with(std::cell::Cell::get);
     f();
     UNPACKED.with(std::cell::Cell::get) - before
+}
+
+/// This thread's unpacks while `f` ran, whatever each of them took.
+#[cfg(test)]
+pub(crate) fn unpacks_by(f: impl FnOnce()) -> usize {
+    let before = UNPACKS.with(std::cell::Cell::get);
+    f();
+    UNPACKS.with(std::cell::Cell::get) - before
 }
 
 /// `values` as a node bit-packed at 16 bits into `words`, for tests that

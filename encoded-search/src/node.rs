@@ -241,9 +241,7 @@ impl Node<'_> {
             Node::RunEnd(r) => r.read_into(start, out),
             Node::FoR { reference, child } => {
                 child.read_into(start, out);
-                for o in out.iter_mut() {
-                    *o = reference.saturating_add(*o);
-                }
+                add_reference(*reference, out);
             }
             Node::ChunkedFoR {
                 references,
@@ -316,9 +314,7 @@ impl Node<'_> {
             Node::FoR { reference, child } => {
                 let at = out.len();
                 child.extend_into(start, len, out);
-                for o in &mut out[at..] {
-                    *o = reference.saturating_add(*o);
-                }
+                add_reference(*reference, &mut out[at..]);
             }
             Node::BitPacked(p) => p.extend_into(start, len, out),
             Node::Slice {
@@ -359,6 +355,21 @@ impl Node<'_> {
         }
     }
 
+    /// Whether a read of many values in a row unpacks them a whole FastLanes
+    /// chunk at a time: bit-packed values, and the frames of reference, windows
+    /// and dictionary codes over them. A long walk of runs reads them by the
+    /// chunk where they do ([`RunEndNode::read_into`]).
+    pub(crate) fn unpacks_chunks(&self) -> bool {
+        match self {
+            Node::BitPacked(_) => true,
+            Node::FoR { child, .. }
+            | Node::ChunkedFoR { child, .. }
+            | Node::Slice { child, .. } => child.unpacks_chunks(),
+            Node::Dict(d) => d.unpacks_chunks(),
+            _ => false,
+        }
+    }
+
     /// The exact values at ascending logical `indices` (each shifted by
     /// `base_offset`), into `out`: batches FastLanes bit-packed chunks,
     /// dictionary codes/values, frame-of-reference additions, run-end walks,
@@ -387,9 +398,7 @@ impl Node<'_> {
             Node::RunEnd(r) => r.read_indices_into(indices, base_offset, out),
             Node::FoR { reference, child } => {
                 child.read_indices_into(indices, base_offset, out);
-                for o in out.iter_mut() {
-                    *o = reference.saturating_add(*o);
-                }
+                add_reference(*reference, out);
             }
             Node::ChunkedFoR {
                 references,
@@ -535,6 +544,24 @@ fn chunked_for_value_at(references: &Node<'_>, offset: usize, child: &Node<'_>, 
     child
         .value_at(i)
         .wrapping_add(references.value_at((offset + i) / FL_CHUNK))
+}
+
+/// Adds a frame's `reference` to the `values` read from its child, each sum
+/// stopping at the widest value as [`Node::value_at`]'s does. Only a corrupt
+/// file holds values that pass it, and sums that each check for them cost
+/// several times plain ones, so all the values are checked first: none of them
+/// exceeds the bits that any of them sets.
+pub(crate) fn add_reference(reference: u64, values: &mut [u64]) {
+    let bits = values.iter().fold(0, |bits, value| bits | value);
+    if reference.checked_add(bits).is_some() {
+        for value in values {
+            *value = value.wrapping_add(reference);
+        }
+    } else {
+        for value in values {
+            *value = reference.saturating_add(*value);
+        }
+    }
 }
 
 /// The chunks of a [`Node::Chunked`] that the window `start..start + len`
