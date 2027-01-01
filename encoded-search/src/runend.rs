@@ -4,7 +4,7 @@
 //! gallops through the runs between its rows instead
 //! ([`RunEndNode::read_indices_into`]).
 
-use crate::node::Node;
+use crate::node::{FL_CHUNK, Node};
 use crate::search::{EqSink, partition, search_ascending};
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -28,11 +28,20 @@ const BUFFERED_RUNS_MAX: usize = 65_536;
 /// ([`RunEndNode::each_run_in`]): so few cost less than a block does.
 const WALKED_RUNS: usize = 2;
 
-/// The runs in the first block that a window's walk reads and in its
-/// largest: up to that, each block holds twice the runs of the one before it
-/// ([`RunEndNode::each_run_from`]).
+/// The runs in the first block that a window's walk reads and in the largest
+/// that it doubles them to ([`RunEndNode::each_run_from`]).
 const FIRST_BLOCK: usize = 8;
 const LARGEST_BLOCK: usize = 64;
+
+/// How many of its largest blocks a window's walk must have left to go on by
+/// the chunk ([`RunEndNode::each_run_by_chunk`]): for fewer runs, whole chunks
+/// and the buffers for them cost more than they save.
+const CHUNKED_BLOCKS: usize = 4;
+
+/// The rows of a run that a bulk read writes at once
+/// ([`RunEndNode::read_into`]): a write of a fixed size costs less than a fill
+/// of any length, and a column of short runs holds little else.
+const ROWS_AT_ONCE: usize = 8;
 
 /// Whether a batched read of `indices` rows spanning `span_runs` runs walks
 /// their ends, read at once, rather than gallop from each row's run to the
@@ -104,16 +113,36 @@ impl<'a> RunEndNode<'a> {
     }
 
     /// The values at `start..start + out.len()`: the first run found once,
-    /// the rest walked ([`Self::each_run_in`]).
+    /// the rest walked ([`Self::each_run_in`]). Each run is written
+    /// [`ROWS_AT_ONCE`] rows at a time, past its own last one where the window
+    /// has room: the runs after it overwrite the surplus, as they fill the
+    /// window.
     pub(crate) fn read_into(&self, start: usize, out: &mut [u64]) {
-        self.each_run_in(start, out.len(), |run, value| out[run].fill(value));
+        self.each_run_in(start, out.len(), |run, value| {
+            let mut at = run.start;
+            while at < run.end {
+                match out[at..].first_chunk_mut::<ROWS_AT_ONCE>() {
+                    Some(rows) => *rows = [value; ROWS_AT_ONCE],
+                    None => return out[at..run.end].fill(value),
+                }
+                at += ROWS_AT_ONCE;
+            }
+        });
     }
 
     /// The values at `start..start + len`, appended to `out` a run at a
-    /// time: the runs [`Self::read_into`] fills, in their order.
+    /// time: the runs [`Self::read_into`] fills, in their order. A run of up to
+    /// [`ROWS_AT_ONCE`] rows is appended as so many, where the window has room,
+    /// and its surplus cut off.
     pub(crate) fn extend_into(&self, start: usize, len: usize, out: &mut Vec<u64>) {
         self.each_run_in(start, len, |run, value| {
-            out.resize(out.len() + run.len(), value);
+            let end = out.len() + run.len();
+            if run.len() <= ROWS_AT_ONCE && run.start + ROWS_AT_ONCE <= len {
+                out.extend_from_slice(&[value; ROWS_AT_ONCE]);
+                out.truncate(end);
+            } else {
+                out.resize(end, value);
+            }
         });
     }
 
@@ -369,8 +398,11 @@ impl<'a> RunEndNode<'a> {
     /// window that ends at position `last` and has `left` rows left: blocks of
     /// runs ([`Self::read_block`]) that double from [`FIRST_BLOCK`] runs to
     /// [`LARGEST_BLOCK`], so that a window of few runs reads few ends past its
-    /// own. Out of line, so a window of few runs stays small enough to inline
-    /// into its callers.
+    /// own. Once [`CHUNKED_BLOCKS`] of the largest are left, by the rows that
+    /// the last one held, a walk of runs that a read unpacks by the chunk
+    /// ([`Self::unpacks_chunks`]) goes on so ([`Self::each_run_by_chunk`]). Out
+    /// of line, so a window of few runs stays small enough to inline into its
+    /// callers.
     #[inline(never)]
     fn each_run_from(
         &self,
@@ -388,11 +420,44 @@ impl<'a> RunEndNode<'a> {
             return;
         }
         let (mut ends, mut values) = ([0; LARGEST_BLOCK], [0; LARGEST_BLOCK]);
-        let mut size = 2 * FIRST_BLOCK;
+        let (mut size, by_chunk) = (2 * FIRST_BLOCK, self.unpacks_chunks());
         while left > 0 {
             let (ends, values) = (&mut ends[..size], &mut values[..size]);
+            let before = left;
             (run, left) = self.read_block(run, last, left, ends, values, &mut reach);
+            let many_left = size == LARGEST_BLOCK && left / CHUNKED_BLOCKS >= before - left;
+            if many_left && by_chunk {
+                return self.each_run_by_chunk(run, last, left, reach);
+            }
             size = (2 * size).min(LARGEST_BLOCK);
+        }
+    }
+
+    /// Whether a read of many runs unpacks their ends or their values a whole
+    /// FastLanes chunk at a time ([`Node::unpacks_chunks`]).
+    fn unpacks_chunks(&self) -> bool {
+        self.ends.unpacks_chunks() || self.values.unpacks_chunks()
+    }
+
+    /// The rest of a walk ([`Self::each_run_from`]) of many runs, as blocks
+    /// that each end with a FastLanes chunk of them. Ends and values that start
+    /// on a chunk, as stores hold them, then unpack each of their chunks once
+    /// and whole, where smaller blocks unpack a few positions at a time or the
+    /// same chunk over and over. Out of line, so the buffers are reserved only
+    /// by the windows that fill them.
+    #[inline(never)]
+    fn each_run_by_chunk(
+        &self,
+        mut run: usize,
+        last: u64,
+        mut left: usize,
+        mut reach: impl FnMut(u64, u64) -> usize,
+    ) {
+        let (mut ends, mut values) = ([0; FL_CHUNK], [0; FL_CHUNK]);
+        while left > 0 {
+            let size = FL_CHUNK - run % FL_CHUNK;
+            let (ends, values) = (&mut ends[..size], &mut values[..size]);
+            (run, left) = self.read_block(run, last, left, ends, values, &mut reach);
         }
     }
 

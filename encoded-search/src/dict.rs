@@ -4,7 +4,7 @@
 //! once where the values are few ([`DictNode::eq_by_code`]).
 
 use crate::bitpacked;
-use crate::node::{Chunk, FL_CHUNK, Node};
+use crate::node::{Chunk, FL_CHUNK, Node, add_reference};
 use crate::runend::RunEndNode;
 use crate::search::{EqSink, partition};
 use std::ops::Range;
@@ -96,6 +96,12 @@ impl<'a> DictNode<'a> {
     /// first: where the codes do.
     pub(crate) fn extends_unzeroed(&self) -> bool {
         self.codes.extends_unzeroed()
+    }
+
+    /// Whether a read unpacks whole FastLanes chunks: of its codes
+    /// ([`Node::unpacks_chunks`]).
+    pub(crate) fn unpacks_chunks(&self) -> bool {
+        self.codes.unpacks_chunks()
     }
 
     /// The values at ascending `indices`, each shifted by `base_offset`, into
@@ -239,9 +245,7 @@ fn resolve_values(values: &Node<'_>, out: &mut [u64]) {
         }
         Node::FoR { reference, child } => {
             resolve_values(child, out);
-            for o in out.iter_mut() {
-                *o = reference.saturating_add(*o);
-            }
+            add_reference(*reference, out);
         }
         _ => resolve_compressed_values(values, out),
     }
