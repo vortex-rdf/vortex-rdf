@@ -216,6 +216,13 @@ impl std::fmt::Display for TermRef<'_> {
     }
 }
 
+/// The bytes a term is rendered with room for from the start: most terms fit,
+/// so their string is allocated once. Written piece by piece into an empty
+/// one, a term grows it by `realloc`, which glibc serves under a lock
+/// whatever the block's size, where a small `malloc` or `free` takes none:
+/// lookups by terms on several threads would wait for each other.
+const TERM_ROOM: usize = 128;
+
 impl TermRef<'_> {
     /// The column the term's role occupies.
     pub(crate) fn role(&self) -> QuadColumn {
@@ -237,15 +244,25 @@ impl TermRef<'_> {
         }
     }
 
-    /// Render a term into `out`, which is cleared first: the allocation-free
-    /// form of [`Display`](std::fmt::Display), which defines what is written.
-    /// Never a code's: the prelude takes a code as its own resolution and
-    /// refuses one under a layout without a dictionary.
+    /// Render a term into `out`, which is cleared first and has room for
+    /// [`TERM_ROOM`] bytes from the start: [`Display`](std::fmt::Display)
+    /// defines what is written. Never a code's: the prelude takes a code as
+    /// its own resolution and refuses one under a layout without a
+    /// dictionary.
     fn write_nt(&self, out: &mut String) {
         use std::fmt::Write as _;
         debug_assert!(self.code().is_none(), "{self} has no N-Triples form");
         out.clear();
+        out.reserve(TERM_ROOM);
         write!(out, "{self}").expect("writing to a String cannot fail");
+    }
+
+    /// The term's N-Triples form, as [`write_nt`](Self::write_nt) renders
+    /// it, in a string of its own.
+    pub(in crate::store::layouts) fn rendered(&self) -> String {
+        let mut out = String::new();
+        self.write_nt(&mut out);
+        out
     }
 }
 
