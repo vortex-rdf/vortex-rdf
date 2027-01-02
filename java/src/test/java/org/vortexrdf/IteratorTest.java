@@ -231,11 +231,12 @@ class IteratorTest {
 			long free = VortexRdfStore.NONE;
 			// A stream of codes behind an iterator of terms: the native side refuses to read it as one.
 			long codes = store.call(h -> Native.codeStreamOpen(h, null, free, free, free, free, null, 1));
-			QuadIterator rows = new QuadIterator(new NativeStream(store, codes));
-			assertEquals(1, Native.openHandles());
-			assertThrows(VortexException.class, rows::hasNext);
-			assertEquals(0, Native.openHandles(), "the failed read freed its stream");
-			assertFalse(rows.hasNext(), "a failed iteration has ended");
+			try (QuadIterator rows = new QuadIterator(new NativeStream(store, codes))) {
+				assertEquals(1, Native.openHandles());
+				assertThrows(VortexException.class, rows::hasNext);
+				assertEquals(0, Native.openHandles(), "the failed read freed its stream");
+				assertFalse(rows.hasNext(), "a failed iteration has ended");
+			}
 		}
 	}
 
