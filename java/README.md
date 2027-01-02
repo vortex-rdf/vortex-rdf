@@ -26,14 +26,14 @@ With Maven:
 <dependency>
   <groupId>io.github.vortex-rdf</groupId>
   <artifactId>vortex-rdf</artifactId>
-  <version>0.16.0</version>
+  <version>0.17.0</version>
 </dependency>
 ```
 
 With Gradle:
 
 ```kotlin
-implementation("io.github.vortex-rdf:vortex-rdf:0.16.0")
+implementation("io.github.vortex-rdf:vortex-rdf:0.17.0")
 ```
 
 The jar includes the native library for these systems:
