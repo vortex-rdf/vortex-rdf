@@ -90,6 +90,10 @@ enforces the commit format the generator relies on. The script's header says how
 to refresh the `[Unreleased]` section and how to cut a release, which also sets
 every declared version.
 
+Keep entries to one to three short sentences: what changed for the user, with at
+most one before/after figure. Breaking changes also name what was removed or
+renamed and how to migrate. Further details belong in the pull request.
+
 Each entry links its commit and author. Author names resolve to GitHub `@handles`
 when a token is available (`GITHUB_TOKEN`, or borrowed from `gh auth token`) **and
 the commit has been pushed to GitHub** — so push your branch before generating if
