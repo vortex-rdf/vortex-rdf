@@ -446,9 +446,14 @@ impl VortexRdfStore {
     /// Every read takes the keeps in the order given (a probe's reads give
     /// them in column order, [`in_column_order`]), settled first by the
     /// bounds ([`settled_keeps`](Self::settled_keeps)), so a keep holding
-    /// none of the view's codes reads nothing. A read of every row runs
-    /// them when called ([`keep_many_now`](Self::keep_many_now)). Any other
-    /// takes first the keeps answered without a pass over the view's rows,
+    /// none of the view's codes reads nothing. A read of every row of a view
+    /// no plan serves runs them when called
+    /// ([`keep_many_now`](Self::keep_many_now)): its rows come in base order
+    /// however its keeps are answered. A served view's keeps pick the order
+    /// its rows come in, so every read of it, whole or not, answers them the
+    /// one way, and a window is the whole read's rows from its offset: that
+    /// way, and every other window's, takes first the keeps answered without
+    /// a pass over the view's rows,
     /// in order (a subject set of a run whose ids are unread located in the
     /// base, as [`keep`](Self::keep) locates it, else
     /// [`keep_without_pass`](Self::keep_without_pass); a served view's
@@ -471,7 +476,7 @@ impl VortexRdfStore {
         let Some(keeps) = self.settled_keeps(keeps) else {
             return Ok(self.empty_view());
         };
-        if reach == usize::MAX {
+        if reach == usize::MAX && Served::of(&self.quads).is_none() {
             return self.keep_many_now(&keeps).await;
         }
         // A read of no row keeps none, so it reads nothing.

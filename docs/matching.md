@@ -1388,7 +1388,7 @@ read, in the order of the run they are read from.
 #### Combining keeps
 
 Prefer `keep_many` when all restrictions are known. It checks bounds
-first, then applies keeps in [column order](../core/src/store/query/keep/mod.rs#L592 "in_column_order"):
+first, then applies keeps in [column order](../core/src/store/query/keep/mod.rs#L597 "in_column_order"):
 subject, predicate, object, graph. Keeps on the same column keep their
 input order. The order of the calls does not change which rows satisfy
 all the restrictions, but it can affect the order in which they are read.
