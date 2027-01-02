@@ -689,3 +689,74 @@ async fn a_moved_runs_keep_on_a_bound_slot_is_checked_once() {
         );
     }
 }
+
+/// `big`'s two patterns kept to a range of subjects beside two of its four
+/// objects, each beside its keeps and a name. By copy the range alone would
+/// move to the quad table, and the objects' search of the run leaves it
+/// behind: the ranges stand on both sides of what that move costs.
+async fn ranges_beside_a_set(
+    store: &VortexRdfStore,
+) -> Vec<(String, CodePattern, [(QuadColumn, Keep); 2])> {
+    let objects = [
+        code_of(store, "\"v1\"").await,
+        code_of(store, "\"v3\"").await,
+    ];
+    let mut cases = Vec::new();
+    for (name, pattern) in big_patterns(store).await {
+        for (from, to) in [(100, 120), (100, 200), (100, 252), (100, 306), (0, 1_500)] {
+            let keeps = [
+                (QuadColumn::S, subjects(store, from, to).await),
+                (QuadColumn::O, Keep::set(objects)),
+            ];
+            cases.push((format!("{name}, s{from} to s{to}"), pattern, keeps));
+        }
+    }
+    cases
+}
+
+/// The first ten rows of a probe's read and the rest are its whole read,
+/// row for row, for a range of subjects beside a set of objects: what a
+/// read takes never picks the order its rows come in. The rows are brute
+/// force's, in every residency and by either index.
+#[tokio::test]
+async fn the_pages_of_a_range_beside_a_set_make_up_the_whole_read() {
+    for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
+        let (_dir, stores) = range_stores(index).await;
+        for (residency, store) in &stores {
+            for (name, pattern, keeps) in ranges_beside_a_set(store).await {
+                let what = format!("{index:?}, {residency}: {name}");
+                let probe = kept(pattern, &keeps);
+                let mut whole = probe_rows(store, &probe).await;
+                let mut pages = probe_rows(store, &probe.clone().window(0, Some(10))).await;
+                pages.extend(probe_rows(store, &probe.window(10, None)).await);
+                assert_eq!(pages, whole, "{what}: pages");
+                let mut want = brute(store, pattern, &keeps).await;
+                whole.sort_unstable();
+                want.sort_unstable();
+                assert_eq!(whole, want, "{what}: rows");
+            }
+        }
+    }
+}
+
+/// [`the_pages_of_a_range_beside_a_set_make_up_the_whole_read`], for the
+/// views [`run_probe`](VortexRdfStore::run_probe) gives.
+#[tokio::test]
+async fn the_page_views_of_a_range_beside_a_set_make_up_the_whole_view() {
+    for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
+        let (_dir, stores) = range_stores(index).await;
+        for (residency, store) in &stores {
+            let rows = async |probe: Probe| row_list(&store.run_probe(&probe).await.unwrap()).await;
+            for (name, pattern, keeps) in ranges_beside_a_set(store).await {
+                let probe = kept(pattern, &keeps);
+                let mut pages = rows(probe.clone().window(0, Some(10))).await;
+                pages.extend(rows(probe.clone().window(10, None)).await);
+                assert_eq!(
+                    pages,
+                    rows(probe).await,
+                    "{index:?}, {residency}: {name}: pages"
+                );
+            }
+        }
+    }
+}
