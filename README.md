@@ -83,7 +83,7 @@ for a map of the code and the lifecycle of a store.
 | [js/README.md](js/README.md) | the JavaScript/WebAssembly bindings |
 | [python/README.md](python/README.md) | the Python bindings |
 | [java/README.md](java/README.md) | the Java bindings |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | git hooks, the local CI mirror, doc-anchor checks, changelog generation |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | git hooks, the local CI mirror, doc-link checks, changelog generation |
 | [CHANGELOG.md](CHANGELOG.md) | release history |
 
 ## License

@@ -86,9 +86,9 @@ The file also stores its schema (`dtype`).
 The writer uses three editions. An edition specifies which features a
 reader needs to understand:
 
-- Vortex's frozen `core` edition `CORE_2026_08_3` ([`CORE_EDITION`](../core/src/session.rs#L79)): every encoding, layout, extension dtype and Vortex zone-map aggregate a store file may hold;
-- the store edition `vortexrdf2026.10.0` ([`STORE_EDITION`](../core/src/session.rs#L90)), whose one member is the root layout;
-- the value-counts edition `vortexrdf2026.11.0` ([`VALUE_COUNTS_EDITION`](../core/src/session.rs#L96)), whose one member is the graph columns' zone aggregate `vortexrdf.value_counts` (§3).
+- Vortex's frozen `core` edition `CORE_2026_08_3` ([`CORE_EDITION`](../core/src/session.rs)): every encoding, layout, extension dtype and Vortex zone-map aggregate a store file may hold;
+- the store edition `vortexrdf2026.10.0` ([`STORE_EDITION`](../core/src/session.rs)), whose one member is the root layout;
+- the value-counts edition `vortexrdf2026.11.0` ([`VALUE_COUNTS_EDITION`](../core/src/session.rs)), whose one member is the graph columns' zone aggregate `vortexrdf.value_counts` (§3).
 
 Readers must register `vortexrdf.value_counts` to use graph counts.
 Without counts, readers use zone bounds. The `g` column in a
@@ -103,8 +103,8 @@ per-chunk frames of reference but not per-block bit widths.
 ## 3. The store root: `vortex-rdf.store.v2`
 
 The root identifies a Vortex-RDF store. Core
-[registers it](../core/src/io/container/layout.rs#L173 "register") on
-every target under [`STORE_LAYOUT_ID`](../core/src/io/container/mod.rs#L31).
+[registers it](../core/src/io/container/layout.rs "register") on
+every target under [`STORE_LAYOUT_ID`](../core/src/io/container/mod.rs).
 An ordinary Vortex file with a different root is not a Vortex-RDF store.
 
 The example below uses the Dictionary layout and a by-copy index. Only
@@ -126,7 +126,7 @@ flowchart TD
 
 Two kinds of child:
 
-- **Child 0 is transparent** ([`QUAD_SOURCE_NAME`](../core/src/io/container/mod.rs#L36)):
+- **Child 0 is transparent** ([`QUAD_SOURCE_NAME`](../core/src/io/container/mod.rs)):
   the root delegates its dtype, row count and scan to it. A plain Vortex reader
   with the layout registered scans the file exactly like a quad table and never
   sees the components in its columns.
@@ -136,9 +136,9 @@ Two kinds of child:
   bounds, then the predicate counts.
 
 **Compatibility.** A higher root or index version requires a newer
-reader ([`INDEX_VERSION`](../core/src/io/container/mod.rs#L66)). The
+reader ([`INDEX_VERSION`](../core/src/io/container/mod.rs)). The
 dictionary must have the exact version the reader supports
-([`DICT_VERSION`](../core/src/io/container/mod.rs#L49)). Earlier versions
+([`DICT_VERSION`](../core/src/io/container/mod.rs)). Earlier versions
 sort terms by spelling, so build such a store again from its RDF source.
 Newer [predicate counts](#32-the-predicate-counts) and
 [window bounds](#54-how-it-is-stored) can be skipped. The reader trusts
@@ -147,7 +147,7 @@ and copy each referenced quad's graph correctly.
 
 ### 3.1 The inventory
 
-The root's metadata is a JSON document ([`WireMetadata`](../core/src/io/container/wire.rs#L310))
+The root's metadata is a JSON document ([`WireMetadata`](../core/src/io/container/wire.rs))
 carried inside the Layout flatbuffer, so it is read with the footer:
 
 ```json
@@ -190,10 +190,10 @@ carried inside the Layout flatbuffer, so it is read with the footer:
 |---|---|
 | `version` | the metadata grammar; readers reject any value but `1` |
 | `quads_sorted` | the writer's provenance that the quad rows are in **global `(s, p, o, g)` order** — the only thing a reader may restore the subject `IsSorted` stamp from, since Vortex statistics do not record sortedness |
-| `components[i]` | describes child `i + 1` ([`StoreComponentDescriptor`](../core/src/io/container/wire.rs#L150)) |
+| `components[i]` | describes child `i + 1` ([`StoreComponentDescriptor`](../core/src/io/container/wire.rs)) |
 | `name` | the child's identity; non-empty, unique, never `quad-source` |
 | `role` | `dictionary`, `index` or `other` |
-| `implementation` | the slug a reader interprets the columns through — the key of the registry behind [`known_component`](../core/src/store/indexes/components.rs#L64) |
+| `implementation` | the slug a reader interprets the columns through — the key of the registry behind [`known_component`](../core/src/store/indexes/components.rs) |
 | `version` | the implementation's version, positive; an index child above the version a reader reads (`INDEX_VERSION`) fails the open, and so does a dictionary child of any version but `DICT_VERSION` ([§3](#3-the-store-root-vortex-rdfstorev2)); a predicate-counts child above `PREDICATE_COUNTS_VERSION`, or a window-bounds child above `DICT_BOUNDS_VERSION`, is skipped unless `required` ([§3.2](#32-the-predicate-counts)) |
 | `required` | a reader that cannot interpret a required component **must fail the open**; an unknown optional component is skipped |
 | `sorted` | `true` for indexes, the dictionary, its window bounds and predicate counts. Defaults to `false` when absent. Indexes must be sorted regardless of the flag ([§10](#10-what-a-file-must-satisfy)). |
@@ -203,8 +203,8 @@ carried inside the Layout flatbuffer, so it is read with the footer:
 
 On open the layout checks that the child count is `1 + components.len()`,
 that child 0 has the root's row count, and that every component child's dtype
-matches its descriptor ([`deserialize`](../core/src/io/container/layout.rs#L129));
-[`classify_component`](../core/src/store/persist/open.rs#L95) then turns each
+matches its descriptor ([`deserialize`](../core/src/io/container/layout.rs));
+[`classify_component`](../core/src/store/persist/open.rs) then turns each
 descriptor into the dictionary, a known index, the predicate counts, the
 window bounds, or a skip. It classifies every child but the dictionary by its
 implementation slug alone, whatever its name. The open classifies the
@@ -213,7 +213,7 @@ roster once, and every later read reaches a child only through it.
 ### 3.2 The predicate counts
 
 A Dictionary-layout file this crate writes ends with one more child,
-`stats:predicates` ([`PREDICATE_COUNTS_NAME`](../core/src/io/container/mod.rs#L71)):
+`stats:predicates` ([`PREDICATE_COUNTS_NAME`](../core/src/io/container/mod.rs)):
 each predicate's quads, distinct subjects and distinct objects, exact —
 VoID's `void:triples`, `void:distinctSubjects` and `void:distinctObjects` of
 each property partition, counted over quads. A view whose match binds a
@@ -234,8 +234,8 @@ predicate the quads hold, in code order:
 | `objects` | their distinct objects, from 1 to `rows` |
 
 Its descriptor says `role: other`, implementation `predicate-counts`
-([`PREDICATE_COUNTS_IMPLEMENTATION`](../core/src/io/container/mod.rs#L73)),
-version 1 ([`PREDICATE_COUNTS_VERSION`](../core/src/io/container/mod.rs#L78)),
+([`PREDICATE_COUNTS_IMPLEMENTATION`](../core/src/io/container/mod.rs)),
+version 1 ([`PREDICATE_COUNTS_VERSION`](../core/src/io/container/mod.rs)),
 `required: false` and `sorted: true`, each column a `u64`. At
 [open](#8-reading-a-file), the reader loads the first child with this
 implementation, regardless of its name. Without usable counts, it reports
@@ -306,7 +306,7 @@ column
 
 An id column — a `u64` term-code `s`, `p`, `o`, `g` or `val`, or a `u64`
 row-id `rid` — takes the same pipeline with one change, through the writer's
-per-field override ([`child_strategy`](../core/src/io/container/sources.rs#L168)):
+per-field override ([`child_strategy`](../core/src/io/container/sources.rs)):
 if it does not dictionary-encode (a row-id column never does: its ids are
 unique), it coalesces toward ~2 MiB, 262,144 rows per leaf. A code column that
 dictionary-encodes keeps its codes at ~1 MiB: they are as narrow as its
@@ -330,7 +330,7 @@ The reader uses this structure in three ways:
   code zone map, a minimum greater than the maximum causes `InvalidInput`.
 - **Count graphs.** A complete graph record has one count per graph,
   strictly increasing graph codes and counts that sum to the block size.
-  [`decode_states`](../core/src/zone_stats/zone_map.rs#L507) ignores
+  [`decode_states`](../core/src/zone_stats/zone_map.rs) ignores
   inconsistent records. Writers must still supply correct statistics
   because other pruning paths [trust the records](#10-what-a-file-must-satisfy).
 - **Search encoded values.** A [chunk probe](../encoded-search/src/layout/mod.rs)
@@ -352,19 +352,19 @@ the dtype alone decides the layout ([§4](#4-the-quad-table)).
 | Property | Value |
 |---|---|
 | `name` / `role` | `dictionary` / `dictionary` |
-| `implementation` / `version` | `sorted-terms-fsst-v1` / 3 ([`DICT_VERSION`](../core/src/io/container/mod.rs#L49)); a child of any other version is refused at open: a newer one as a store to open with a newer vortex-rdf, an earlier one, whose terms are sorted by spelling, as a store to build again |
+| `implementation` / `version` | `sorted-terms-fsst-v1` / 3 ([`DICT_VERSION`](../core/src/io/container/mod.rs)); a child of any other version is refused at open: a newer one as a store to open with a newer vortex-rdf, an earlier one, whose terms are sorted by spelling, as a store to build again |
 | `required` / `sorted` | `true` / `true` |
 | `bracketed_iris` | `true` when every IRI the writer wrote is spelled `<`, its text, `>` (always, from RDF this crate parsed; a term built by hand, as a `RawQuad`'s, may not be): a `STR()` prefix over the IRIs is then the code range of `<` and the prefix ([matching.md §15.4](matching.md#154-predicates-and-the-dictionary-handle)) |
 | `sections` | the type section map ([§5.2](#52-the-type-section-map)): the sections the terms fall in, in code order |
-| schema | [`_dict_term`](../core/src/store/layouts/dictionary/storage/mod.rs#L35): non-nullable `Utf8`; then one nullable field for each value column the terms fill ([§5.3](#53-the-value-columns)) |
+| schema | [`_dict_term`](../core/src/store/layouts/dictionary/storage/mod.rs "COL_DICT_TERM"): non-nullable `Utf8`; then one nullable field for each value column the terms fill ([§5.3](#53-the-value-columns)) |
 | contents | every distinct term of the dataset — subjects, predicates, objects, graph names and the default graph's `""` in one namespace — each once, sorted by type, then by value ([§5.1](#51-the-order)) |
 | codes | implicit: the term at row *i* has code *i* |
-| size limit | none in the format, nor in the out-of-core build; the in-memory build caps it at `i32::MAX` terms ([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L62)), and an engine that narrows codes to `Int32` checks the dictionary's length first ([interfaces.md §1](interfaces.md#1-rows-as-columns-without-arrow)) |
+| size limit | none in the format, nor in the out-of-core build; the in-memory build caps it at `i32::MAX` terms ([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs)), and an engine that narrows codes to `Int32` checks the dictionary's length first ([interfaces.md §1](interfaces.md#1-rows-as-columns-without-arrow)) |
 
 ### 5.1 The order
 
 A term's place is a key read off its spelling alone
-([`TermKey`](../core/src/store/layouts/dictionary/order/key.rs#L303)): its
+([`TermKey`](../core/src/store/layouts/dictionary/order/key.rs)): its
 class, its section, whether it has a value, the value, and the spelling.
 Both builds and every lookup compute the same key, so the terms and the type
 section map are all a reader needs to find a term again.
@@ -384,7 +384,7 @@ section map are all a reader needs to find a term again.
 | `blank` | blank nodes (`_:`) | one | its label |
 | `foreign` | any other spelling, which no build of this crate writes | one | nothing |
 
-The classes come in this order ([`TermClass`](../core/src/store/layouts/dictionary/order/key.rs#L26)),
+The classes come in this order ([`TermClass`](../core/src/store/layouts/dictionary/order/key.rs)),
 and the sections of one class in the byte order of their labels: the language
 tag, or the datatype's IRI. A section is its **valued part**, then its
 **tail**:
@@ -436,7 +436,7 @@ range of values is a range of codes. Thirteen terms, with `xsd:` for
 ### 5.2 The type section map
 
 The descriptor's `sections` lists the sections in code order, as parallel
-arrays ([`WireTypeSections`](../core/src/store/layouts/dictionary/order/sections.rs#L731)).
+arrays ([`WireTypeSections`](../core/src/store/layouts/dictionary/order/sections.rs)).
 The thirteen terms above are written with:
 
 ```json
@@ -474,11 +474,11 @@ A reader refuses at open a map whose arrays differ in length, an empty
 section or run, a tail larger than its section, classes out of order, labels
 of one class not strictly ascending as bytes, a class or a column it does not
 know, and a section that names another column than its class and label give
-([`from_wire`](../core/src/store/layouts/dictionary/order/sections.rs#L592)).
+([`from_wire`](../core/src/store/layouts/dictionary/order/sections.rs)).
 It holds the map for the store's lifetime, resident or file-backed: a term's
 section and part, a class's or a datatype's codes and the kind ranges are
 read off it with no term read. The public form is
-[`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs#L131),
+[`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs),
 from `DictSnapshot::sections` and `DictReader::sections`
 ([matching.md §15.4](matching.md#154-predicates-and-the-dictionary-handle)).
 
@@ -501,7 +501,7 @@ terms fill, in this order. A column no term fills is not written.
 
 Row *i* of a column is null unless term *i* is in the valued part of a
 section that names the column
-([`ValueColumn`](../core/src/store/layouts/dictionary/order/sections.rs#L25)).
+([`ValueColumn`](../core/src/store/layouts/dictionary/order/sections.rs)).
 No section names `tz_offset`: the valued terms of a `temporal-zoned` section
 fill it beside `date` or `datetime`, and no other term does. The values of a
 section's column ascend over its valued part, but for the `date` values of a
@@ -512,7 +512,7 @@ The numeric values are the ones a numeric comparison reads from the term
 The field's `rule` names which terms have a value in the column and what
 that value is; with the type section map it is the contract a reader reads
 the values by. A reader refuses at open, whether or not it reads the columns
-([`declared`](../core/src/store/layouts/dictionary/values.rs#L746)):
+([`declared`](../core/src/store/layouts/dictionary/values.rs)):
 
 - a field beside `_dict_term` that is none of these columns, or of another
   type than its column's;
@@ -523,7 +523,7 @@ the values by. A reader refuses at open, whether or not it reads the columns
 ### 5.4 How it is stored
 
 The term column is FSST-compressed **at the source**, in independent windows of
-65,536 terms ([`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs#L42)),
+65,536 terms ([`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs)),
 each an FSST array that carries its own symbol table, trained on the
 window's terms ([serialization.md §7](serialization.md#7-columns-per-layout)).
 A reader decodes every window with the table it carries, so windows that
@@ -532,7 +532,7 @@ array's lengths child, are bit-packed at the width of its longest term,
 one bit at least (one FastLanes node, no patches), rather than kept as
 32-bit integers; this crate's reads find each term through its codes and
 never read them. The child is written
-through its own strategy ([`dict_child_strategy`](../core/src/io/container/sources.rs#L448)):
+through its own strategy ([`dict_child_strategy`](../core/src/io/container/sources.rs)):
 a Struct whose every field is a Chunked layout of Flat leaves, written as
 handed over.
 
@@ -540,7 +540,7 @@ handed over.
   re-encoding, and no zone map: in this order a window's first and last term
   are not the least and the greatest of its bytes.
 - **A value column: a leaf is all nulls or all values**
-  ([`PieceStrategy`](../core/src/io/container/pieces.rs#L34)). The values of a
+  ([`PieceStrategy`](../core/src/io/container/pieces.rs)). The values of a
   valued part are cut where the part ends and where a term window does, and
   each run is compressed by the store's compressor into one leaf; the nulls
   between two runs, across any number of windows, are one constant leaf of a
@@ -556,9 +556,9 @@ column has leaves, reads each window's two terms from the window instead; a
 newer version of the component is skipped the same way.
 
 **Reading it from a file.** A file store is memory-mapped
-([`from_file`](../core/src/store/persist/open/file.rs#L75)) and the dictionary stays in
+([`from_file`](../core/src/store/persist/open/file.rs)) and the dictionary stays in
 its child
-([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L204)).
+([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs)).
 At open the handle reads the window bounds — one small leaf — and keeps, per
 window, its leaf and its first and last term, beside the type section map.
 Windows whose bounds are not in the dictionary's order fail the open.
@@ -593,14 +593,14 @@ flowchart TD
   (FSST is not order-preserving) and comparing it by its key: first its search
   samples, every 512th term, each held decoded once a search has decompressed
   it whole while the window's room of 128 bytes a sample lasts
-  ([`SearchSamples`](../core/src/store/layouts/dictionary/window_search.rs#L279)),
+  ([`SearchSamples`](../core/src/store/layouts/dictionary/window_search.rs)),
   then the run of at most 511 terms between two. With the samples held, a
   lookup decompresses nine terms at most, where a bisection of a whole
   65,536-term window takes sixteen, and a cold one no more than that
   bisection. Strings and language-tagged strings are compared by their
   spelling: the first byte two of them differ at gives the order of their
   keys, unless it is part of an escape
-  ([`TextOrder`](../core/src/store/layouts/dictionary/order/key.rs#L586)).
+  ([`TextOrder`](../core/src/store/layouts/dictionary/order/key.rs)).
   For a long one, a step decompresses only its start (its first 16 codes),
   and the whole term only where the start does not tell the order; a sample
   compared by its start alone is not held. A window's first or last term, and
@@ -611,7 +611,7 @@ flowchart TD
   window cache, once per batch in any order and with repeats, and only the
   asked rows are decompressed.
 - **A chunk's rows** decode in place, as against a resident dictionary
-  ([`decode_file_backed`](../core/src/store/layouts/dictionary/codec/file.rs#L121)):
+  ([`decode_file_backed`](../core/src/store/layouts/dictionary/codec/file.rs)):
   each window the chunk's codes fall in is taken once from the window cache,
   rebuilt on a miss by a segment read that completes at once over a mapping,
   and held until the chunk is decoded, and each row's terms are decompressed
@@ -678,12 +678,12 @@ The reader trusts `sorted: true` and uses the order below for binary search.
 
 ### Shared rules
 
-- **One entry per quad.** The [row count](../core/src/store/indexes/components.rs#L76 "check_component_rows")
+- **One entry per quad.** The [row count](../core/src/store/indexes/components.rs "check_component_rows")
   must match the quad table. `rid` identifies the original base row,
   not the position in the index. [Chained matches](matching.md#10-chained-matches)
   use those ids without renumbering them.
 - **Row ids are non-nullable `u64` values** in every layout.
-  The reader [rejects other widths](../core/src/store/persist/open.rs#L38 "check_id_columns")
+  The reader [rejects other widths](../core/src/store/persist/open.rs "check_id_columns")
   at open. Rebuild such a file from its RDF source. Both builders
   [check for overflow](serialization.md#8-secondary-indexes-at-build-time).
 - **Term values** are `u64` codes under `Dictionary` and `Utf8` strings
@@ -712,7 +712,7 @@ of scattered base rows. If the child lacks `g`, as in the string
 layouts, the reader checks the graph in the base.
 
 **Mapped files.** The reader does not load a whole index to query it.
-It [locates a run](../core/src/store/indexes/file.rs#L46 "locate_component_run")
+It [locates a run](../core/src/store/indexes/file.rs "locate_component_run")
 with chunk probes where possible. It can then fetch individual values
 or scan the matching range. If the probes cannot locate the run, the
 reader [scans the child with a filter](matching.md#8-the-index-resolvers).
@@ -855,8 +855,8 @@ before replacement. Mapping network filesystems is unsupported.
 
 ### What stays in memory
 
-The [file handle](../core/src/store/persist/native_file.rs#L44 "NativeStoreFile")
-and [dictionary reader](../core/src/store/layouts/dictionary/file_backed/mod.rs#L204 "FileBackedDict")
+The [file handle](../core/src/store/persist/native_file.rs "NativeStoreFile")
+and [dictionary reader](../core/src/store/layouts/dictionary/file_backed/mod.rs "FileBackedDict")
 share these structures across a store's views:
 
 | Structure | Lifetime or limit |
@@ -868,16 +868,16 @@ share these structures across a store's views:
 | Zone maps | Load on first use, by column. See below. |
 | [Predicate counts](#32-the-predicate-counts) | 32 bytes per predicate when present. |
 | Term dictionary bounds | First and last term per window, plus the [type section map](#52-the-type-section-map): a label and a few integers per section. |
-| [Rebuilt dictionary windows](#54-how-it-is-stored) | [4 MiB per open file](../core/src/store/layouts/dictionary/file_backed/cache.rs#L21 "WINDOW_CACHE_BYTES"), evicting the least recently used window first. |
-| [Decoded value leaves](#54-how-it-is-stored) | Another [4 MiB per open file](../core/src/store/layouts/dictionary/file_backed/values.rs#L46 "VALUE_CACHE_BYTES"), evicting the least recently used leaf first. |
+| [Rebuilt dictionary windows](#54-how-it-is-stored) | [4 MiB per open file](../core/src/store/layouts/dictionary/file_backed/cache.rs "WINDOW_CACHE_BYTES"), evicting the least recently used window first. |
+| [Decoded value leaves](#54-how-it-is-stored) | Another [4 MiB per open file](../core/src/store/layouts/dictionary/file_backed/values.rs "VALUE_CACHE_BYTES"), evicting the least recently used leaf first. |
 
 The window cache charges space for search samples and
-[4 KiB of overhead](../core/src/store/layouts/dictionary/file_backed/cache.rs#L27 "WINDOW_ENTRY_OVERHEAD")
+[4 KiB of overhead](../core/src/store/layouts/dictionary/file_backed/cache.rs "WINDOW_ENTRY_OVERHEAD")
 per window. Compressed code bytes and 32-bit code offsets are slices of
 the mapping; offsets of another width are converted, and the copy is
 charged. A full 65,536-term window costs about 23 KiB of cache space, so
 179 windows fit, those of 11.7 million terms. The value cache
-charges each leaf its decoded values and [256 bytes of overhead](../core/src/store/layouts/dictionary/file_backed/values.rs#L51 "VALUE_ENTRY_OVERHEAD").
+charges each leaf its decoded values and [256 bytes of overhead](../core/src/store/layouts/dictionary/file_backed/values.rs "VALUE_ENTRY_OVERHEAD").
 A leaf holds the values of one window at most: 512 KiB of integers or
 doubles, or 1 MiB of decimals.
 
@@ -916,7 +916,7 @@ can be processed independently. A split can cover several zones.
 | Operation | With a Tokio runtime |
 |---|---|
 | Read index row ids, or rows without a filter | Run on the calling task. Without a filter a split only slices its columns, and the reader decodes them. |
-| Read every row a filter keeps | Run a few splits on the calling task and use workers for more. The [limit](../core/src/store/scan/file_scans.rs#L89 "most_inline") is 32 splits for a filter on the predicate or the graph alone, 8 for one on the subject, the object or several columns, and 42 for one on a string layout's text. |
+| Read every row a filter keeps | Run a few splits on the calling task and use workers for more. The [limit](../core/src/store/scan/file_scans.rs "most_inline") is 32 splits for a filter on the predicate or the graph alone, 8 for one on the subject, the object or several columns, and 42 for one on a string layout's text. |
 | Count a filter, apply a keep, or decode the quads a filter keeps | Run one split on the calling task. Use workers for two or more. |
 | Find a filter's first matches, for a window, a capped count or an existence check | Run up to 42 splits on the calling task. Use workers for more. |
 | Stream a filter's rows or quads | Start on the calling task whatever the limit. Above it, use workers after the first split with a match, or after the first split of more than 42. |
@@ -934,7 +934,7 @@ projecting any result columns.
 
 With a file-backed dictionary, a quad scan keeps codes rather than
 decoded strings in the queue. At most
-[two chunks](../core/src/store/read/quads/file.rs#L297 "STREAM_DECODE_AHEAD")
+[two chunks](../core/src/store/read/quads/file.rs "STREAM_DECODE_AHEAD")
 decode ahead of the consumer. For small masked reads (fewer than 1,024
 rows), the consumer can decode the terms itself.
 
@@ -942,7 +942,7 @@ rows), the consumer can decode the terms itself.
 
 ## 9. The in-memory twin
 
-A resident store uses [`MemoryBase`](../core/src/store/view/mod.rs#L74).
+A resident store uses [`MemoryBase`](../core/src/store/view/mod.rs).
 Its data corresponds to the file's children, but it also holds the
 selection and probes needed to query them.
 
@@ -956,7 +956,7 @@ selection and probes needed to query them.
 | — | `probes: StructProbes` — encoded-search probes resolved once over the base's columns, shared by every view |
 | — | the source's `selection` and the base's `serve` — a view's restrictions ([matching.md §1](matching.md#1-what-a-match-produces)) |
 
-By contrast, [`FileBase`](../core/src/store/view/file.rs#L19) holds a file
+By contrast, [`FileBase`](../core/src/store/view/file.rs) holds a file
 handle, a filter and an optional serve plan. Its rows and indexes stay
 in the file. Reads reach them through probes or scans.
 
@@ -1038,33 +1038,33 @@ open rather than being read around.
 
 | Constant | Value | Defined in |
 |---|---|---|
-| `STORE_LAYOUT_ID` | `vortex-rdf.store.v2` | [`container/mod.rs`](../core/src/io/container/mod.rs#L31) |
-| `STORE_METADATA_VERSION` | 1 | [`wire.rs`](../core/src/io/container/wire.rs#L19) |
-| row block / zone size | 8,192 rows — the block a written column is repartitioned into, and its zone-map granularity (Vortex's default write strategy, kept) | [`ZONE_ROWS`](../core/src/zone_stats/zone_map.rs#L27) |
-| data block target | ~1 MiB (Vortex's default); ~2 MiB for an id column (a term code or a row id) that does not dictionary-encode | [`ONE_MEG`](../core/src/io/container/sources.rs#L113), [`child_strategy`](../core/src/io/container/sources.rs#L168) |
-| `DICT_CHUNK_ROWS` | 65,536 terms per FSST window and leaf | [`storage/mod.rs`](../core/src/store/layouts/dictionary/storage/mod.rs#L42) |
-| `WHOLE_RUN_MIN_ROWS` | 64 rows. Read longer or equal runs as blocks and batch shorter runs as point reads. | [`runs.rs`](../encoded-search/src/runs.rs#L7) |
-| `WINDOW_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's window cache may hold, and a chunk decode hold in place, each window charged the most its search samples may take, its code offsets where they had to be converted, and `WINDOW_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L21) |
-| `WINDOW_ENTRY_OVERHEAD` | 4 KiB charged per cached window beyond its chunk's bytes | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L27) |
-| `VALUE_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's decoded value leaves may hold, each charged its values' bytes and `VALUE_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs#L46) |
-| `VALUE_ENTRY_OVERHEAD` | 256 bytes charged per kept value leaf beyond its values' bytes | [`values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs#L51) |
-| `DICT_VERSION` | 3 | [`container/mod.rs`](../core/src/io/container/mod.rs#L49) |
-| `DICT_BOUNDS_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L62) |
-| `INDEX_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L66) |
-| `PREDICATE_COUNTS_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L78) |
-| `LOCATED_POINT_READ_MAX_ROWS` | 1,024 rows. Use probes for short located runs. File reads of consecutive positions, and a `Probe`'s in memory, can use probes at any length. | [`selection.rs`](../core/src/store/view/selection.rs#L251) |
-| `EAGER_RID_READ_MAX_ROWS` | 256 rows. A [file-backed copy](matching.md#82-secondarybycopy--two-sorted-quad-copies) reads ids immediately up to this width and defers them above it. | [`indexes/file.rs`](../core/src/store/indexes/file.rs#L34) |
-| `SCATTERED_POINT_READ_MAX_ROWS` | 256 rows. Use point reads for small scattered selections. [File reads](matching.md#11-what-the-derived-view-costs-at-read-time) can also use them for sparse ids per split. | [`selection.rs`](../core/src/store/view/selection.rs#L262) |
-| `POINT_READ_ROWS` | 256 rows — exact row ids at most one per this many rows of the splits holding them check a pending filter by point reads, which cost about what a filtered scan spends on that many rows ([matching.md §7](matching.md#7-the-file-path)) | [`read_plan.rs`](../core/src/store/scan/read_plan.rs#L23) |
-| `POINT_KEEP_MAX_ROWS` | 4,096 rows — a keep tests a selection at most this wide, and sparse as `POINT_READ_ROWS` asks, by point reads at its rows rather than a pass over the splits they touch ([matching.md §15](matching.md#15-narrowing-beyond-a-pattern)) | [`rates.rs`](../core/src/store/query/planner/rates.rs#L99) |
-| `POINT_IDS_PER_SPLIT` | 16 ids — exact ids at most this many per split they touch are read point by point, where a take through the chunk probes pays a fixed cost per leaf ([matching.md §11](matching.md#11-what-the-derived-view-costs-at-read-time)) | [`read_plan.rs`](../core/src/store/scan/read_plan.rs#L34) |
-| `TAKE_ROWS` | 16 rows — exact ids at most one per this many rows of their splits are taken at their rows rather than scanned | [`read_plan.rs`](../core/src/store/scan/read_plan.rs#L29) |
-| `DENSE_MATCHES` | 65,536 rows — a probe's read of every row past an offset finds the matches of a pending filter until it has this many, more than one per `TAKE_ROWS` rows from the first of them on, then reads on by the filter; fewer or sparser matches are all found first and read by their ids ([matching.md §15.2](matching.md#152-window-size_capped-exists)) | [`window/file.rs`](../core/src/store/query/window/file.rs#L28) |
-| `PIN_POINT_MIN_ROWS` | 64 rows — a point read of rows that passed a filter of code equalities (the rows its masks keep, the ids a window resolved it into) leaves out the columns the filter pins, as a take or a projection always does, only from this many rows ([matching.md §11](matching.md#11-what-the-derived-view-costs-at-read-time)) | [`file_exprs.rs`](../core/src/store/scan/file_exprs.rs#L107) |
-| `SplitWork` | 1, 8, 32 or 42 splits — the most a loop over a filter's splits runs on its calling task, by what it does in each, before it spreads them over the runtime's workers ([§8](#8-reading-a-file)) | [`file_scans.rs`](../core/src/store/scan/file_scans.rs#L58) |
-| `DEFAULT_CHUNK_ROWS` | 100,000 rows per builder chunk: an emitted chunk's size, an index child chunk's size (a producer batch size; the writer re-blocks at 8,192) | [`builders/mod.rs`](../core/src/store/builders/mod.rs#L52) |
-| `DEFAULT_RUN_ROWS` | 1,048,576 entries per out-of-core spill run: quads per quad run, entries per index-family run (whose `u32` row offsets this bounds) | [`builders/mod.rs`](../core/src/store/builders/mod.rs#L60) |
-| `DEFAULT_FAN_IN` | 128 runs — the most spill runs one out-of-core merge reads at once; a build of more pre-merges its oldest until 128 remain ([serialization.md §6](serialization.md#6-pipeline-b--sorted-out-of-core)) | [`builders/mod.rs`](../core/src/store/builders/mod.rs#L68) |
+| `STORE_LAYOUT_ID` | `vortex-rdf.store.v2` | [`container/mod.rs`](../core/src/io/container/mod.rs) |
+| `STORE_METADATA_VERSION` | 1 | [`wire.rs`](../core/src/io/container/wire.rs) |
+| row block / zone size | 8,192 rows — the block a written column is repartitioned into, and its zone-map granularity (Vortex's default write strategy, kept) | [`ZONE_ROWS`](../core/src/zone_stats/zone_map.rs) |
+| data block target | ~1 MiB (Vortex's default); ~2 MiB for an id column (a term code or a row id) that does not dictionary-encode | [`ONE_MEG`](../core/src/io/container/sources.rs), [`child_strategy`](../core/src/io/container/sources.rs) |
+| `DICT_CHUNK_ROWS` | 65,536 terms per FSST window and leaf | [`storage/mod.rs`](../core/src/store/layouts/dictionary/storage/mod.rs) |
+| `WHOLE_RUN_MIN_ROWS` | 64 rows. Read longer or equal runs as blocks and batch shorter runs as point reads. | [`runs.rs`](../encoded-search/src/runs.rs) |
+| `WINDOW_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's window cache may hold, and a chunk decode hold in place, each window charged the most its search samples may take, its code offsets where they had to be converted, and `WINDOW_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs) |
+| `WINDOW_ENTRY_OVERHEAD` | 4 KiB charged per cached window beyond its chunk's bytes | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs) |
+| `VALUE_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's decoded value leaves may hold, each charged its values' bytes and `VALUE_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs) |
+| `VALUE_ENTRY_OVERHEAD` | 256 bytes charged per kept value leaf beyond its values' bytes | [`values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs) |
+| `DICT_VERSION` | 3 | [`container/mod.rs`](../core/src/io/container/mod.rs) |
+| `DICT_BOUNDS_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs) |
+| `INDEX_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs) |
+| `PREDICATE_COUNTS_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs) |
+| `LOCATED_POINT_READ_MAX_ROWS` | 1,024 rows. Use probes for short located runs. File reads of consecutive positions, and a `Probe`'s in memory, can use probes at any length. | [`selection.rs`](../core/src/store/view/selection.rs) |
+| `EAGER_RID_READ_MAX_ROWS` | 256 rows. A [file-backed copy](matching.md#82-secondarybycopy--two-sorted-quad-copies) reads ids immediately up to this width and defers them above it. | [`indexes/file.rs`](../core/src/store/indexes/file.rs) |
+| `SCATTERED_POINT_READ_MAX_ROWS` | 256 rows. Use point reads for small scattered selections. [File reads](matching.md#11-what-the-derived-view-costs-at-read-time) can also use them for sparse ids per split. | [`selection.rs`](../core/src/store/view/selection.rs) |
+| `POINT_READ_ROWS` | 256 rows — exact row ids at most one per this many rows of the splits holding them check a pending filter by point reads, which cost about what a filtered scan spends on that many rows ([matching.md §7](matching.md#7-the-file-path)) | [`read_plan.rs`](../core/src/store/scan/read_plan.rs) |
+| `POINT_KEEP_MAX_ROWS` | 4,096 rows — a keep tests a selection at most this wide, and sparse as `POINT_READ_ROWS` asks, by point reads at its rows rather than a pass over the splits they touch ([matching.md §15](matching.md#15-narrowing-beyond-a-pattern)) | [`rates.rs`](../core/src/store/query/planner/rates.rs) |
+| `POINT_IDS_PER_SPLIT` | 16 ids — exact ids at most this many per split they touch are read point by point, where a take through the chunk probes pays a fixed cost per leaf ([matching.md §11](matching.md#11-what-the-derived-view-costs-at-read-time)) | [`read_plan.rs`](../core/src/store/scan/read_plan.rs) |
+| `TAKE_ROWS` | 16 rows — exact ids at most one per this many rows of their splits are taken at their rows rather than scanned | [`read_plan.rs`](../core/src/store/scan/read_plan.rs) |
+| `DENSE_MATCHES` | 65,536 rows — a probe's read of every row past an offset finds the matches of a pending filter until it has this many, more than one per `TAKE_ROWS` rows from the first of them on, then reads on by the filter; fewer or sparser matches are all found first and read by their ids ([matching.md §15.2](matching.md#152-window-size_capped-exists)) | [`window/file.rs`](../core/src/store/query/window/file.rs) |
+| `PIN_POINT_MIN_ROWS` | 64 rows — a point read of rows that passed a filter of code equalities (the rows its masks keep, the ids a window resolved it into) leaves out the columns the filter pins, as a take or a projection always does, only from this many rows ([matching.md §11](matching.md#11-what-the-derived-view-costs-at-read-time)) | [`file_exprs.rs`](../core/src/store/scan/file_exprs.rs) |
+| `SplitWork` | 1, 8, 32 or 42 splits — the most a loop over a filter's splits runs on its calling task, by what it does in each, before it spreads them over the runtime's workers ([§8](#8-reading-a-file)) | [`file_scans.rs`](../core/src/store/scan/file_scans.rs) |
+| `DEFAULT_CHUNK_ROWS` | 100,000 rows per builder chunk: an emitted chunk's size, an index child chunk's size (a producer batch size; the writer re-blocks at 8,192) | [`builders/mod.rs`](../core/src/store/builders/mod.rs) |
+| `DEFAULT_RUN_ROWS` | 1,048,576 entries per out-of-core spill run: quads per quad run, entries per index-family run (whose `u32` row offsets this bounds) | [`builders/mod.rs`](../core/src/store/builders/mod.rs) |
+| `DEFAULT_FAN_IN` | 128 runs — the most spill runs one out-of-core merge reads at once; a build of more pre-merges its oldest until 128 remain ([serialization.md §6](serialization.md#6-pipeline-b--sorted-out-of-core)) | [`builders/mod.rs`](../core/src/store/builders/mod.rs) |
 
 ---
 

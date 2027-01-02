@@ -31,15 +31,15 @@ sequenceDiagram
 | What the engine needs | What it calls |
 |---|---|
 | A result it can narrow again, count or read | `match_pattern`, `run_probe` |
-| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L80), [`code_chunks`](../core/src/store/read/chunks.rs#L126) |
-| Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L202), [`index_components`](../core/src/store/read/metadata.rs#L315), [`partitions`](../core/src/store/query/partitions.rs#L29) |
-| Term ↔ code, term predicates, the order of the codes (kind ranges, type sections), a value column's values by code, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L336) (from [`dict_reader`](../core/src/store/mod.rs#L182)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
+| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs), [`code_chunks`](../core/src/store/read/chunks.rs) |
+| Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs), [`index_components`](../core/src/store/read/metadata.rs), [`partitions`](../core/src/store/query/partitions.rs) |
+| Term ↔ code, term predicates, the order of the codes (kind ranges, type sections), a value column's values by code, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs) (from [`dict_reader`](../core/src/store/mod.rs)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
-| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L189), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L360) |
-| A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L83) ([§6](#6-a-store-file-through-vortexs-reader)) |
-| The Vortex types those calls take and return | core's re-export of Vortex, [`vortex`](../core/src/lib.rs#L99) |
+| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs) |
+| A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs) ([§6](#6-a-store-file-through-vortexs-reader)) |
+| The Vortex types those calls take and return | core's re-export of Vortex, [`vortex`](../core/src/lib.rs) |
 
-Import [`vortex_rdf_core::vortex`](../core/src/lib.rs#L99) to use the same
+Import [`vortex_rdf_core::vortex`](../core/src/lib.rs) to use the same
 Vortex types as core without adding a separate dependency.
 
 ## 1. Rows as columns, without Arrow
@@ -87,10 +87,10 @@ and reads only the selected rows. Streams apply the same masks as needed.
 
 A `Probe` combines a pattern, optional code restrictions and a result
 window. Convert a `CodePattern` for codes alone, or use
-[`Probe::from_slots`](../core/src/store/query/batch/probe.rs#L95) for
+[`Probe::from_slots`](../core/src/store/query/batch/probe.rs) for
 mixed terms and codes.
 
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L299) streams selected
+[`probe_code_chunks`](../core/src/store/query/batch.rs) streams selected
 columns in `probe_codes` order. If the probe resolves to a contiguous run,
 the stream walks it once, applying [keeps](#4-narrowing-natively) block by
 block up to the end of the requested window. It buffers unused matches
@@ -98,10 +98,10 @@ between pulls. For sparse results it can return a partial chunk after
 examining at least `max(batch_rows, 4096)` rows rather than scanning the
 entire run. Other probes use the view's `code_chunks`.
 
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L479) works on every
+[`probe_row_chunks`](../core/src/store/query/batch.rs) works on every
 layout. It returns `QuadRows`: code columns with a `DictReader` if all
 rows use the dictionary, or `SharedQuad`s otherwise.
-[`decode_row_chunk`](../core/src/store/read/chunks.rs#L156) decodes each
+[`decode_row_chunk`](../core/src/store/read/chunks.rs) decodes each
 distinct term once per chunk.
 
 | Read | Python | Java | JavaScript |
@@ -205,7 +205,7 @@ spawn its first task after it has returned its first rows.
 | Scans that decode quads, including N-Triples and N-Quads export and a text layout's filtered quads | Workers even for one split; file-backed dictionary decoding can run separately | Inline |
 
 How many splits are a few [depends on the work in each](file-format.md#scans).
-The [scan driver](../core/src/store/scan/file_scans.rs#L30 "ScanDriver")
+The [scan driver](../core/src/store/scan/file_scans.rs "ScanDriver")
 looks for a runtime at the first poll. See
 [file reads](file-format.md#8-reading-a-file) for read-ahead and decoding
 limits.
@@ -385,7 +385,7 @@ of an `AVG`, what an unbound or ill-typed operand does to its group, and
 `DISTINCT` are the engine's.
 
 A `MIN` or a `MAX` over a pattern's column needs no fold.
-[`probe_code_bounds`](../core/src/store/query/batch.rs#L346)`(probe, column)`
+[`probe_code_bounds`](../core/src/store/query/batch.rs)`(probe, column)`
 answers the least and the greatest code of one column over a probe's rows, its
 keeps and window applied, or `None` where it has no row; a sorted run with
 nothing left to check that ascends in the column is read at its two ends alone,
@@ -400,7 +400,7 @@ the section's range of codes on that column, which gives that section's bounds.
 A store whose rows are not all in its term dictionary refuses the read.
 
 A `COUNT` by value, or an exact `SUM`, needs no fold either.
-[`probe_value_counts`](../core/src/store/query/batch.rs#L401)`(probe, column)`
+[`probe_value_counts`](../core/src/store/query/batch.rs)`(probe, column)`
 answers the distinct codes of the column over the same rows, ascending, each
 beside the number of rows holding it, two empty columns where there is no
 row; a sorted run with nothing left to check that ascends in the column and
@@ -470,16 +470,16 @@ right identity for each cache:
 | `DictReader::dictionary_id()` or `DictSnapshot::dictionary_id()` | The same term-to-code mapping | Re-encode constants. Different ids give no guarantee that codes agree. |
 
 **Never truncate or rewrite a mapped file in place.** A
-[`from_file`](../core/src/store/persist/open/file.rs#L75) mapping can outlive
+[`from_file`](../core/src/store/persist/open/file.rs) mapping can outlive
 the original handle through a view, partition or stream. Unix allows a
 rename over the path and existing readers keep the original file. Windows
 refuses the rename while the file is mapped.
-[`from_file_in_memory`](../core/src/store/persist/open/file.rs#L84) loads
+[`from_file_in_memory`](../core/src/store/persist/open/file.rs) loads
 the whole file and needs no further access to it.
 
 ## 6. A store file through vortex's reader
 
-Use [`vortex_session`](../core/src/lib.rs#L83) to register the store layout
+Use [`vortex_session`](../core/src/lib.rs) to register the store layout
 and encodings with the Vortex reader. A scan of the
 [root](file-format.md#3-the-store-root-vortex-rdfstorev2) reads the **base
 quad table**, not a filtered view or its auxiliary indexes. The schema

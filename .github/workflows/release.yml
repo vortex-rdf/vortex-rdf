@@ -71,7 +71,7 @@ permissions:
   contents: read
 
 jobs:
-  # The full CI suite and the doc-anchor check run against the exact ref
+  # The full CI suite and the doc-link check run against the exact ref
   # being released; every publish job is gated on both. Dispatching from a
   # commit whose CI was skipped (docs-only path filters) or never ran is
   # therefore still safe.

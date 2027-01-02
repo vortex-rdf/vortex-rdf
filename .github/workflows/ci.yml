@@ -4,7 +4,7 @@ on:
   push:
     branches:
       - main
-    # Doc-only changes can't break the build (docs.yml checks their anchors).
+    # Doc-only changes can't break the build (docs.yml checks their links).
     # Repeated per event because path filters are not inherited across
     # triggers.
     paths-ignore:
