@@ -12,7 +12,7 @@
 //! `file`.
 
 #[cfg(feature = "file-io")]
-mod file;
+pub(crate) mod file;
 
 use crate::debug;
 use crate::error::Result;

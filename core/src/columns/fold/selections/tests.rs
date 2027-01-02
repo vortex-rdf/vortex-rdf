@@ -6,36 +6,40 @@ use super::super::tests::{
 };
 use super::*;
 
-/// The sums over `lists` of `values`, read as `typed`, every fifth row null by
-/// validity, with every column but the sums and the flags checked against a
+/// The sums over `lists` of `values`, read as `typed`, null where `validity`
+/// says so, with every column but the sums and the flags checked against a
 /// walk of each selection's rows. Answers the sums, the flags, and each
 /// selection's values that are not null, in the order they are added.
 fn check_lists<V: Copy + PartialOrd + Debug>(
     values: &[V],
     typed: FoldValues<'_>,
+    validity: Option<&[bool]>,
     lists: &[Vec<u64>],
     all_but: bool,
 ) -> Folded<V> {
-    let validity: Vec<bool> = (0..ROWS).map(|row| row % 5 != 0).collect();
     let rows = lists.concat();
     let mut offsets = vec![0];
     for list in lists {
         offsets.push(offsets[offsets.len() - 1] + list.len() as u64);
     }
-    let answer = sum_selections(typed, Some(&validity), &rows, &offsets, all_but).unwrap();
+    let answer = sum_selections(typed, validity, &rows, &offsets, all_but).unwrap();
 
     let mut kept = Vec::new();
     for (at, list) in lists.iter().enumerate() {
         let selected: Vec<u64> = if all_but {
-            (0..ROWS as u64).filter(|row| !list.contains(row)).collect()
+            let every = 0..values.len() as u64;
+            every
+                .filter(|row| list.binary_search(row).is_err())
+                .collect()
         } else {
             list.clone()
         };
         let values: Vec<V> = selected
             .iter()
             .map(|&row| row as usize)
+            .filter(|&r| validity.is_none_or(|valid| valid[r]))
             // A NaN alone does not compare with itself.
-            .filter(|&r| validity[r] && values[r].partial_cmp(&values[r]).is_some())
+            .filter(|&r| values[r].partial_cmp(&values[r]).is_some())
             .map(|r| values[r])
             .collect();
         assert_eq!(answer.counts[at], values.len() as u64, "count of {at}");
@@ -50,33 +54,33 @@ fn check_lists<V: Copy + PartialOrd + Debug>(
 }
 
 /// Checks the sums of each value type over `lists` against each selection's
-/// values added one at a time, the float sums to the bit.
+/// values added one at a time, the float sums to the bit, every fifth row
+/// null by validity.
 fn check_each_type(lists: &[Vec<u64>], all_but: bool) {
     let columns = seeded_columns();
+    let validity: Vec<bool> = (0..ROWS).map(|row| row % 5 != 0).collect();
+    let valid = Some(&validity[..]);
     let values = &columns.bools;
-    check_no_sums(check_lists(
-        values,
-        FoldValues::Bool(values),
-        lists,
-        all_but,
-    ));
+    let typed = FoldValues::Bool(values);
+    check_no_sums(check_lists(values, typed, valid, lists, all_but));
     let values = &columns.i16s;
-    check_no_sums(check_lists(values, FoldValues::I16(values), lists, all_but));
+    let typed = FoldValues::I16(values);
+    check_no_sums(check_lists(values, typed, valid, lists, all_but));
     let values = &columns.i32s;
-    check_no_sums(check_lists(values, FoldValues::I32(values), lists, all_but));
+    let typed = FoldValues::I32(values);
+    check_no_sums(check_lists(values, typed, valid, lists, all_but));
     let values = &columns.i64s;
-    check_i64_sums(check_lists(values, FoldValues::I64(values), lists, all_but));
+    let typed = FoldValues::I64(values);
+    check_i64_sums(check_lists(values, typed, valid, lists, all_but));
     let values = &columns.i128s;
-    check_i128_sums(check_lists(
-        values,
-        FoldValues::I128(values),
-        lists,
-        all_but,
-    ));
+    let typed = FoldValues::I128(values);
+    check_i128_sums(check_lists(values, typed, valid, lists, all_but));
     let values = &columns.f64s;
-    check_f64_sums(check_lists(values, FoldValues::F64(values), lists, all_but));
+    let typed = FoldValues::F64(values);
+    check_f64_sums(check_lists(values, typed, valid, lists, all_but));
     let values = &columns.f32s;
-    check_f32_sums(check_lists(values, FoldValues::F32(values), lists, all_but));
+    let typed = FoldValues::F32(values);
+    check_f32_sums(check_lists(values, typed, valid, lists, all_but));
 }
 
 /// Each value type's sums over overlapping selections, and over every row but
@@ -107,6 +111,128 @@ fn selections_sum_as_their_rows_one_at_a_time() {
     }
     assert_eq!(lists.len(), 12);
     check_each_type(&lists, true);
+}
+
+/// The float sums of every row but each of any number of lists, over a
+/// column of any length, equal their rows added one at a time in row order,
+/// to the bit: with no null, with NaNs alone, and with rows null by validity
+/// too.
+#[test]
+fn every_row_but_a_list_adds_in_row_order_however_many_lists() {
+    const LISTS: usize = 67;
+    let columns = seeded_columns();
+    let mut next = seeded();
+    for rows in [1, 40, 1023, 1024, 1025, 2500] {
+        // Lists of every density, and of the rows about each 1,024th.
+        let edges = [0, 1022, 1023, 1024, 1025, 2047, 2048, rows - 1];
+        let mut lists: Vec<Vec<u64>> = vec![vec![], (0..rows).collect()];
+        for edge in edges {
+            lists.push((edge..rows.min(edge + 2)).collect());
+        }
+        for left in [2, 3, 5, 20, 100, 250].into_iter().cycle() {
+            if lists.len() == LISTS {
+                break;
+            }
+            let listed = (0..rows).filter(|_| next().is_multiple_of(left));
+            lists.push(listed.collect());
+        }
+        // Any list at any place among those summed with it.
+        for at in (1..LISTS).rev() {
+            lists.swap(at, next() as usize % (at + 1));
+        }
+        // And lists of most rows, whose sums are not worth a pass.
+        for list in &mut lists[32..64] {
+            *list = (0..rows).filter(|_| !next().is_multiple_of(50)).collect();
+        }
+
+        let filled = |nan: bool| -> Vec<f64> {
+            let values = columns.f64s.iter().filter(|v| nan || !v.is_nan());
+            values.copied().cycle().take(rows as usize).collect()
+        };
+        let validity: Vec<bool> = (0..rows).map(|row| row % 5 != 3).collect();
+        for (values, validity) in [
+            (filled(false), None),
+            (filled(true), None),
+            (filled(true), Some(&validity[..])),
+        ] {
+            let narrow: Vec<f32> = values.iter().map(|&v| v as f32).collect();
+            for count in [1, 3, 12, 16, 17, 28, 32, 48, 64, LISTS] {
+                let lists = &lists[..count];
+                let typed = FoldValues::F64(&values);
+                check_f64_sums(check_lists(&values, typed, validity, lists, true));
+                let typed = FoldValues::F32(&narrow);
+                check_f32_sums(check_lists(&narrow, typed, validity, lists, true));
+            }
+        }
+    }
+}
+
+/// The sums of every row of `values` but each list, as 64-bit floats and as
+/// the same ones in 32 bits, where either width sums them side by side.
+fn side_by_side_sums(
+    values: &[f64],
+    validity: Option<&[bool]>,
+    lists: &[Vec<u64>],
+) -> [Vec<f64>; 2] {
+    for block in lists.chunks(16).chain(lists.chunks(32)) {
+        let listed = block.iter().map(|list| list.len() as u64).sum();
+        assert!(side_by_side_pays(block.len(), values.len(), listed));
+    }
+    let narrow: Vec<f32> = values.iter().map(|&v| v as f32).collect();
+    let typed = [FoldValues::F64(values), FoldValues::F32(&narrow)];
+    let (wide, ..) = check_lists(values, typed[0], validity, lists, true);
+    let (narrow, ..) = check_lists(&narrow, typed[1], validity, lists, true);
+    match (wide, narrow) {
+        (Sums::F64(wide), Sums::F32(narrow)) => [wide, narrow.into_iter().map(f64::from).collect()],
+        sums => panic!("not the sums of floats: {sums:?}"),
+    }
+}
+
+/// An infinity is in the sums that keep its row and in no other, where a sum
+/// that keeps one of either sign is a NaN, and in none where its row is null.
+#[test]
+fn an_infinity_is_only_in_the_sums_that_keep_its_row() {
+    let mut values = [1.0; 100];
+    (values[1], values[3], values[5]) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY);
+    let validity: Vec<bool> = (0..100).map(|row| row != 5).collect();
+    let lists = vec![[vec![], vec![1], vec![3], vec![1, 3]]; 8].concat();
+    for sums in side_by_side_sums(&values, Some(&validity), &lists) {
+        for sums in sums.chunks(4) {
+            assert!(sums[0].is_nan(), "{}", sums[0]);
+            assert_eq!(sums[1..], [f64::NEG_INFINITY, f64::INFINITY, 97.0]);
+        }
+    }
+}
+
+/// Negative zeros sum to `+0`, which every sum starts at, whichever of their
+/// rows a sum keeps.
+#[test]
+fn negative_zeros_sum_to_positive_zero() {
+    let lists = vec![[vec![], vec![1], vec![0, 99], (0..100).collect()]; 8].concat();
+    for sums in side_by_side_sums(&[-0.0; 100], None, &lists) {
+        assert!(sums.iter().all(|sum| sum.to_bits() == 0), "{sums:?}");
+    }
+}
+
+/// Sums go side by side where that takes less time, which depends on how many
+/// rows they keep and on how many a list holds.
+#[test]
+fn sums_go_side_by_side_where_that_takes_less_time() {
+    for (selections, rows, listed, pays, shape) in [
+        (3, 100_000, 0, false, "three of every row"),
+        (4, 100_000, 1_600, true, "four of all but a few rows"),
+        (8, 100_000, 100_000, false, "all but each of eight groups"),
+        (9, 100_000, 100_000, true, "all but each of nine groups"),
+        (16, 100_000, 800_000, true, "sixteen of half the rows"),
+        (32, 100_000, 2_880_000, false, "32 of a tenth of the rows"),
+        (32, 100_000, 3_200_000, false, "32 of no row"),
+        (32, 1, 0, false, "32 of one row"),
+        (4, 20, 0, false, "four of twenty rows"),
+        (32, 20, 0, true, "32 of twenty rows"),
+        (32, 0, 0, false, "32 of an empty column"),
+    ] {
+        assert_eq!(side_by_side_pays(selections, rows, listed), pays, "{shape}");
+    }
 }
 
 /// A float sum over a list adds in the order listed, not in row order.

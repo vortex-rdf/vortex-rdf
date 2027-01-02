@@ -6,8 +6,9 @@
 //! keeps in flight. [`reads`] holds the one-shot reads, [`streams`] the chunk
 //! streams that read a pending filter's masks a split at a time, [`windows`]
 //! the windows that keep what the filter found and the streams over them,
-//! [`pieces`] the pieces a fold that stops early evaluates, and [`drivers`]
-//! where a read's splits run.
+//! [`offsets`] the reads of every row past an offset, [`pieces`] the pieces a
+//! fold that stops early evaluates, and [`drivers`] where a read's splits
+//! run.
 
 use super::*;
 
@@ -167,6 +168,7 @@ fn masked_reads(rec: &mut Recorder) -> Vec<crate::store::scan::read_plan::Masked
 }
 
 mod drivers;
+mod offsets;
 mod pieces;
 mod reads;
 mod streams;

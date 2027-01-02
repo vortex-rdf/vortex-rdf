@@ -855,8 +855,10 @@ export function foldByGroup(values: FoldValues, groupIds: Float64Array | number[
  * and what a `validity` is, is as in `foldByGroup`.
  *
  * A selection costs its listed rows. With `allBut` that holds for all values
- * but floats after one pass over them; a float selection costs the rows it
- * keeps.
+ * but floats after one pass over them; a float selection also adds the rows
+ * it keeps, side by side with others where that takes less time. One pass
+ * over the values then serves up to 32 selections of 32-bit floats, or 16 of
+ * 64-bit ones.
  *
  * Throws a `RangeError` for a listed row the values do not have, for more
  * selections than the memory to sum them in can be reserved for, and for a

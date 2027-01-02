@@ -24,7 +24,7 @@ use crate::store::scan::file_scans::{
     ScanDriver, SplitWork, collected_splits, split_window, strict_ids,
 };
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
-use crate::store::scan::read_plan::ids_by_split;
+use crate::store::scan::read_plan::{TAKE_ROWS, ids_by_split};
 use crate::store::schema::RowId;
 use crate::store::view::selection::RowSelection;
 pub(super) use split_filter::SplitFilter;
@@ -202,7 +202,8 @@ pub(super) fn selection_split_ranges(
 /// its count, [`split_count`]) fed to `step` with the split's index among
 /// the ranges, until it answers `false`: the early-exit twin of
 /// [`count_matching_rows`]' loop, behind [`split_masks_until`],
-/// [`first_matching_rows`] and [`count_matching_rows_capped`].
+/// [`first_matching_rows`], [`matches_past`] and
+/// [`count_matching_rows_capped`].
 ///
 /// A fold that may stop at `want` matches runs on the calling task over as
 /// many splits as the lightest work does ([`SplitWork::Light`]), and spawned
@@ -213,10 +214,11 @@ pub(super) fn selection_split_ranges(
 /// evaluates the splits in [`growing_pieces`], so matches found in the first
 /// rows do not wait for the rest of their split; `step` then gets each
 /// piece, and the splits alone, not their pieces, count for where they run.
-/// A fold that wants as many matches as there are rows to evaluate cannot
-/// stop before the last of them: it runs as the loops that need every split
-/// do, by the `work` its `answer` has for each ([`ScanDriver::for_splits`]),
-/// [`split_window`] in flight.
+/// A fold that wants as many matches as there are rows to evaluate runs as
+/// the loops that need every split do, by the `work` its `answer` has for
+/// each ([`ScanDriver::for_splits`]), [`split_window`] in flight: it ends
+/// before the last of them only where the matches found tell `step` enough
+/// ([`matches_past`]).
 async fn fold_filter_splits_ordered<T, A, AFut, F>(
     filter: &Arc<SplitFilter>,
     (mask_selection, ranges): (Selection, Vec<Range<u64>>),
@@ -397,6 +399,58 @@ pub(crate) async fn first_matching_rows(
     .await?;
     ids.truncate(want);
     Ok(Buffer::from(ids))
+}
+
+/// How a read takes every match past an offset ([`matches_past`]).
+pub(crate) enum MatchesPast {
+    /// By their ids, ascending.
+    Ids(Buffer<RowId>),
+    /// By the filter, still to evaluate, from this row on: the first of them.
+    From(RowId),
+}
+
+/// How a read takes every match of `filter` inside the selection past the
+/// first `offset`. The splits are evaluated in file order, until `enough`
+/// matches past the offset are found, more than one in [`TAKE_ROWS`] of the
+/// rows from the first of them on: their read then goes on from there by the
+/// filter, which hands rows out from the first split it evaluates, where a
+/// scan at the matches' ids would wait for the last. So it evaluates fewer
+/// than [`TAKE_ROWS`] rows again for each match found here, the cheap part of
+/// reading it. Matches fewer or sparser are found to the last and read by
+/// their ids.
+pub(crate) async fn matches_past(
+    file: &NativeStoreFile,
+    filter: &PushedFilter,
+    selection: &RowSelection,
+    offset: usize,
+    enough: usize,
+) -> Result<MatchesPast> {
+    let answer = (filter.split_work(), split_mask);
+    let filter = SplitFilter::new(file, filter, selection)?;
+    let ranges = selection_split_ranges(file, selection)?;
+    let mut ids: Vec<RowId> = Vec::new();
+    let mut before = offset;
+    // The rows of the splits from the one holding the first id on.
+    let mut rows = 0;
+    let mut dense = false;
+    fold_filter_splits_ordered(&filter, ranges, usize::MAX, answer, |mask, range, _| {
+        let kept = mask.true_count();
+        if ids.is_empty() && kept <= before {
+            before -= kept;
+            return true;
+        }
+        push_kept_ids(&mut ids, &mask, range);
+        // The first such split may hold matches before the offset.
+        ids.drain(..std::mem::take(&mut before));
+        rows += range.end - range.start;
+        dense = ids.len() >= enough && ids.len() as u64 * TAKE_ROWS > rows;
+        !dense
+    })
+    .await?;
+    Ok(match ids.first() {
+        Some(&first) if dense => MatchesPast::From(first),
+        _ => MatchesPast::Ids(Buffer::from(ids)),
+    })
 }
 
 /// [`count_matching_rows`] stopping once `cap` matches are counted, for
