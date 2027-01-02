@@ -203,7 +203,8 @@ impl VortexRdfStore {
     /// read falls back to once its probe's located run gave no answer (the
     /// run declined the probe, or no located run applies): its keeps are
     /// then kept as that match keeps them, none left waiting for the view's
-    /// read to ask a run.
+    /// read to ask a run, and the rows past an offset are left to that read
+    /// ([`matched_window`](Self::matched_window)).
     async fn matched_probe(&self, probe: &Probe, unlocated: bool) -> Result<Self> {
         if self.has_pending_keeps() {
             let resolved = self.resolved().await?;
@@ -223,12 +224,31 @@ impl VortexRdfStore {
         if !windowed {
             return Ok(view);
         }
+        // One await over the matched view: held over two, it would take its
+        // room beside the match's future above, in every probe's read.
+        let window = view.matched_window(probe, unlocated).await?;
         // A window that cannot cut a row is the matched view itself.
+        Ok(window.unwrap_or(view))
+    }
+
+    /// The window of `probe`, whose match this view is, its keeps applied;
+    /// `None` when it cannot cut a row. `unlocated`, every row past an offset
+    /// is cut for a read that takes them all, by their ids or by the filter
+    /// ([`rows_past`](Self::rows_past)).
+    async fn matched_window(
+        &self,
+        probe: &Probe,
+        #[cfg_attr(not(feature = "file-io"), allow(unused_variables))] unlocated: bool,
+    ) -> Result<Option<Self>> {
+        #[cfg(feature = "file-io")]
+        if unlocated
+            && probe.limit.is_none()
+            && let Some(rest) = self.rows_past(probe.offset).await?
+        {
+            return Ok(Some(rest));
+        }
         let limit = probe.limit.unwrap_or(usize::MAX);
-        Ok(view
-            .window_cutting(probe.offset, limit)
-            .await?
-            .unwrap_or(view))
+        self.window_cutting(probe.offset, limit).await
     }
 
     /// The `(s, p, o, g)` code columns of one probe's rows: a located run's
@@ -442,7 +462,7 @@ impl VortexRdfStore {
             let columns = self.probe_codes(probe).await?.into();
             return Ok(QuadRows::Codes { columns, dict });
         }
-        let view = self.run_probe(probe).await?;
+        let view = self.matched_probe(probe, true).await?;
         Ok(QuadRows::Terms(view.shared_quads_vec().await?))
     }
 
@@ -477,7 +497,7 @@ impl VortexRdfStore {
                 })
                 .boxed());
         }
-        let view = self.run_probe(probe).await?;
+        let view = self.matched_probe(probe, true).await?;
         let chunks = view.row_chunks(batch_rows)?;
         // The view decodes its own chunks, so the stream holds it; a chunk
         // that fails to decode ends the stream as a failed read does.

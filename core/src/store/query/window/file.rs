@@ -1,19 +1,31 @@
 //! What a window reads of a file view's filter: the masks a first window
 //! takes its matches from ([`filter_window`](VortexRdfStore::filter_window)),
 //! the first matches of any other window over a filter
-//! ([`first_matches_file`](VortexRdfStore::first_matches_file)), and whether
-//! the view's one-shot reads take the filter by its masks first
+//! ([`first_matches_file`](VortexRdfStore::first_matches_file)), the matches
+//! past an offset as far as a read of them all needs
+//! ([`rows_past`](VortexRdfStore::rows_past)), and whether the view's one-shot
+//! reads take the filter by its masks first
 //! ([`reads_masks_first`](VortexRdfStore::reads_masks_first)).
 
 use std::sync::Arc;
 
 use vortex_buffer::Buffer;
 
+use crate::debug;
 use crate::error::Result;
+use crate::store::persist::native_file::NativeStoreFile;
+use crate::store::scan::file_exprs::PushedFilter;
+use crate::store::scan::file_filter::MatchesPast;
 use crate::store::scan::{file_filter, read_plan};
 use crate::store::schema::RowId;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{FileBase, FileFilter, VortexRdfStore};
+
+/// The fewest matches past an offset whose density decides how a read of them
+/// all goes on ([`rows_past`](VortexRdfStore::rows_past)). Fewer may mislead:
+/// dense in their first splits and sparse in the rest, all of them take less
+/// time to read by their ids.
+pub(crate) const DENSE_MATCHES: usize = 65_536;
 
 impl VortexRdfStore {
     /// Whether this view's one-shot reads take its pending filter by the
@@ -23,20 +35,61 @@ impl VortexRdfStore {
     /// probes, at a selection the reads by id decline. The choice those
     /// reads make, made here without reading.
     pub(in crate::store) fn reads_masks_first(&self) -> Result<bool> {
-        let (
-            Some(FileBase {
-                file,
-                filter: FileFilter::Pending(filter),
-                serve: None,
-                ..
-            }),
-            ViewSelection::Exact(selection),
-        ) = (self.quads.file(), &self.quads.selection)
-        else {
+        let Some((file, filter, selection)) = self.filtered_selection() else {
             return Ok(false);
         };
         let primary = self.layout.strategy().primary_column_names();
         read_plan::ExactRead::reads_masks(file, primary, Some(filter), selection)
+    }
+
+    /// The file, the filter and the selection of a file view with no serve
+    /// plan whose exact selected rows a filter is still to be evaluated over;
+    /// `None` for any other view.
+    fn filtered_selection(&self) -> Option<(&NativeStoreFile, &PushedFilter, &RowSelection)> {
+        match (self.quads.file()?, &self.quads.selection) {
+            (
+                FileBase {
+                    file,
+                    filter: FileFilter::Pending(filter),
+                    serve: None,
+                    ..
+                },
+                ViewSelection::Exact(selection),
+            ) => Some((file, filter, selection)),
+            _ => None,
+        }
+    }
+
+    /// The rows past this view's first `offset`, for a read that takes them
+    /// all: of a view with a [`filtered_selection`](Self::filtered_selection),
+    /// its matches' ids, as [`window`](Self::window) finds them, or, where the
+    /// first [`DENSE_MATCHES`] of them are too dense to read by their ids, the
+    /// selection from the first of them on, the filter pending still
+    /// ([`file_filter::matches_past`]), so that their read need not wait for
+    /// the last. How many rows such a view has is not known, so it is no
+    /// window for a caller to chain on. `None` for any other view.
+    pub(in crate::store) async fn rows_past(&self, offset: usize) -> Result<Option<Self>> {
+        let Some((file, filter, selection)) = self.filtered_selection() else {
+            return Ok(None);
+        };
+        let t = debug::timer();
+        let past = file_filter::matches_past(file, filter, selection, offset, DENSE_MATCHES);
+        let quads = match past.await? {
+            MatchesPast::Ids(ids) => {
+                debug::step!(t, "[window] offset {offset} of a filter: {} ids", ids.len());
+                let ids = ViewSelection::Exact(RowSelection::from_ids(ids));
+                self.quads.with_selection(ids).with_filter_resolved()
+            }
+            MatchesPast::From(first) => {
+                debug::step!(
+                    t,
+                    "[window] offset {offset} of a filter: on from row {first}"
+                );
+                let rest = selection.clone().intersect_range(first..file.row_count());
+                self.quads.with_selection(ViewSelection::Exact(rest))
+            }
+        };
+        Ok(Some(self.derived(quads)))
     }
 
     /// `window(0, limit)` of a file view with a filter its selected rows must

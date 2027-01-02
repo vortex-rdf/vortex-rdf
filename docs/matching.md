@@ -591,7 +591,7 @@ Each stage in the code, and where the details are below:
 | 1 · subject chunk probe and prefix | [`file.rs:42-49`](../core/src/store/query/matching/file.rs#L42-L49 "A bound subject on a sorted file"), [`locate_subject`](../core/src/store/query/matching/file.rs#L224), [`locate_subject_run`](../core/src/store/scan/subject_runs.rs#L23), [`narrow_subject_run`](../core/src/store/scan/subject_runs.rs#L46) | [§7.1](#71-subject-chunk-probe) |
 | 2 · secondary-index routing | [`file.rs:50-63`](../core/src/store/query/matching/file.rs#L50-L63 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L553) | [§8](#8-the-index-resolvers) |
 | 3 · pushed-down filter | [`file.rs:20-89`](../core/src/store/query/matching/file.rs#L20-L89 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L30) | [§7.3](#73-what-ends-up-on-the-view) |
-| 4 · selection and serve plan | [`file.rs:68-69`](../core/src/store/query/matching/file.rs#L68-L69 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L278) and [`file.rs:153-167`](../core/src/store/query/matching/file.rs#L153-L167 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L255), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L457) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
+| 4 · selection and serve plan | [`file.rs:68-69`](../core/src/store/query/matching/file.rs#L68-L69 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L278) and [`file.rs:153-167`](../core/src/store/query/matching/file.rs#L153-L167 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L255), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L511) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
 | 5 · filter at sparse ids | [`file.rs:169-184`](../core/src/store/query/matching/file.rs#L169-L184 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L240) | [§7.3](#73-what-ends-up-on-the-view) |
 
 Why check sparse ids early? If only a few candidate rows fall in each
@@ -636,7 +636,7 @@ bisects; the column's handle keeps them for later probes
 ### 7.2 Zone-map pruning
 
 When neither an index nor a subject search finds a range,
-[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L457)
+[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L511)
 checks the filter conditions against statistics, without reading rows.
 It returns the smallest range enclosing all candidate zones. A scan
 skips any gaps inside that range using the same zone masks.
@@ -1411,7 +1411,7 @@ report `pending_filter` and the previous upper bound.
 - A full read, export, chained match or split into multiple partitions
   resolves waiting keeps once for the view and its clones.
 - A [probe](#153-batches) can turn a single allowed code on a free
-  subject, predicate or object into a [pattern binding](../core/src/store/query/batch.rs#L606 "keep_bindings")
+  subject, predicate or object into a [pattern binding](../core/src/store/query/batch.rs#L626 "keep_bindings")
   only when that preserves both rows and order. It can apply lookups
   before testing the remaining keeps together. An early stop is valid
   only after all conditions on the rows have been checked.
@@ -1473,6 +1473,17 @@ Small limits use [growing pieces](../core/src/store/scan/pieces.rs#L31 "growing_
 within each split, so a successful `exists()` need not scan the split
 to the end. Full counts have no ordering requirement and can add split
 counts as they finish.
+
+**Every row past an offset.** A window past an offset knows its rows
+exactly, so `window(offset, usize::MAX)` finds every match before it
+answers. A probe's read with an offset and no limit needs no such
+window. On file, over a pending filter, it
+[evaluates splits](../core/src/store/scan/file_filter.rs#L421 "matches_past")
+until it has found 65,536 matches past the offset, more than one in 16
+of the rows from the first of them on. It then reads on from there by
+the filter, so its first rows need not wait for the last match. Fewer or
+sparser matches are all found first and read by their ids, which takes
+less time in all.
 
 If a first page with no offset reaches the end before filling up, the
 reader knows the exact result. For an exact selection with a pending
@@ -1779,7 +1790,7 @@ window, stream or capped count also merges first to preserve order.
 
 ### 15.6 A column's bounds and value counts
 
-[`probe_code_bounds`](../core/src/store/query/batch.rs#L326)`(&Probe, column)`
+[`probe_code_bounds`](../core/src/store/query/batch.rs#L346)`(&Probe, column)`
 answers the least and the greatest code of one column over a probe's rows,
 its keeps and window applied: those of the column `probe_codes` reads,
 `None` where it has no row. Codes rank the terms by type and then by value
@@ -1825,7 +1836,7 @@ subject, and no table a reference store holds sorts a predicate's objects. So
 the objects' bounds of `?p??` take a pass by reference, and two rows' codes by
 copy.
 
-[`probe_value_counts`](../core/src/store/query/batch.rs#L381)`(&Probe, column)`
+[`probe_value_counts`](../core/src/store/query/batch.rs#L401)`(&Probe, column)`
 answers the distinct codes of the column over the same rows, ascending, each
 beside the number of rows holding it: the kernel `value_counts` of the column
 `probe_codes` reads, sorted by code, and two empty columns where it has no
