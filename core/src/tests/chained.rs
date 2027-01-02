@@ -52,9 +52,9 @@ async fn wide_chain_stores() -> (Vec<tempfile::TempDir>, Vec<(String, VortexRdfS
 /// run left to its first read), every chained pattern that binds no role of
 /// the first one to another term is one match of both, the first view's ids
 /// never computed. The rows are what the second pattern selects among the
-/// first view's, read in base order with no plan. A chain that binds the
-/// predicate to another term matches the patterns one after the other, and
-/// selects nothing.
+/// first view's, in the order one match of both patterns has them, read off
+/// the index that one is. A chain that binds the predicate to another term
+/// matches the patterns one after the other, and selects nothing.
 #[tokio::test]
 async fn test_a_chained_match_is_one_match_of_both_patterns() {
     let (quads, graphs) = wide_chain_dataset();
@@ -62,40 +62,45 @@ async fn test_a_chained_match_is_one_match_of_both_patterns() {
     let (p1, p2) = (iri("p1"), iri("p2"));
     let o1 = plain_literal("o1");
     let s04 = iri_subject("s0004");
+    let of_p1 = |also: &dyn Fn(usize) -> bool| expected_strings(&quads, |i| i % 3 == 1 && also(i));
+    // Each chain's subject, predicate, object and graph, and its rows.
+    let chains = [
+        ("o", None, None, Some(&o1), None, of_p1(&|i| i % 5 == 1)),
+        ("s", Some(&s04), None, None, None, of_p1(&|i| i == 4)),
+        (
+            "g",
+            None,
+            None,
+            None,
+            Some(&graphs[1]),
+            of_p1(&|i| i % 2 == 1),
+        ),
+        (
+            "p again",
+            None,
+            Some(&p1),
+            Some(&o1),
+            None,
+            of_p1(&|i| i % 5 == 1),
+        ),
+    ];
     for (tag, store) in stores {
         let by_p = matched_view(&store, None, Some(&p1), None, None).await;
         let pending = selection_pending(&by_p);
-        let chains: [(&str, VortexRdfStore, Vec<String>); 4] = [
-            (
-                "o",
-                matched_view(&by_p, None, None, Some(&o1), None).await,
-                expected_strings(&quads, |i| i % 3 == 1 && i % 5 == 1),
-            ),
-            (
-                "s",
-                matched_view(&by_p, Some(&s04), None, None, None).await,
-                expected_strings(&quads, |i| i == 4),
-            ),
-            (
-                "g",
-                matched_view(&by_p, None, None, None, Some(&graphs[1])).await,
-                expected_strings(&quads, |i| i % 3 == 1 && i % 2 == 1),
-            ),
-            (
-                "p again",
-                matched_view(&by_p, None, Some(&p1), Some(&o1), None).await,
-                expected_strings(&quads, |i| i % 3 == 1 && i % 5 == 1),
-            ),
-        ];
-        for (name, chained, expected) in chains {
-            assert_eq!(served_component(&chained), None, "{tag} {name}");
-            assert!(!selection_pending(&chained), "{tag} {name}");
-            assert_eq!(view_strings(&chained).await, expected, "{tag} {name}");
+        for (name, s, p, o, g, expected) in &chains {
+            let tag = format!("{tag} {name}");
+            let chained = matched_view(&by_p, *s, *p, *o, *g).await;
+            let both = matched_view(&store, *s, Some(&p1), *o, *g).await;
+            let (read, want) = (chained.view_statistics(), both.view_statistics());
+            assert_eq!(read.served_component, want.served_component, "{tag}");
+            assert_eq!(read.sort_order, want.sort_order, "{tag}");
             assert_eq!(
-                chained.size().await.unwrap(),
-                expected.len(),
-                "{tag} {name}"
+                chained.quads_vec().await.unwrap(),
+                both.quads_vec().await.unwrap(),
+                "{tag}: in the order of one match"
             );
+            assert_eq!(&view_strings(&chained).await, expected, "{tag}");
+            assert_eq!(chained.size().await.unwrap(), expected.len(), "{tag}");
         }
         if pending {
             assert_eq!(
@@ -164,11 +169,15 @@ async fn test_only_a_wide_pending_view_chains_as_one_match() {
             usize::from(pending),
             "{tag}"
         );
-        // A chain on the chained view, whose ids are exact, composes.
+        // A chain on the chained view is one match of all three patterns
+        // where that view's 220 rows are nobody's to know yet, and else
+        // matches over them.
+        let unknown = chained.debug_pending_len() == Some(None);
+        let rec = Recorder::start();
         let again = matched_view(&chained, None, None, Some(&o1), None).await;
         assert_eq!(
             rec.count(&Event::ChainMerged),
-            usize::from(pending),
+            usize::from(unknown),
             "{tag}"
         );
         assert_eq!(
@@ -179,6 +188,7 @@ async fn test_only_a_wide_pending_view_chains_as_one_match() {
 
         // A probe on the predicate's view, counted or windowed, is one match
         // of both patterns too.
+        let rec = Recorder::start();
         let probe = Probe::new(None, None, Some(o1.clone()), None);
         assert_eq!(by_p.count_probe(&probe).await.unwrap(), 220, "{tag}");
         let first = Probe {
@@ -193,7 +203,7 @@ async fn test_only_a_wide_pending_view_chains_as_one_match() {
         );
         assert_eq!(
             rec.count(&Event::ChainMerged),
-            3 * usize::from(pending),
+            2 * usize::from(pending),
             "{tag}"
         );
     }

@@ -90,6 +90,7 @@ async fn run_copy_index_file_test(layout: LayoutStrategy, located: bool) {
         ServeExpectations {
             served_pending: !located,
             never_predicate_pending: !located,
+            chains_as_one_match: !located,
         },
     )
     .await;

@@ -189,10 +189,10 @@ override_hook! {
     /// has sets that wait.
     WAITING_LOOKUP_MIN: usize, forced_waiting_lookup_min, ForcedWaitingLookupMin;
 
-    /// While alive, a location of subjects in the base declines on this
-    /// thread when `true` (`query/keep/subjects.rs`), as one does where a
-    /// chunk its searches cross has no probe.
-    LOCATION_DECLINES: bool, forced_location_declines, ForcedLocationDeclines;
+    /// While alive, a location of subjects in the base finds no probe in the
+    /// last chunk its searches cross on this thread when `true`
+    /// (`query/keep/subjects.rs`).
+    LOCATION_GIVES_UP: bool, forced_location_gives_up, ForcedLocationGivesUp;
 
     /// While alive, a served view's point reads of its index's columns
     /// decline on this thread when `true` (`serve/memory.rs`,
@@ -265,6 +265,11 @@ override_hook! {
     ///
     /// [`Question::kind`]: crate::store::query::planner::Question::kind
     PICK: (&'static str, Pick), forced_pick, ForcedPick;
+
+    /// While alive, this thread's planner answers every question at random,
+    /// whatever its rule says: by a hash of the seed and the question, so one
+    /// question, asked again with the same facts, gets the same answer.
+    PICK_SEED: u64, random_picks, RandomPicks;
 }
 
 thread_local! {

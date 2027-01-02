@@ -52,6 +52,7 @@ use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::predicate_counts::HeldPredicate;
 use crate::store::query::located::CutRun;
+use crate::store::query::served::Served;
 use crate::store::schema::QuadColumn;
 
 /// The keeps waiting on a view, and the view they leave once a read runs
@@ -608,6 +609,13 @@ impl VortexRdfStore {
                     && let Some(kept) = Box::pin(unkept.pattern_kept(pending, usize::MAX)).await?
                 {
                     return Ok(kept);
+                }
+                // A served view's in the index's order, as its windows pass
+                // them: planned again, one might leave that order for a
+                // lookup in the base. Boxed as well: no other view's are
+                // passed here.
+                if Served::of(&unkept.quads).is_some() {
+                    return Box::pin(unkept.passed(&pending.passes(), usize::MAX)).await;
                 }
                 unkept.keep_many_now(keeps).await
             }

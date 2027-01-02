@@ -194,10 +194,6 @@ impl Backend {
         view_rows: usize,
         reach: usize,
     ) -> Result<Located> {
-        #[cfg(test)]
-        if crate::store::test_hooks::forced_location_declines() == Some(true) {
-            return Ok(Located::Declined);
-        }
         let Some((subjects, behind)) = self.subject_columns(pins) else {
             return Ok(Located::Declined);
         };
@@ -210,7 +206,11 @@ impl Backend {
         } else {
             usize::MAX
         };
-        let Some(runs) = subject_runs(&subjects, &behind, codes, reach).await? else {
+        let runs = subject_runs(&subjects, &behind, codes, reach).await?;
+        #[cfg(test)]
+        let runs =
+            runs.filter(|_| crate::store::test_hooks::forced_location_gives_up() != Some(true));
+        let Some(runs) = runs else {
             // Searched to the last subject behind a column pinned past the
             // prefix, the location gives up alike for every read.
             return Ok(if columns.is_empty() {

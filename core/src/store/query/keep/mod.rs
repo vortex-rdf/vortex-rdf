@@ -273,6 +273,18 @@ impl VortexRdfStore {
             drop(planned);
             return Box::pin(run.keep(column, keep)).await;
         }
+        // A subject range waiting for its run's move gives way to a keep the
+        // served run searches: the range waits as a pass, as when the two are
+        // kept together (`keep_many`), and this keep searches the rows
+        // beneath it. So it does where a read ran the move, or the order of
+        // the kept rows would depend on whether one did.
+        if let Some(range) = self.waiting_moved_range()
+            && self.served_searches(column, keep)
+        {
+            let unkept = self.without_pending_keeps();
+            let passed = Box::pin(unkept.pass_waits(QuadColumn::S, range)).await?;
+            return Box::pin(passed.keep(column, keep)).await;
+        }
         // Waiting keeps a read has run over every row: keep their run.
         if let Some(run) = self.resolved_if_run() {
             return Box::pin(run.keep(column, keep)).await;
@@ -281,17 +293,6 @@ impl VortexRdfStore {
         // as it ran when called, and its run is kept for the view and its
         // clones: this keep narrows the rows it finds.
         if self.has_waiting_lookup() {
-            // A subject range waiting for its run's move gives way to a keep
-            // the served run searches: the range waits as a pass, as when the
-            // two are kept together (`keep_many`), and this keep searches the
-            // rows beneath it, the move never read.
-            if let Some(range) = self.waiting_moved_range()
-                && self.served_searches(column, keep)
-            {
-                let unkept = self.without_pending_keeps();
-                let passed = Box::pin(unkept.pass_waits(QuadColumn::S, range)).await?;
-                return Box::pin(passed.keep(column, keep)).await;
-            }
             let run = Box::pin(self.resolved()).await?;
             return Box::pin(run.keep(column, keep)).await;
         }
@@ -563,18 +564,26 @@ impl VortexRdfStore {
     /// over them that stops once `reach` are kept: the first `reach` of
     /// them, every one for `usize::MAX`. A served view's are passed in the
     /// index's order and stay served
-    /// ([`served_passed`](Self::served_passed)); where an in-memory column
-    /// has no probe for that pass, its keeps run over every row, in order,
-    /// as [`keep_now`](Self::keep_now) runs them. Any other view's are
-    /// passed in base order.
+    /// ([`served_passed`](Self::served_passed)), every one of them a keep at
+    /// a time ([`served_pass`](Self::served_pass)); where an in-memory column
+    /// has no probe for either, its keep runs over every row as
+    /// [`keep_now`](Self::keep_now) runs it. Any other view's are passed in
+    /// base order.
     async fn passed(&self, passes: &[(QuadColumn, &Keep)], reach: usize) -> Result<Self> {
         if Served::of(&self.quads).is_some() {
-            if let Some(kept) = self.served_passed(passes, reach).await? {
+            if reach < usize::MAX
+                && let Some(kept) = self.served_passed(passes, reach).await?
+            {
                 return Ok(kept);
             }
             let mut view = self.clone();
             for (column, keep) in passes {
-                view = view.keep_now(*column, keep).await?;
+                // Boxed: a read that stops early keeps its future small.
+                let kept = match Box::pin(view.served_pass(*column, keep)).await? {
+                    Some(kept) => kept,
+                    None => view.keep_now(*column, keep).await?,
+                };
+                view = kept;
             }
             return Ok(view);
         }

@@ -162,6 +162,19 @@ impl<'a> Served<'a> {
         }
     }
 
+    /// The most rows the match's whole run may hold (the plans' `run_rows`):
+    /// what a keep is weighed against where its path decides the order of
+    /// the kept rows. No read changes it, as one changes
+    /// [`rows_at_most`](Self::rows_at_most), so the keep takes one path
+    /// whatever was read of the view before.
+    fn run_rows_at_most(&self) -> usize {
+        match &self.backend {
+            Backend::Memory { plan, .. } => plan.run_rows(),
+            #[cfg(feature = "file-io")]
+            Backend::File { plan, .. } => plan.run_rows_at_most(),
+        }
+    }
+
     /// Whether a pass over the view's rows reads `column`: on file always,
     /// in memory where a probe of the component reads it.
     pub(in crate::store::query) fn passes(&self, column: QuadColumn) -> bool {

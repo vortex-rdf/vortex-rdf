@@ -155,28 +155,28 @@ impl VortexRdfStore {
         column: QuadColumn,
         keep: &Keep,
     ) -> Result<Option<Self>> {
-        let Some(served) = Served::of(&self.quads) else {
-            return Ok(None);
-        };
         if let Some((kept, _)) = self
             .served_keep_without_pass(column, keep, true, usize::MAX)
             .await?
         {
             return Ok(Some(kept));
         }
-        self.served_pass(&served, column, keep).await
+        self.served_pass(column, keep).await
     }
 
     /// The rows of this served view whose `column` code the keep admits, by
     /// a pass testing every row the view covers, in the index's order: the
-    /// view narrowed to them, served, or the empty view. `None` for an
-    /// in-memory view whose column no probe of its component reads.
-    async fn served_pass(
+    /// view narrowed to them, served, or the empty view. `None` for a view
+    /// no plan serves, or an in-memory one whose column no probe of its
+    /// component reads.
+    pub(in crate::store::query) async fn served_pass(
         &self,
-        served: &Served<'_>,
         column: QuadColumn,
         keep: &Keep,
     ) -> Result<Option<Self>> {
+        let Some(served) = Served::of(&self.quads) else {
+            return Ok(None);
+        };
         let span = served.span().await?;
         if span.len() == 0 {
             return Ok(Some(self.empty_view()));
@@ -187,7 +187,7 @@ impl VortexRdfStore {
             return Ok(None);
         };
         observe!(ServedKeepPass(span.len()));
-        self.served_kept(served, ServedSpan::Kept(Arc::new(kept)))
+        self.served_kept(&served, ServedSpan::Kept(Arc::new(kept)))
             .map(Some)
     }
 
@@ -289,25 +289,20 @@ impl VortexRdfStore {
                     .served_kept(&served, kept)
                     .map(|kept| Some((kept, false)));
             }
-        } else if let (QuadColumn::S, Keep::Set(codes)) = (column, keep)
-            && decide(Question::ServedLocate {
-                subjects: codes.len(),
-                rows: rows.len(),
-            })
-            .is_lookup()
-        {
+        } else if let (QuadColumn::S, Keep::Set(codes)) = (column, keep) {
             let pins = keys.pins();
+            let run_rows = served.run_rows_at_most();
             let located = self
                 .quads
                 .backend
-                .located_subjects(&pins, codes.as_slice(), rows.len(), reach)
+                .located_subjects(&pins, codes.as_slice(), run_rows, reach)
                 .await?;
             match located {
                 Located::Rows(found) => return Ok(Some((self.located_view(found), false))),
                 // How many subjects it located depends on the reach; the
                 // pass's rows, read off the base, keep base order for all.
                 Located::GaveUp => {
-                    if let Some(passed) = self.served_pass(&served, column, keep).await? {
+                    if let Some(passed) = self.served_pass(column, keep).await? {
                         let kept = passed.served_on_base().await?;
                         return Ok(Some((kept, true)));
                     }
@@ -461,13 +456,17 @@ impl VortexRdfStore {
     }
 
     /// Whether this served view's run answers the keep of `column` to `keep`
-    /// by searching the column it is sorted by
-    /// ([`KeyRole::Sorted`]): a range, or a set whose searches cost less than
-    /// testing the view's rows ([`Question::ServedSearch`]). False for a view
-    /// no plan serves.
+    /// by searching the column it is sorted by ([`KeyRole::Sorted`]), a
+    /// subject range kept with it then passed rather than moved to the base:
+    /// a range, or a set whose searches cost less than testing the run's rows
+    /// ([`search_pays`]). It decides the order of the kept rows, so it is
+    /// weighed against the whole run
+    /// ([`run_rows_at_most`](Served::run_rows_at_most)). False for a view no
+    /// plan serves.
     pub(in crate::store::query) fn served_searches(&self, column: QuadColumn, keep: &Keep) -> bool {
         Served::of(&self.quads).is_some_and(|served| {
-            served.keys().role(column) == KeyRole::Sorted && served.may_look_up(column, keep, false)
+            served.keys().role(column) == KeyRole::Sorted
+                && search_pays(&keep.as_searched(), served.run_rows_at_most(), false)
         })
     }
 
@@ -576,39 +575,33 @@ impl Served<'_> {
         }
     }
 
-    /// Whether a lookup may answer the keep of `column` to `keep`, weighed
-    /// against the most rows the view may hold before its rows are found: a
-    /// lookup too costly over them is too costly over the rows it holds. The
+    /// Whether a lookup may answer the keep of `column` to `keep`. The
     /// pinned code answers a column the view's terms pin; a search, the
-    /// column the run is sorted by, a range (a set of consecutive codes among
-    /// them, [`looked_up`](Self::looked_up)) or a set, or several ranges at
-    /// two codes a range, whose searches cost less than the pass
-    /// ([`Question::ServedSearch`]); and, with `locate` (no keep a pass
-    /// answers waits before it), a location in the base, a subject set behind
-    /// it kept of the view's whole run ([`Question::ServedLocate`]), or the
-    /// move of the view's pattern's run to the base's rows of a subject range
-    /// behind it, which the move weighs ([`Question::RunToBase`]). Several
-    /// ranges behind that column are left to the pass: a location takes a
-    /// set's subjects, and a move one range.
+    /// column the run is sorted by, where it costs less than the pass
+    /// ([`search_pays`]), weighed against the most rows the view may hold
+    /// before its rows are found: a search too costly over them is too costly
+    /// over the rows it holds. With `locate` (no keep a pass answers waits
+    /// before it), a location in the base answers a subject set behind it
+    /// kept of the view's whole run ([`Question::ServedLocate`]), or the move
+    /// of the view's pattern's run to the base's rows a subject range behind
+    /// it, which the move weighs ([`Question::RunToBase`]): both leave the
+    /// index's order for the base's, so they are weighed against the whole
+    /// run ([`run_rows_at_most`](Self::run_rows_at_most)). Several ranges
+    /// behind that column are left to the pass: a location takes a set's
+    /// subjects, and a move one range.
     fn may_look_up(&self, column: QuadColumn, keep: &Keep, locate: bool) -> bool {
-        let at_most = self.rows_at_most();
         match (self.keys().role(column), &*self.looked_up(column, keep)) {
             (KeyRole::Pinned(_), _) => true,
-            (KeyRole::Sorted, keep) => keep.searched_codes().is_none_or(|codes| {
-                decide(Question::ServedSearch {
-                    codes,
-                    rows: at_most,
-                    pending: self.pending_run().is_some(),
-                })
-                .is_lookup()
-            }),
+            (KeyRole::Sorted, keep) => {
+                search_pays(keep, self.rows_at_most(), self.pending_run().is_some())
+            }
             (KeyRole::Behind, Keep::Set(codes)) => {
                 column == QuadColumn::S
                     && locate
                     && !self.is_narrowed()
                     && decide(Question::ServedLocate {
                         subjects: codes.len(),
-                        rows: at_most,
+                        rows: self.run_rows_at_most(),
                     })
                     .is_lookup()
             }
@@ -620,7 +613,7 @@ impl Served<'_> {
                 column == QuadColumn::S
                     && locate
                     && !self.is_narrowed()
-                    && moves_to_some_base(at_most as u64)
+                    && moves_to_some_base(self.run_rows_at_most() as u64)
                     && self.quads.subject_sorted()
             }
             (KeyRole::Behind, Keep::Ranges(_)) => false,
@@ -639,10 +632,9 @@ impl Served<'_> {
     /// view's rows, so a set's searches stop once they hold `reach`; runs,
     /// kept rows or a pending run may hold only part of theirs, so every code
     /// is searched. A set of consecutive codes is searched, and priced, as
-    /// the range it fills ([`Keep::as_searched`]), and several ranges as two
-    /// codes a range ([`Keep::searched_codes`]). `None` declines to the pass:
-    /// a set, or ranges, whose searches would not cost less than testing the
-    /// view's rows ([`Question::ServedSearch`]), or a column without probes.
+    /// the range it fills ([`Keep::as_searched`]). `None` declines to the
+    /// pass: a keep whose searches would not cost less than testing the
+    /// view's rows ([`search_pays`]), or a column without probes.
     async fn searched(
         &self,
         column: QuadColumn,
@@ -651,14 +643,7 @@ impl Served<'_> {
         reach: usize,
     ) -> Result<Option<ServedSpan>> {
         let keep = keep.as_searched();
-        if let Some(codes) = keep.searched_codes()
-            && !decide(Question::ServedSearch {
-                codes,
-                rows: rows.len(),
-                pending: matches!(rows, LookupRows::Pending(_)),
-            })
-            .is_lookup()
-        {
+        if !search_pays(&keep, rows.len(), matches!(rows, LookupRows::Pending(_))) {
             return Ok(None);
         }
         let Some(index) = self.index_column(column) else {
@@ -673,6 +658,22 @@ impl Served<'_> {
         };
         Ok(Some(self.rows_in(rows, &runs).await?))
     }
+}
+
+/// Whether searching the column a run is sorted by for the codes of `keep`,
+/// as a search takes it ([`Keep::as_searched`]), costs less than testing the
+/// run's `rows` rows, which a graph check is still to narrow where `pending`
+/// ([`Question::ServedSearch`]): a range always does; several ranges are
+/// searched as two codes each ([`Keep::searched_codes`]).
+fn search_pays(keep: &Keep, rows: usize, pending: bool) -> bool {
+    keep.searched_codes().is_none_or(|codes| {
+        decide(Question::ServedSearch {
+            codes,
+            rows,
+            pending,
+        })
+        .is_lookup()
+    })
 }
 
 /// The pattern a served view's run answers: its pins, which describe its
