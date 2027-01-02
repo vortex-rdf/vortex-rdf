@@ -4,11 +4,15 @@
 //! list. Selections may overlap, where the groups of a fold
 //! ([`fold_by_group`](super::fold_by_group)) do not.
 
-use std::iter;
+use std::ops::Range;
+use std::{array, iter};
 
 use vortex_buffer::Buffer;
 
 use super::{ExactValue, FoldError, FoldValue, FoldValues, Sums, Totals, check_validity, column};
+
+/// The rows that [`sum_side_by_side`] takes at a time.
+const PIECE_ROWS: usize = 1024;
 
 /// The partials of each selection of a column of values: parallel columns, a
 /// row a selection. A selection with no value has a count and a sum of 0.
@@ -39,8 +43,10 @@ pub struct SelectionSums {
 ///
 /// A selection costs its listed rows. With `all_but` that holds for the
 /// integers and the booleans after one pass over `values`, whose totals each
-/// list is taken back out of; a float selection costs the rows it keeps, as
-/// a rounded sum cannot be taken back.
+/// list is taken back out of. A rounded sum cannot be taken back, so a float
+/// selection also adds the rows it keeps. It does so side by side with others
+/// where that takes less time, and one pass over `values` then serves up to
+/// 32 selections of `f32`, or 16 of `f64`.
 pub fn sum_selections(
     values: FoldValues<'_>,
     validity: Option<&[bool]>,
@@ -59,8 +65,10 @@ pub fn sum_selections(
         FoldValues::I32(values) => sum_exact(Rows { values, validity }, lists),
         FoldValues::I64(values) => sum_exact(Rows { values, validity }, lists),
         FoldValues::I128(values) => sum_exact(Rows { values, validity }, lists),
-        FoldValues::F32(values) => sum_rounded(Rows { values, validity }, lists),
-        FoldValues::F64(values) => sum_rounded(Rows { values, validity }, lists),
+        // 128 bytes of sums fill half of the 16 registers of 16 bytes that
+        // x86-64 has at least, and leave half for the values.
+        FoldValues::F32(values) => sum_rounded::<_, 32>(Rows { values, validity }, lists),
+        FoldValues::F64(values) => sum_rounded::<_, 16>(Rows { values, validity }, lists),
     }
 }
 
@@ -89,8 +97,8 @@ fn sum_exact<V: ExactValue>(
 }
 
 /// [`sum_selections`] over a type whose sums round: every row but a list is
-/// added in row order, the gaps between the listed rows one after another.
-fn sum_rounded<V: FoldValue>(
+/// added in row order, up to `LANES` selections side by side.
+fn sum_rounded<V: FoldValue<Sum = V>, const LANES: usize>(
     column: Rows<'_, V>,
     lists: Lists<'_>,
 ) -> Result<SelectionSums, FoldError> {
@@ -99,18 +107,126 @@ fn sum_rounded<V: FoldValue>(
         answer.sum_listed(&column, &lists);
         return Ok(answer.finish());
     }
-    for (at, list) in lists.iter().enumerate() {
-        let mut totals = Totals::default();
-        let mut gap = 0;
-        for &row in list {
-            let row = row as usize;
-            column.add_all(&mut totals, gap..row);
-            gap = row + 1;
+    let rows = column.values.len();
+    let selections = lists.offsets.len() - 1;
+    let mut rest = lists.iter();
+    // The nulls of the whole column, counted once sums go side by side.
+    let mut column_nulls = None;
+    for first in (0..selections).step_by(LANES) {
+        let block = first..selections.min(first + LANES);
+        let listed = lists.offsets[block.end] - lists.offsets[block.start];
+        if !side_by_side_pays(block.len(), rows, listed) {
+            for (at, list) in block.zip(&mut rest) {
+                answer.set(at, column.sum_all_but(list));
+            }
+            continue;
         }
-        column.add_all(&mut totals, gap..column.values.len());
-        answer.set(at, totals);
+        let column_nulls = *column_nulls.get_or_insert_with(|| column.nulls(0..rows));
+        let block_lists: [&[u64]; LANES] = array::from_fn(|_| rest.next().unwrap_or_default());
+        let sums = sum_side_by_side(&column, column_nulls > 0, block_lists);
+        for (at, (list, sum)) in block.zip(iter::zip(block_lists, sums)) {
+            let nulls = match column_nulls {
+                0 => 0,
+                _ => column_nulls - column.nulls(list.iter().map(|&row| row as usize)),
+            };
+            let totals = Totals {
+                count: (rows - list.len()) as u64 - nulls,
+                nulls,
+                sum,
+                carry: 0,
+            };
+            answer.set(at, totals);
+        }
     }
     Ok(answer.finish())
+}
+
+/// Whether `selections` of `rows` rows each but a list, of `listed` rows in
+/// all, take less time side by side than one after another.
+///
+/// One after another they take an addition for each row that one keeps. Side
+/// by side they take the time of about 100 additions to begin, of 3 for each
+/// row, and of 4 more for a row that a list holds.
+fn side_by_side_pays(selections: usize, rows: usize, listed: u64) -> bool {
+    let rows = rows as u64;
+    let kept = selections as u64 * rows - listed;
+    kept > 100 + 3 * rows + 4 * listed.min(rows)
+}
+
+/// The sums of every row of `column` but those in each of `LANES` lists. Each
+/// row is added to every sum before the next row is, so each sum adds its
+/// rows in row order. Where a list holds the row, its sum adds a zero, and
+/// where the column has `nulls`, every sum adds a zero for each. A zero leaves
+/// a sum as it is, to the bit: one that starts at `+0` is never `-0`.
+fn sum_side_by_side<V: FoldValue<Sum = V>, const LANES: usize>(
+    column: &Rows<'_, V>,
+    nulls: bool,
+    mut lists: [&[u64]; LANES],
+) -> [V; LANES] {
+    const { assert!(LANES <= u32::BITS as usize, "a bit a list") };
+    let mut sums = [V::default(); LANES];
+    for (piece, values) in column.values.chunks(PIECE_ROWS).enumerate() {
+        let start = piece * PIECE_ROWS;
+        let end = start + values.len();
+        // Which lists hold each row of the piece, a bit a list.
+        let mut left_out = [0u32; PIECE_ROWS];
+        for (lane, list) in lists.iter_mut().enumerate() {
+            while let Some((&row, rest)) = list.split_first()
+                && row < end as u64
+            {
+                left_out[row as usize - start] |= 1 << lane;
+                *list = rest;
+            }
+        }
+        let zeroed;
+        let values = if nulls {
+            zeroed = column.zeroed(start..end);
+            &zeroed[..values.len()]
+        } else {
+            values
+        };
+        let mut next = 0;
+        for (at, &out) in left_out[..values.len()].iter().enumerate() {
+            if out != 0 {
+                add_to_all(&mut sums, &values[next..at]);
+                add_to_all_but(&mut sums, values[at], out);
+                next = at + 1;
+            }
+        }
+        add_to_all(&mut sums, &values[next..]);
+    }
+    sums
+}
+
+/// Adds `values` to each of `sums`, in their order.
+#[inline]
+fn add_to_all<V: FoldValue<Sum = V>, const LANES: usize>(sums: &mut [V; LANES], values: &[V]) {
+    // A copy of its own, which stays in registers.
+    let mut lanes = *sums;
+    for value in values {
+        for sum in &mut lanes {
+            *sum = value.add_to(*sum).0;
+        }
+    }
+    *sums = lanes;
+}
+
+/// Adds `value` to each of `sums`, a zero to those with their bit set in
+/// `out`.
+#[inline]
+fn add_to_all_but<V: FoldValue<Sum = V>, const LANES: usize>(
+    sums: &mut [V; LANES],
+    value: V,
+    out: u32,
+) {
+    for (lane, sum) in sums.iter_mut().enumerate() {
+        let value = if out >> lane & 1 == 1 {
+            V::default()
+        } else {
+            value
+        };
+        *sum = value.add_to(*sum).0;
+    }
 }
 
 /// A column of values with its validity.
@@ -126,6 +242,46 @@ impl<V: FoldValue> Rows<'_, V> {
         self.validity.is_none_or(|v| v[row])
     }
 
+    /// How many of `rows` are null.
+    fn nulls(&self, rows: impl Iterator<Item = usize>) -> u64 {
+        rows.filter(|&row| is_null(self.values[row], self.valid(row)))
+            .count() as u64
+    }
+
+    /// The values of `rows`, at most [`PIECE_ROWS`] of them, with a zero for
+    /// each null.
+    fn zeroed(&self, rows: Range<usize>) -> [V; PIECE_ROWS] {
+        let given = |value: V, valid| {
+            if is_null(value, valid) {
+                V::default()
+            } else {
+                value
+            }
+        };
+        let mut zeroed = [V::default(); PIECE_ROWS];
+        let values = iter::zip(&mut zeroed, &self.values[rows.clone()]);
+        match self.validity {
+            None => values.for_each(|(zeroed, &value)| *zeroed = given(value, true)),
+            Some(validity) => iter::zip(values, &validity[rows])
+                .for_each(|((zeroed, &value), &valid)| *zeroed = given(value, valid)),
+        }
+        zeroed
+    }
+
+    /// The totals of every row but those of `list`, which ascends: the gaps
+    /// between them, one after another.
+    fn sum_all_but(&self, list: &[u64]) -> Totals<V> {
+        let mut totals = Totals::default();
+        let mut gap = 0;
+        for &row in list {
+            let row = row as usize;
+            self.add_all(&mut totals, gap..row);
+            gap = row + 1;
+        }
+        self.add_all(&mut totals, gap..self.values.len());
+        totals
+    }
+
     /// Adds `rows` to `totals`, in their order.
     #[inline]
     fn add_all(&self, totals: &mut Totals<V>, rows: impl Iterator<Item = usize>) {
@@ -133,6 +289,13 @@ impl<V: FoldValue> Rows<'_, V> {
             totals.add(self.values[row], self.valid(row));
         }
     }
+}
+
+/// Whether a row is null: one that is not `valid`, or a NaN. It takes no
+/// branch, so a loop over rows can ask it of several at once.
+#[inline]
+fn is_null<V: FoldValue>(value: V, valid: bool) -> bool {
+    !valid | value.is_nan()
 }
 
 /// The lists of rows the selections are given by, one after another in

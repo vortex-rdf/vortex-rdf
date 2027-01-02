@@ -1266,8 +1266,10 @@ def sum_selections(
     list that does not strictly ascend raise ``ValueError``.
 
     A selection costs its listed rows. With `all_but` that holds for the
-    integers after one pass over the values; a float selection costs the rows
-    it keeps."""
+    integers after one pass over the values; a float selection also adds the
+    rows it keeps, side by side with others where that takes less time. One
+    pass over the values then serves up to 32 selections of 32-bit floats, or
+    16 of 64-bit ones."""
     ...
 
 def engine_counters() -> Dict[str, int]:

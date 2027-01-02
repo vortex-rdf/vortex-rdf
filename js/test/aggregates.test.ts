@@ -195,6 +195,30 @@ test('selections of computed values', () => {
     expect(sumSelections(floats, [], [0])).toEqual(selected([], [], new Float32Array(0)));
 });
 
+test('each of many float selections adds its rows in their order', () => {
+    // Enough selections to be summed side by side. 2^24 + 1 rounds back to 2^24
+    // in 32 bits, and 2^53 + 1 to 2^53 in 64. The last row is null.
+    for (const [floats, large] of [
+        [new Float32Array(40), 2 ** 24],
+        [new Float64Array(40), 2 ** 53],
+    ] as const) {
+        floats.set([large, 1, -large, 1]);
+        floats[39] = NaN;
+        // All but row 0, 1, 2 or 3, and every row, over and over.
+        const lists = Array.from({ length: 20 }, (_, i) => (i % 5 < 4 ? [i % 5] : []));
+        const offsets = [0];
+        for (const list of lists) offsets.push(offsets[offsets.length - 1] + list.length);
+        const sums = lists.map((_, i) => [2 - large, 1, large, 0, 1][i % 5]);
+        expect(sumSelections(floats, lists.flat(), offsets, { allBut: true })).toEqual(
+            selected(
+                lists.map((list) => 39 - list.length),
+                new Array(20).fill(1),
+                floats instanceof Float32Array ? Float32Array.from(sums) : Float64Array.from(sums),
+            ),
+        );
+    }
+});
+
 test('an overflow is flagged', () => {
     const most = 2n ** 63n - 1n;
     const over = foldByGroup(BigInt64Array.of(most, 1n, 7n), [0, 0, 1], 2);

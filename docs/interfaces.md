@@ -377,10 +377,12 @@ may overlap where groups do not. Each is a list of rows, added in the order
 listed, or, with `all_but`, every row but a strictly ascending list (each listed
 row is above the one before it), added in row order. A list costs its length.
 With `all_but` that holds after one pass over the values, except for `f32` and
-`f64`, where a selection costs the rows it keeps, since a rounded sum cannot be
-taken back. These are partials: numeric promotion between a group's datatypes,
-the division of an `AVG`, what an unbound or ill-typed operand does to its
-group, and `DISTINCT` are the engine's.
+`f64`: a rounded sum cannot be taken back, so a selection also adds the rows it
+keeps. It does so side by side with others where that takes less time, and one
+pass over the values then serves up to 32 selections of `f32`, or 16 of `f64`.
+These are partials: numeric promotion between a group's datatypes, the division
+of an `AVG`, what an unbound or ill-typed operand does to its group, and
+`DISTINCT` are the engine's.
 
 A `MIN` or a `MAX` over a pattern's column needs no fold.
 [`probe_code_bounds`](../core/src/store/query/batch.rs#L326)`(probe, column)`
