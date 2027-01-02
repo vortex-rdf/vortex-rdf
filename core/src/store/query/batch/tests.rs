@@ -37,7 +37,9 @@ fn batch_and_probe_futures_are_send() {
 /// match's future is paid by every such read. It holds the larger of the
 /// match's future and its keeps' with the view they run on, and its
 /// locals: neither the future of keeps left waiting (`keep_many`), which
-/// only `run_probe` takes, nor the view beside the match's future.
+/// only `run_probe` takes, nor the view beside the match's future. Windowed,
+/// it holds the larger of that and the window's future with the matched
+/// view, which is not beside the match's future either.
 #[tokio::test]
 async fn a_probes_general_match_holds_no_waiting_keeps_future() {
     let quads = futures::stream::iter(Vec::<Result<crate::RawQuad>>::new());
@@ -59,5 +61,12 @@ async fn a_probes_general_match_holds_no_waiting_keeps_future() {
         general <= slots.max(reaching + unkept) + locals,
         "{general} bytes: more than the match's {slots}, or the keeps' \
          {reaching} and a view's {unkept}, and {locals} of locals"
+    );
+    let windowed = size_of_val(&view.matched_probe(&probe, true));
+    let window = size_of_val(&view.window_cutting(1, 10));
+    assert!(
+        windowed <= general.max(window + unkept) + locals,
+        "{windowed} bytes: more than the kept match's {general}, or the \
+         window's {window} and a view's {unkept}, and {locals} of locals"
     );
 }

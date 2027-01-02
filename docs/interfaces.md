@@ -90,7 +90,7 @@ window. Convert a `CodePattern` for codes alone, or use
 [`Probe::from_slots`](../core/src/store/query/batch/probe.rs#L95) for
 mixed terms and codes.
 
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L279) streams selected
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L299) streams selected
 columns in `probe_codes` order. If the probe resolves to a contiguous run,
 the stream walks it once, applying [keeps](#4-narrowing-natively) block by
 block up to the end of the requested window. It buffers unused matches
@@ -98,7 +98,7 @@ between pulls. For sparse results it can return a partial chunk after
 examining at least `max(batch_rows, 4096)` rows rather than scanning the
 entire run. Other probes use the view's `code_chunks`.
 
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L459) works on every
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L479) works on every
 layout. It returns `QuadRows`: code columns with a `DictReader` if all
 rows use the dictionary, or `SharedQuad`s otherwise.
 [`decode_row_chunk`](../core/src/store/read/chunks.rs#L156) decodes each
@@ -383,7 +383,7 @@ the division of an `AVG`, what an unbound or ill-typed operand does to its
 group, and `DISTINCT` are the engine's.
 
 A `MIN` or a `MAX` over a pattern's column needs no fold.
-[`probe_code_bounds`](../core/src/store/query/batch.rs#L326)`(probe, column)`
+[`probe_code_bounds`](../core/src/store/query/batch.rs#L346)`(probe, column)`
 answers the least and the greatest code of one column over a probe's rows, its
 keeps and window applied, or `None` where it has no row; a sorted run with
 nothing left to check that ascends in the column is read at its two ends alone,
@@ -398,7 +398,7 @@ the section's range of codes on that column, which gives that section's bounds.
 A store whose rows are not all in its term dictionary refuses the read.
 
 A `COUNT` by value, or an exact `SUM`, needs no fold either.
-[`probe_value_counts`](../core/src/store/query/batch.rs#L381)`(probe, column)`
+[`probe_value_counts`](../core/src/store/query/batch.rs#L401)`(probe, column)`
 answers the distinct codes of the column over the same rows, ascending, each
 beside the number of rows holding it, two empty columns where there is no
 row; a sorted run with nothing left to check that ascends in the column and

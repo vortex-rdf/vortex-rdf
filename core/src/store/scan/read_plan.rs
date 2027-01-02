@@ -26,7 +26,7 @@ pub(super) const POINT_READ_ROWS: u64 = 256;
 /// many rows of the splits holding the ids: the mask filters a run-end column
 /// run by run over every split it touches, a take binary-searches the runs at
 /// each id.
-const TAKE_ROWS: u64 = 16;
+pub(super) const TAKE_ROWS: u64 = 16;
 
 /// Exact ids at most this many per split they touch are read point by point:
 /// a take through the chunk probes pays a fixed cost for every leaf it takes
