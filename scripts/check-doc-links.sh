@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
 # Verifies the relative markdown links in the hand-written docs: every linked
-# file exists and every `#Lnn` / `#Lnn-Lmm` anchor is within the file's line
-# count. A line anchor also has to name what it points at, so that code that
-# moves breaks the link. The name is checked against the anchored lines and
-# comes from, in this order:
-#   - the label, when it is a single backticked identifier
-#     ([`foo`](path#Lnn));
-#   - the link title ([in memory](path#Lnn "deleted"));
+# file exists, and a link into the source names a symbol that file defines, so
+# that code that moves to another file breaks the link and code that moves
+# within its file doesn't. The name comes from, in this order:
+#   - the link title ([in memory](path "deleted"));
+#   - the label, when it is a single backticked identifier ([`foo`](path));
 #   - the identifier that opens the table row the link sits in
-#     (| `FOO` | 4 | [`file.rs`](path#Lnn) |).
-# A line anchor with none of these is an error.
+#     (| `FOO` | 4 | [`file.rs`](path) |).
+# A file also defines the modules its path names. A link with no name stands
+# for the whole file. A link to a line (`path#Lnn`) is an error.
 #
 # Prints one `doc:line: message` per failure and exits 1 if there is any.
-# Run directly (`scripts/check-doc-anchors.sh`) or through scripts/ci-check.sh.
+# Run directly (`scripts/check-doc-links.sh`) or through scripts/ci-check.sh.
 # Needs only bash and python3.
 set -euo pipefail
 
@@ -32,25 +31,36 @@ import re
 import sys
 
 LINK = re.compile(r"\]\(([^)\s]+)(?:\s+\"([^\"]*)\")?\)")
-ANCHOR = re.compile(r"^L(\d+)(?:-L(\d+))?$")
+LINE = re.compile(r"^L\d+")
+SOURCE = (".rs", ".py", ".pyi", ".java", ".ts")
 IDENT = r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*"
 LABEL_IDENT = re.compile(rf"^`({IDENT})`$")
 ROW_KEY = re.compile(rf"^\s*\|\s*`({IDENT})`\s*\|")
 
 failures = 0
-file_lines = {}
+file_text = {}
 
 
-def lines_of(path):
-    if path not in file_lines:
+def text_of(path):
+    if path not in file_text:
         with open(path, encoding="utf-8", errors="replace") as f:
-            file_lines[path] = f.read().splitlines()
-    return file_lines[path]
+            file_text[path] = f.read()
+    return file_text[path]
 
 
-def word(name):
-    """`name` as a whole identifier, not a part of a longer one."""
-    return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])")
+def defines(path, name):
+    """Whether `path` defines `name`: an item, a field or a variant, a macro,
+    a re-export, a name given to a binding, or a module of its path."""
+    n = re.escape(name)
+    return name in os.path.splitext(path)[0].split("/") or re.search(
+        rf"\b(?:fn|struct|enum|union|trait|type|const|static|mod|def|class|interface|record)\s+{n}\b"
+        rf"|^\s*(?:pub(?:\([^)]*\))?\s+)?{n}\s*(?::(?!:)|,|\(|\{{)"
+        rf"|\bmacro_rules!\s*{n}\b"
+        rf"|^\s*pub\s+use\s+(?:\w+::)*{n}\s*;"
+        rf"|\b(?:js_)?name\s*=\s*\"?{n}\b",
+        text_of(path),
+        re.MULTILINE,
+    )
 
 
 def label_before(line, close):
@@ -94,36 +104,20 @@ for doc in sys.argv[1:]:
                 if not os.path.isfile(resolved):
                     fail(doc, lineno, f"{shown}: {resolved} does not exist")
                     continue
-                a = ANCHOR.match(frag)
-                if not a:
-                    continue  # heading anchor or no anchor: existence is enough
-                start = int(a.group(1))
-                end = int(a.group(2)) if a.group(2) else start
-                text = lines_of(resolved)
-                if start < 1 or end < start or end > len(text):
-                    fail(doc, lineno, f"{shown}: #{frag} outside 1-{len(text)}")
-                    continue
-                ident = LABEL_IDENT.match((label or "").strip())
-                if ident:
-                    name = ident.group(1).rsplit("::", 1)[-1]
-                    found = word(name)
-                elif title:
-                    name = title
-                    found = re.compile(re.escape(title))
-                elif row_key:
-                    name = row_key.group(1).rsplit("::", 1)[-1]
-                    found = word(name)
-                else:
+                if LINE.match(frag):
                     fail(
                         doc,
                         lineno,
-                        f"{shown}: nothing says what the anchor points at: label the "
-                        "link with the identifier, give it a title that appears on "
-                        "the line, or put it in a table row keyed by the identifier",
+                        f"{shown}: lines move: link the file, and name the symbol "
+                        "in the label or the title",
                     )
                     continue
-                if not any(found.search(text[n - 1]) for n in range(start, end + 1)):
-                    fail(doc, lineno, f"{shown}: `{name}` not on {path} line {frag}")
+                if not resolved.endswith(SOURCE):
+                    continue
+                ident = LABEL_IDENT.match((label or "").strip()) or row_key
+                name = title or (ident and ident.group(1).rsplit("::", 1)[-1])
+                if name and not defines(resolved, name):
+                    fail(doc, lineno, f"{shown}: {path} doesn't define `{name}`")
 
 if failures:
     print(f"{failures} broken doc link(s)")

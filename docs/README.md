@@ -26,13 +26,13 @@ flowchart TB
 - **Entry points:** [CLI commands](../cli/src/commands/mod.rs),
   [Python](../python/README.md), [Java](../java/README.md) and
   [JavaScript](../js/README.md).
-- **Store:** [`VortexRdfStore`](../core/src/store/mod.rs#L73) represents a
-  [**view**](../core/src/store/view/mod.rs#L36 "QuadsSource") over an immutable
-  [**base**](../core/src/store/view/mod.rs#L47 "Backend"): an
-  [in-memory Vortex array](../core/src/store/view/mod.rs#L74 "MemoryBase") or a
-  [file](../core/src/store/view/file.rs#L19 "FileBase").
-  [Derived views](../core/src/store/mod.rs#L117 "derived") share the same base
-  but can select [different rows](../core/src/store/view/selection.rs#L41 "ViewSelection").
+- **Store:** [`VortexRdfStore`](../core/src/store/mod.rs) represents a
+  [**view**](../core/src/store/view/mod.rs "QuadsSource") over an immutable
+  [**base**](../core/src/store/view/mod.rs "Backend"): an
+  [in-memory Vortex array](../core/src/store/view/mod.rs "MemoryBase") or a
+  [file](../core/src/store/view/file.rs "FileBase").
+  [Derived views](../core/src/store/mod.rs "derived") share the same base
+  but can select [different rows](../core/src/store/view/selection.rs "ViewSelection").
 - **Encoded search:** a [standalone Rust crate](../encoded-search/README.md)
   that searches and reads integer columns in their supported encodings
   without decoding a whole column or chunk. The core uses it for term
@@ -62,9 +62,9 @@ stores strings, but splits the object into its kind, value, datatype and
 language.
 
 At build time, **secondary indexes** can be added to speed up lookups by
-predicate or object. [`SecondaryByCopy`](../core/src/store/indexes/mod.rs#L276)
+predicate or object. [`SecondaryByCopy`](../core/src/store/indexes/mod.rs)
 stores two copies of the quads, one sorted first by predicate and the
-other first by object. [`SecondaryByReference`](../core/src/store/indexes/mod.rs#L290)
+other first by object. [`SecondaryByReference`](../core/src/store/indexes/mod.rs)
 maps predicates and objects to row ids in the base instead of copying
 whole quads.
 

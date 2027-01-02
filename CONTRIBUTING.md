@@ -26,21 +26,20 @@ pinned once too, in [`.github/actions/setup-rust`](.github/actions/setup-rust/ac
 which every workflow's Rust jobs use; `rustup override set` that version in a
 clone to match CI.
 
-## Documentation anchors
+## Links into the source
 
-The documents under `docs/` (and the READMEs) link into the source with
-`path#Lnn` anchors. `scripts/check-doc-anchors.sh` verifies every relative
-markdown link in `README.md`, `CONTRIBUTING.md`, `docs/*.md`,
-`encoded-search/README.md` and the Java, JavaScript and Python READMEs
-(including their benchmark guides): the
-target file exists, an anchored line is within the file, and every line anchor
-names what it points at, which has to appear on the anchored lines: the link's
-label when it is a single backticked identifier, else the link's title, else the
-identifier that opens the table row the link sits in. A line anchor with none
-of these fails. It is the `docs` job of `scripts/ci-check.sh`, so it runs in the
-`pre-push` hook and, through `docs.yml`, on every pull request and every push to
-`main`, doc-only ones included. Run it by itself after moving code the docs
-point at, and re-point the anchors it reports.
+The documents under `docs/` (and the READMEs) link into the source by file and
+symbol, never by line, so code that moves within its file leaves them alone.
+`scripts/check-doc-links.sh` verifies every relative markdown link in
+`README.md`, `CONTRIBUTING.md`, `docs/*.md`, `encoded-search/README.md` and the
+Java, JavaScript and Python READMEs (including their benchmark guides): the
+target file exists, and it defines the symbol the link names. That name is the
+link's title, else its label when it is a single backticked identifier, else the
+identifier that opens the table row the link sits in; a link with none of these
+stands for the whole file. The check is the `docs` job of `scripts/ci-check.sh`,
+so it runs in the `pre-push` hook and, through `docs.yml`, on every pull request
+and every push to `main`, doc-only ones included. Run it by itself after
+renaming a symbol the docs name or moving it to another file.
 
 The root `README.md` is a front page: it links only into `docs/`, the binding
 READMEs and this file, never into `core/src`, so it needs no regeneration when

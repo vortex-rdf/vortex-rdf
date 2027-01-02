@@ -87,10 +87,10 @@ have_wasm32_target() {
     rustup target list --installed 2>/dev/null | grep -x wasm32-unknown-unknown >/dev/null
 }
 
-# The doc-anchor check. Cheap and tool-free (bash and python3), so it runs
-# first: a broken `#L` anchor fails before the compilers are even warm.
+# The doc-link check. Cheap and tool-free (bash and python3), so it runs
+# first: a broken link fails before the compilers are even warm.
 job_docs() {
-  run scripts/check-doc-anchors.sh
+  run scripts/check-doc-links.sh
 }
 
 job_lint() {

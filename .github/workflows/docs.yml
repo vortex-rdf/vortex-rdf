@@ -1,8 +1,8 @@
 name: Docs
 
-# The doc-anchor check, on every pull request and every push to main: no path
+# The doc-link check, on every pull request and every push to main: no path
 # filter, since a doc-only change (which ci.yml skips) is the one most likely
-# to break an anchor. The release workflow calls it too.
+# to break a link. The release workflow calls it too.
 on:
   push:
     branches:
@@ -15,9 +15,9 @@ permissions:
 
 jobs:
   docs:
-    name: Doc anchors
+    name: Doc links
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Check doc anchors
+      - name: Check doc links
         run: scripts/ci-check.sh docs
