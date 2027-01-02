@@ -2796,3 +2796,43 @@ fn served_strings(bencher: divan::Bencher, cell: &str, read: StringRead) {
 fn served_strings_file(bencher: divan::Bencher, read: &StringRead) {
     served_strings(bencher, "served_strings_file", *read);
 }
+
+// ══════════════════════════════════════════════════════════════════════════
+// Group 4l — FLOAT SUMS (every row but a list, for many lists)
+//
+// `sum_selections` with `all_but` over floats, a tenth of them null: the price
+// of every offer but those with one feature, for each of many features. It
+// adds each row to the sums of 32 (`f32`) or 16 (`f64`) selections at once,
+// which is fast only while the compiler puts them in vector registers. No
+// test sees whether it does; these cells do.
+// ══════════════════════════════════════════════════════════════════════════
+
+/// The sums of 64 selections of 20,000 floats, each every row but 80.
+#[divan::bench(args = ["f32", "f64"], sample_count = QUERY_SAMPLES)]
+fn sum_all_but(bencher: divan::Bencher, width: &str) {
+    use vortex_rdf_core::columns::{FoldValues, sum_selections};
+    const ROWS: u64 = 20_000;
+    const LISTS: u64 = 64;
+    const LISTED: u64 = 80;
+    let price = |row: u64| {
+        if row.is_multiple_of(10) {
+            f64::NAN
+        } else {
+            row as f64 + 0.25
+        }
+    };
+    let wide: Vec<f64> = (0..ROWS).map(price).collect();
+    let narrow: Vec<f32> = wide.iter().map(|&price| price as f32).collect();
+    let values = match width {
+        "f32" => FoldValues::F32(&narrow),
+        _ => FoldValues::F64(&wide),
+    };
+    let every = ROWS / LISTED;
+    let rows: Vec<u64> = (0..LISTS * LISTED)
+        .map(|at| at / LISTED + at % LISTED * every)
+        .collect();
+    let offsets: Vec<u64> = (0..=LISTS).map(|list| list * LISTED).collect();
+    bencher.bench(|| {
+        sum_selections(black_box(values), None, &rows, &offsets, true).expect("lists that ascend")
+    });
+}
