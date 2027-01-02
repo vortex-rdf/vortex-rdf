@@ -36,6 +36,10 @@ name: Release
 # namespace is verified on the Central Portal. A version published to Central
 # can never be changed or removed.
 #
+# No registry is published to before every wheel and library is built (the
+# "built" job): a version can't be taken back, and a platform that doesn't
+# build needs a new one.
+#
 # dry_run builds everything and runs the registries' dry-run modes without
 # publishing (PyPI has no dry run: its publish job is skipped instead; Maven
 # builds and signs the jar and uploads nothing).
@@ -125,13 +129,25 @@ jobs:
           check "java/pom.xml" "$java_version"
           exit "$fail"
 
+  # What every publishing job waits for. A manual run skips the builds of the
+  # registries it doesn't name, and a skipped job skips by default every job
+  # behind it: this job's condition lets those by, and each publishing job
+  # asks for this one's result.
+  built:
+    name: Everything is built
+    needs: [ci, docs, verify-versions, pypi-wheels, pypi-sdist, jni-linux, jni-macos-windows]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Every build this run asked for is done."
+
   # A tag push publishes everywhere: the inputs.* context is empty on push
   # events (falsy toggles, and !inputs.dry_run is true), so each publish
   # gate ORs in the event check.
   crates:
     name: crates.io
-    needs: [ci, docs, verify-versions]
-    if: ${{ github.event_name == 'push' || inputs.crates }}
+    needs: built
+    if: ${{ !cancelled() && needs.built.result == 'success' && (github.event_name == 'push' || inputs.crates) }}
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -151,8 +167,8 @@ jobs:
 
   npm:
     name: npm
-    needs: [ci, docs, verify-versions]
-    if: ${{ github.event_name == 'push' || inputs.npm }}
+    needs: built
+    if: ${{ !cancelled() && needs.built.result == 'success' && (github.event_name == 'push' || inputs.npm) }}
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -243,8 +259,8 @@ jobs:
 
   pypi-publish:
     name: Publish to PyPI
-    needs: [pypi-wheels, pypi-sdist]
-    if: ${{ (github.event_name == 'push' || inputs.pypi) && !inputs.dry_run }}
+    needs: built
+    if: ${{ !cancelled() && needs.built.result == 'success' && (github.event_name == 'push' || inputs.pypi) && !inputs.dry_run }}
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -332,8 +348,8 @@ jobs:
   # skipped: the ci job ran them on this commit.
   maven:
     name: Maven Central
-    needs: [ci, docs, verify-versions, jni-linux, jni-macos-windows]
-    if: ${{ github.event_name == 'push' || inputs.maven }}
+    needs: built
+    if: ${{ !cancelled() && needs.built.result == 'success' && (github.event_name == 'push' || inputs.maven) }}
     runs-on: ubuntu-latest
     environment: release
     steps:
