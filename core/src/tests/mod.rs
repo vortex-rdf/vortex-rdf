@@ -52,6 +52,7 @@ mod pending_keeps;
 mod planned_keeps;
 mod predicate_counts;
 mod predicates;
+mod random_reads;
 mod roundtrip;
 mod row_limit;
 mod same_path;
@@ -271,7 +272,7 @@ async fn write_chunked_reference_store_file(
 }
 
 /// The file behind [`write_chunked_store_file`] and
-/// [`write_chunked_reference_store_file`], with `index`'s children, if any,
+/// [`write_chunked_reference_store_file`], with the children of `indexes`
 /// written in `chunk_rows`-row flat leaves too; with `flat_dictionary` its
 /// dictionary child is one flat struct leaf, a shape the file-backed
 /// dictionary declines, so a mapped open holds the dictionary resident. With
@@ -280,7 +281,7 @@ async fn write_chunked_reference_store_file(
 async fn write_chunked_store(
     quads: &[Quad],
     chunk_rows: usize,
-    index: Option<IndexType>,
+    indexes: impl IntoIterator<Item = IndexType>,
     flat_dictionary: bool,
     unprobed: Option<Unprobed<'_>>,
 ) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -316,7 +317,7 @@ async fn write_chunked_store(
         dictionary.strategy = std::sync::Arc::new(FlatLayoutStrategy::default());
     }
     let mut components = vec![dictionary];
-    if let Some(index) = index {
+    for index in indexes {
         // The children's rows in their own sort order (a reference child's
         // the global `(value, row id)` sort of the codes), cut into
         // `chunk_rows`-row chunks; each chunk is one flat leaf of each of its

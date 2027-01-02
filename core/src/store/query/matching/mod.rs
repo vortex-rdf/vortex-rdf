@@ -53,11 +53,6 @@ pub(crate) enum IdsNeed {
 }
 
 impl IdsNeed {
-    /// Whether the view is only counted, windowed or kept.
-    pub(crate) fn counts_or_windows(self) -> bool {
-        matches!(self, IdsNeed::CountOrWindow { .. } | IdsNeed::Kept)
-    }
-
     /// Whether the view is only windowed or its count capped: it reaches
     /// only its first rows, in base order.
     fn windows(self) -> bool {
@@ -222,31 +217,20 @@ impl VortexRdfStore {
         self
     }
 
-    /// The base of a chained match whose view still holds the pending
-    /// matches of a pattern over every base row, `both` binding that
-    /// pattern's roles and the chained one's: one match of `both` over every
-    /// base row, which the pending ids never enter. A view built for its rows
-    /// gets the ids in base order with no serve plan, as a chained match
-    /// always leaves them; one only counted or windowed keeps what the match
-    /// left.
+    /// A chained match whose view still holds the pending matches of a
+    /// pattern over every base row, `both` binding that pattern's roles and
+    /// the chained one's: one match of `both` over every base row, which the
+    /// pending ids never enter.
     async fn match_both(&self, both: QuadPattern<'_>, need: IdsNeed) -> Result<Self> {
         observe!(ChainMerged);
         let t = debug::timer();
         let every_row = self.derived(self.quads.unrestricted());
         let matched = Box::pin(every_row.match_base(both, need)).await?;
-        if need.counts_or_windows() {
-            debug::step!(
-                t,
-                "[match_pattern] Chained match answered as one match of both patterns"
-            );
-            return Ok(matched);
-        }
-        let ids = matched.quads.materialized_selection().await?;
         debug::step!(
             t,
-            "[match_pattern] Chained match answered as one match of both patterns (ids in base order)"
+            "[match_pattern] Chained match answered as one match of both patterns"
         );
-        Ok(matched.derived(matched.quads.with_selection(ViewSelection::Exact(ids))))
+        Ok(matched)
     }
 
     // ── pattern matching helpers ─────────────────────────────────────────────

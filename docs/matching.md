@@ -978,8 +978,8 @@ reading rows or applying a probe's keeps. The store records its pattern
 for a run of at least 1,024 rows (`CHAIN_MIN_ROWS`) or one of unknown
 width. The four-row example is below that threshold: with copy indexes,
 the reader intersects the two sets of ids rather than combining the
-patterns. A combined match built for reading rows returns base order;
-counts and windows can use the combined match's plan.
+patterns. A combined match is read like any other match of its pattern:
+in the order of the by-copy index that serves it, else in base order.
 
 ---
 
@@ -1197,7 +1197,7 @@ that installs a `log` logger sees the same lines; what each one means:
 | `File filter checked by point reads` | [§7.3](#73-what-ends-up-on-the-view) — stage 5 read the filter at sparse ids |
 | `File selection proved empty` | [§7.3](#73-what-ends-up-on-the-view) |
 | `In-memory view built (serve, pending ids)` / `File view built (filter, serve, pending ids)` | [§6.4](#64-keeping-or-dropping-the-serve-plan) / [§7.3](#73-what-ends-up-on-the-view) — what the view carries |
-| `Chained match answered as one match of both patterns` (`ids in base order` for a view built for its rows) | [§10](#10-chained-matches) |
+| `Chained match answered as one match of both patterns` | [§10](#10-chained-matches) |
 
 The same store in memory, timings elided:
 
@@ -1222,8 +1222,7 @@ with `serve: false, pending ids: false`: the view it started from was no longer
 unrestricted ([§10](#10-chained-matches)). On a store wide enough that the
 first view's run names its pattern, the second match logs the combined
 match's lines instead, the view built with `serve: true, pending ids: true`,
-then `Chained match answered as one match of both patterns (ids in base
-order)`.
+then `Chained match answered as one match of both patterns`.
 
 ---
 
@@ -1319,7 +1318,9 @@ cost of checking the base candidates with a pass over the copy. A keep
 that can narrow the copy's sorted key first can make the move unnecessary.
 
 The result of a move is **in base order**, even if a file probe cannot
-complete the lookup and a pass must find the rows. A
+complete the lookup and a pass must find the rows. Moves are weighed
+against the whole run, so the order of a keep's rows does not depend on
+what was read of the view before. A
 [full count](../core/src/store/query/served/keep.rs "served_moved_count")
 can count the moved run without gathering the rows. Repeated windows
 can reuse the resolved selection.

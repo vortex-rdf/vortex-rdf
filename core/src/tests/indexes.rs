@@ -456,6 +456,10 @@ pub(super) struct ServeExpectations {
     /// Whether a known term that never occurs as a predicate is only found
     /// empty at the consumer (pending) or proven empty at match time.
     pub(super) never_predicate_pending: bool,
+    /// Whether a chained match is one match of both patterns, served like
+    /// one: on a file run of unknown length it is, while a short run's row
+    /// ids are narrowed, which drops the serve plan.
+    pub(super) chains_as_one_match: bool,
 }
 
 /// The copy index's serving script over `store`, built from `quads` (the
@@ -527,11 +531,15 @@ pub(super) async fn run_copy_index_serving_script(
         expected_strings(quads, |i| i % 3 == 2 && i % 2 == 0)
     );
 
-    // Chaining narrows the first view's row ids — materializing them — so
-    // its serve plan drops (its filter no longer selects exactly the rows).
+    // A chained match is one match of both patterns or narrows the first
+    // view's row ids, whose serve plan then drops (its filter no longer
+    // selects exactly the rows).
     let chained = matched_view(&by_p, None, None, Some(&o1), None).await;
-    assert_eq!(served_component(&chained), None);
-    assert!(!selection_pending(&chained));
+    assert_eq!(
+        served_component(&chained),
+        expect.chains_as_one_match.then_some("index:posg")
+    );
+    assert_eq!(selection_pending(&chained), expect.chains_as_one_match);
     assert_eq!(
         view_strings(&chained).await,
         expected_strings(quads, |i| i % 3 == 1 && i % 5 == 1)
@@ -582,6 +590,7 @@ async fn test_in_memory_copy_index_serving() {
         ServeExpectations {
             served_pending: true,
             never_predicate_pending: false,
+            chains_as_one_match: false,
         },
     )
     .await;

@@ -181,6 +181,13 @@ impl FileServePlan {
         Some((run.end - run.start) as usize)
     }
 
+    /// [`run_rows`](Self::run_rows), or, where the location declined, the
+    /// child's every row.
+    pub(crate) fn run_rows_at_most(&self) -> usize {
+        self.run_rows()
+            .unwrap_or(self.child.reader.row_count() as usize)
+    }
+
     /// The most rows the view may hold, known without reading: its
     /// [`span`](Self::span)'s, an unlocated run's once a narrowing located
     /// it, else its bound's ([`run_bound`](Self::run_bound)).

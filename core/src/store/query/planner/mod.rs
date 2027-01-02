@@ -56,7 +56,7 @@ impl Pick {
 
 /// How the general match would look up a keep that a located run declines
 /// ([`Question::RunDecline`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum RunLookup {
     /// A search of the run the keep's slot orders: a set's codes, or a
     /// range's bounds.
@@ -67,7 +67,7 @@ pub(crate) enum RunLookup {
 
 /// What a keep that declines its search does instead, which the search is
 /// weighed against ([`Question::MemorySearch`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Declined {
     /// A pass over the selected rows.
     Pass,
@@ -77,7 +77,7 @@ pub(crate) enum Declined {
 }
 
 /// One choice between a lookup and a pass, with the facts its rule weighs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Question {
     /// Whether a set of `codes` codes on the slot a served view's run sorts
     /// is searched in that run rather than tested over its `rows` rows
@@ -270,6 +270,26 @@ impl Question {
             Self::ViewListing { .. } => "ViewListing",
         }
     }
+
+    /// The pick a test forces on this question, in place of its rule's. At
+    /// random none for a run that no rule moves: to a subject range of as many
+    /// rows of the quad table as the run has, which may hold its every row.
+    #[cfg(test)]
+    fn forced(&self) -> Option<Pick> {
+        use crate::store::test_hooks::{forced_pick, random_picks};
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        if let Some(seed) = random_picks() {
+            if matches!(self, Self::RunToBase { base_rows, rows } if base_rows >= rows) {
+                return None;
+            }
+            let mut hasher = DefaultHasher::new();
+            (seed, self).hash(&mut hasher);
+            let picks = [Pick::Lookup, Pick::Pass];
+            return Some(picks[(hasher.finish() % 2) as usize]);
+        }
+        let (kind, pick) = forced_pick()?;
+        (kind == self.kind()).then_some(pick)
+    }
 }
 
 /// Answers `question` by its rule, and records for tests what it asked and
@@ -353,10 +373,7 @@ pub(crate) fn decide(question: Question) -> Pick {
     };
     let pick = if lookup { Pick::Lookup } else { Pick::Pass };
     #[cfg(test)]
-    let pick = match crate::store::test_hooks::forced_pick() {
-        Some((kind, forced)) if kind == question.kind() => forced,
-        _ => pick,
-    };
+    let pick = question.forced().unwrap_or(pick);
     observe!(Planned { question, pick });
     pick
 }

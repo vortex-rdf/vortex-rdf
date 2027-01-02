@@ -1,6 +1,6 @@
 //! A pattern matched on a narrowed served view filters the view's rows in
-//! the index's order and stays served; on a view no narrowing touched it
-//! matches as before.
+//! the index's order and stays served; on a view no narrowing touched it is
+//! one match of both patterns, served as that one is.
 
 use super::*;
 
@@ -112,45 +112,34 @@ async fn chained_match_on_a_window_filters_in_index_order() {
     }
 }
 
-/// A pattern chained on a served view no window or keep narrowed is matched
-/// as one match of both patterns, as before: the rows of the merged pattern.
+/// A pattern chained on a served view no window or keep narrowed is one
+/// match of both patterns, served where that one is: its rows in the index's
+/// order, read whole or by the window, and counted without a read of them.
 /// The run is wide enough for its view to name its pattern (1,429 rows).
 #[tokio::test]
-async fn chained_match_on_an_unnarrowed_view_is_unchanged() {
-    let quads = modular_quads(10_000, 7, 11);
-    let (p2, o3) = (iri("p2"), plain_literal("object 3"));
-    let (_dir, path) = write_store_file(
-        quads.clone(),
+async fn chained_match_on_an_unnarrowed_view_reads_as_one_match() {
+    let (_dir, stores) = residencies(
+        &graphed_quads(10_000),
         LayoutStrategy::Dictionary,
         vec![IndexType::SecondaryByCopy],
     )
     .await;
-    let file = VortexRdfStore::from_file(&path).await.unwrap();
-    let memory = built_store(
-        quads,
-        LayoutStrategy::Dictionary,
-        vec![IndexType::SecondaryByCopy],
-    )
-    .await;
-    for (tag, store) in [("file", file), ("memory", memory)] {
-        let view = matched_view(&store, None, Some(&p2), None, None).await;
-        assert!(served_component(&view).is_some(), "{tag}: served");
-        let rec = Recorder::start();
-        let chained = view
-            .match_pattern(None, None, Some(&o3), None)
-            .await
-            .unwrap();
-        assert_eq!(rec.count(&Event::ChainMerged), 1, "{tag}: merged");
-        let merged = matched_view(&store, None, Some(&p2), Some(&o3), None)
-            .await
-            .quads_vec()
-            .await
-            .unwrap();
-        assert!(!merged.is_empty(), "{tag}: rows to chain");
-        assert_eq!(
-            chained.quads_vec().await.unwrap(),
-            merged,
-            "{tag}: the rows"
-        );
+    let (p2, o3, g1) = (iri("p2"), plain_literal("object 3"), iri_graph("g1"));
+    for (residency, store) in stores {
+        for (chain, object, graph) in [("o3", Some(&o3), None), ("g1", None, Some(&g1))] {
+            let tag = format!("{residency}, {chain}");
+            let view = matched_view(&store, None, Some(&p2), None, None).await;
+            let rec = Recorder::start();
+            let chained = view.match_pattern(None, None, object, graph).await.unwrap();
+            assert_eq!(rec.count(&Event::ChainMerged), 1, "{tag}: merged");
+            assert_eq!(served_component(&chained), Some("index:posg"), "{tag}");
+            let both = matched_view(&store, None, Some(&p2), object, graph).await;
+            let want = posg(base_ordered_codes(&both).await);
+            assert!(want.len() > 100, "{tag}: rows to chain");
+            let window = chained.window(20, 30).await.unwrap();
+            assert_eq!(row_list(&window).await, want[20..50], "{tag}: a window");
+            assert_eq!(chained.size().await.unwrap(), want.len(), "{tag}");
+            assert_eq!(row_list(&chained).await, want, "{tag}: read whole");
+        }
     }
 }

@@ -16,7 +16,7 @@
 //! of consecutive codes is searched as the range it fills.
 
 use super::*;
-use crate::store::test_hooks::{ForcedLocationDeclines, ForcedWaitingLookupMin};
+use crate::store::test_hooks::{ForcedLocationGivesUp, ForcedWaitingLookupMin};
 
 /// The probe of `?p??`, `p` its predicate's code, with `keeps` added in
 /// order.
@@ -593,7 +593,7 @@ async fn a_waiting_location_that_declines_keeps_base_order() {
         assert_ne!(whole, brute_keep(&want, QuadColumn::S, &keep), "two orders");
         let kept = p.keep(QuadColumn::S, &keep).await.unwrap();
         let promised = kept.view_statistics();
-        let _declines = ForcedLocationDeclines::set(true);
+        let _declines = ForcedLocationGivesUp::set(true);
         let rec = Recorder::start();
         let windowed = kept.window(0, 5).await.unwrap();
         assert!(keep_paths(&rec).located.is_empty(), "{residency}: declined");
@@ -644,7 +644,7 @@ async fn a_declined_waiting_location_passes_once() {
         let whole = brute_keep(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
         assert!(whole.len() > 10, "{residency}: rows past the windows");
         let kept = p.keep(QuadColumn::S, &keep).await.unwrap();
-        let _declines = ForcedLocationDeclines::set(true);
+        let _declines = ForcedLocationGivesUp::set(true);
         let rec = Recorder::start();
         let first = kept.window(0, 5).await.unwrap();
         assert!(locations_weighed(&rec) > 0, "{residency}: weighed");
